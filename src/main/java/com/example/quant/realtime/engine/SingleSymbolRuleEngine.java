@@ -2,6 +2,7 @@ package com.example.quant.realtime.engine;
 
 import com.example.quant.agent.platform.TradingAgentDirection;
 import com.example.quant.config.RealtimeProperties;
+import com.example.quant.pit.Visibility;
 import com.example.quant.realtime.event.MarketEvent;
 import com.example.quant.realtime.state.InMemoryMarketStateStore;
 import io.micrometer.core.instrument.Counter;
@@ -121,15 +122,9 @@ public class SingleSymbolRuleEngine {
      * 处理行情事件（可直接挂接到 {@code MarketEventSource.subscribe}，实盘与回放完全一致）。
      */
     public void onMarketEvent(MarketEvent event) {
-        if (event == null || event.symbol() == null) {
-            return;
-        }
-        stateStore.accept(event);
-        InMemoryMarketStateStore.SymbolMarketView view = stateStore.snapshot(event.symbol());
-        if (view == null) {
-            return;
-        }
-        Instant now = event.eventTime() != null ? event.eventTime() : Instant.now();
+        var view = stateStore.acceptForDecision(event);
+        if (view == null) return;
+        Instant now = Visibility.availableAt(event);
         for (AgentStateMachine machine : machines.values()) {
             if (event.symbol().equalsIgnoreCase(machine.config.symbol())) {
                 machine.handle(view, now);
@@ -137,8 +132,15 @@ public class SingleSymbolRuleEngine {
         }
     }
 
+    private static List<MarketEvent.CandleEvent> confirmedBars(List<MarketEvent.CandleEvent> bars) {
+        if (bars == null) return List.of();
+        if (bars.stream().allMatch(MarketEvent.CandleEvent::confirmed)) return bars;
+        return bars.stream().filter(MarketEvent.CandleEvent::confirmed).toList();
+    }
+
     static BigDecimal computeAtr14(List<MarketEvent.CandleEvent> bars) {
-        if (bars == null || bars.size() < 2) {
+        bars = confirmedBars(bars);
+        if (bars.size() < 2) {
             return null;
         }
         int period = Math.min(14, bars.size() - 1);
@@ -156,7 +158,8 @@ public class SingleSymbolRuleEngine {
     }
 
     static BigDecimal computeEma20(List<MarketEvent.CandleEvent> bars) {
-        if (bars == null || bars.isEmpty()) {
+        bars = confirmedBars(bars);
+        if (bars.isEmpty()) {
             return null;
         }
         int period = Math.min(20, bars.size());
@@ -181,6 +184,7 @@ public class SingleSymbolRuleEngine {
     private final class AgentStateMachine {
         private final AgentConfig config;
         private State state = State.IDLE;
+        private Instant lastDecision = Instant.MIN;
         private Instant cooldownUntil = Instant.EPOCH;
 
         private AgentStateMachine(AgentConfig config) {
@@ -206,6 +210,8 @@ public class SingleSymbolRuleEngine {
 
         /** 单写者同步入口，避免同一 Agent 并发重入。 */
         synchronized void handle(InMemoryMarketStateStore.SymbolMarketView view, Instant now) {
+            if (now.isBefore(lastDecision)) return;
+            lastDecision = now;
             long startNs = System.nanoTime();
             try {
                 if (state == State.COOLDOWN && !now.isBefore(cooldownUntil)) {

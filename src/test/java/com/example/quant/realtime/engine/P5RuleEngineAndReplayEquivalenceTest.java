@@ -7,6 +7,7 @@ import com.example.quant.realtime.state.InMemoryMarketStateStore;
 import com.example.quant.replay.ReplayMarketEventSource;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -30,13 +31,116 @@ class P5RuleEngineAndReplayEquivalenceTest {
 
     @Test
     void replayAndLiveProduceIdenticalSignalsWithinLatencyBudget() {
-        List<MarketEvent.CandleEvent> events = buildBreakoutSeries();
+        // 旧版两路共用开盘时间，且用未确认突破根期望开仓。现在独立构造历史和收盘帧，
+        // 只在 02:12 这根确认收盘后产生一次信号，并核对手写时间线。
+        List<String> replaySignals = runEngineOnEvents(buildBreakoutSeries(true), true);
+        List<String> liveSignals = runEngineOnEvents(buildBreakoutSeries(false), false);
 
-        List<String> replaySignals = runEngineOnEvents(events, true);
-        List<String> liveSignals = runEngineOnEvents(events, false);
-
-        assertEquals(1, replaySignals.size());
+        assertEquals(List.of("BTC-USDT-SWAP:LONG:100.9:2026-11-30T02:13:00Z"), replaySignals);
         assertEquals(replaySignals, liveSignals);
+    }
+
+    @Test
+    void partialBreakoutCannotTriggerEvenWithAConfirmedFlagBeforeClose() {
+        for (boolean flag : List.of(false, true)) {
+            var bars = buildBreakoutSeries(false);
+            var last = bars.remove(12);
+            Instant early = last.openTime().plusSeconds(25);
+            bars.add(new MarketEvent.CandleEvent(last.symbol(), last.bar(), last.openTime(), last.open(),
+                    last.high(), last.low(), last.close(), last.volume(), flag, early, early));
+            assertTrue(runEngineOnEvents(bars, false).isEmpty(), "confirmed=" + flag);
+            bars.add(last);
+            assertEquals(List.of("BTC-USDT-SWAP:LONG:100.9:2026-11-30T02:13:00Z"),
+                    runEngineOnEvents(bars, false));
+        }
+    }
+
+    @Test
+    void rejectedOrOlderEventsDoNotReevaluateNewerSnapshot() {
+        var bars = buildBreakoutSeries(false);
+        var store = new InMemoryMarketStateStore();
+        var registry = new SimpleMeterRegistry();
+        var engine = new SingleSymbolRuleEngine(store, null, List.of(new ExperimentalMomentumBreakoutRule(true)),
+                null, registry);
+        var current = bars.get(5);
+        engine.registerAgent(new SingleSymbolRuleEngine.AgentConfig(1L, "test", current.symbol(),
+                TradingAgentDirection.BOTH, 60, 5, null, false));
+        engine.onMarketEvent(current);
+        var timer = registry.get("quant.rule.eval.latency").timer();
+        assertEquals(1, timer.count());
+        engine.onMarketEvent(new MarketEvent.MarkEvent(current.symbol(), null, current.eventTime(), current.eventTime()));
+        engine.onMarketEvent(bars.get(4));
+        engine.onMarketEvent(new MarketEvent.MarkEvent(current.symbol(), BigDecimal.ONE, null, null));
+        engine.onMarketEvent(new MarketEvent.TickEvent(current.symbol(), BigDecimal.ONE, null, null, null,
+                current.openTime(), current.openTime()));
+        assertEquals(1, timer.count());
+        assertEquals(current.close(), store.snapshot(current.symbol()).lastPrice());
+    }
+
+    @Test
+    void sharedIntrabarStateCannotEnterRuleContextOrIndicators() {
+        var store = new InMemoryMarketStateStore();
+        var bars = buildBreakoutSeries(false);
+        bars.subList(0, 12).forEach(store::accept);
+        var last = bars.get(12);
+        store.accept(new MarketEvent.CandleEvent(last.symbol(), last.bar(), last.openTime(), last.open(),
+                new BigDecimal("120"), last.low(), last.close(), last.volume(), false,
+                last.eventTime(), last.eventTime()));
+        List<EntryRule.RuleContext> contexts = new ArrayList<>();
+        List<Integer> lengths = new ArrayList<>();
+        var probe = new ExperimentalMomentumBreakoutRule(true) {
+            @Override
+            public RuleEvaluation evaluate(InMemoryMarketStateStore.SymbolMarketView view, RuleContext ctx) {
+                lengths.add(view.candles1m().size());
+                contexts.add(ctx);
+                return super.evaluate(view, ctx);
+            }
+        };
+        var engine = new SingleSymbolRuleEngine(store, null, List.of(probe), null, new SimpleMeterRegistry());
+        engine.registerAgent(new SingleSymbolRuleEngine.AgentConfig(1L, "test", last.symbol(),
+                TradingAgentDirection.BOTH, 60, 5, null, false));
+        engine.onMarketEvent(new MarketEvent.TickEvent(last.symbol(), last.close(), null, null, null,
+                last.eventTime(), last.eventTime().plusSeconds(2)));
+        assertEquals(List.of(12), lengths);
+        assertEquals(new BigDecimal("1.00000000"), contexts.get(0).atr14());
+        assertEquals(new BigDecimal("100.10000000"), contexts.get(0).ema20());
+        assertEquals(last.eventTime().plusSeconds(2), contexts.get(0).now());
+        assertEquals(13, store.snapshot(last.symbol()).candles1m().size());
+    }
+
+    @Test
+    void momentumAndIndicatorsIgnoreUnconfirmedValuesOnDirectCalls() {
+        var store = new InMemoryMarketStateStore();
+        var bars = buildBreakoutSeries(false);
+        var last = bars.remove(12);
+        Instant now = last.eventTime();
+        bars.add(new MarketEvent.CandleEvent(last.symbol(), last.bar(), last.openTime(), last.open(),
+                last.high(), last.low(), last.close(), last.volume(), false, now, now));
+        bars.forEach(store::accept);
+        var context = new EntryRule.RuleContext(1L, TradingAgentDirection.BOTH, now,
+                BigDecimal.ONE, new BigDecimal("100"), Duration.ofSeconds(5));
+        var rule = new ExperimentalMomentumBreakoutRule(true);
+        org.junit.jupiter.api.Assertions.assertAll(
+                () -> assertTrue(rule.evaluate(store.snapshot(last.symbol()), context).signal().isEmpty()),
+                () -> assertEquals(new BigDecimal("1.00000000"), SingleSymbolRuleEngine.computeAtr14(bars)),
+                () -> assertEquals(new BigDecimal("100.10000000"), SingleSymbolRuleEngine.computeEma20(bars)));
+    }
+
+    @Test
+    void meanReversionRequiresConfirmedWickEvenWhenCalledDirectly() {
+        var store = new InMemoryMarketStateStore();
+        var last = buildBreakoutSeries(false).get(12);
+        Instant now = last.eventTime();
+        store.accept(new MarketEvent.TradeEvent(last.symbol(), "trade", "sell", last.close(), BigDecimal.ONE, now, now));
+        var context = new EntryRule.RuleContext(1L, TradingAgentDirection.BOTH, now,
+                BigDecimal.ONE, new BigDecimal("100"), Duration.ofSeconds(5));
+        var rule = new ExperimentalMeanReversionRule(true);
+        for (boolean confirmed : List.of(false, true)) {
+            store.accept(new MarketEvent.CandleEvent(last.symbol(), "1m", last.openTime(),
+                    new BigDecimal("102"), new BigDecimal("108"), new BigDecimal("101"),
+                    new BigDecimal("103"), BigDecimal.TEN, confirmed, now, now));
+            assertEquals(confirmed, rule.evaluate(store.snapshot(last.symbol()), context).signal().isPresent());
+        }
     }
 
     @Test
@@ -59,7 +163,7 @@ class P5RuleEngineAndReplayEquivalenceTest {
         engine.registerAgent(cfg);
         assertEquals(SingleSymbolRuleEngine.State.IDLE, engine.stateOf(1L));
 
-        List<MarketEvent.CandleEvent> events = buildBreakoutSeries();
+        List<MarketEvent.CandleEvent> events = buildBreakoutSeries(false);
         for (MarketEvent.CandleEvent e : events) {
             engine.onMarketEvent(e);
         }
@@ -81,10 +185,10 @@ class P5RuleEngineAndReplayEquivalenceTest {
 
         // Event after cooldown expires transitions state back to IDLE
         MarketEvent.CandleEvent afterCooldown = new MarketEvent.CandleEvent(
-                "BTC-USDT-SWAP", "1m", closeAt.plusSeconds(65),
+                "BTC-USDT-SWAP", "1m", closeAt.plusSeconds(50),
                 new BigDecimal("102"), new BigDecimal("102.1"), new BigDecimal("101.9"),
                 new BigDecimal("102"), new BigDecimal("5"), true,
-                closeAt.plusSeconds(65), closeAt.plusSeconds(65));
+                closeAt.plusSeconds(110), closeAt.plusSeconds(110));
         engine.onMarketEvent(afterCooldown);
         assertEquals(SingleSymbolRuleEngine.State.IDLE, engine.stateOf(1L));
     }
@@ -117,22 +221,24 @@ class P5RuleEngineAndReplayEquivalenceTest {
         return signals;
     }
 
-    private static List<MarketEvent.CandleEvent> buildBreakoutSeries() {
+    private static List<MarketEvent.CandleEvent> buildBreakoutSeries(boolean historical) {
         Instant t0 = Instant.parse("2026-11-30T02:00:00Z");
         List<MarketEvent.CandleEvent> bars = new ArrayList<>();
         for (int i = 0; i < 12; i++) {
             Instant ts = t0.plus(i, ChronoUnit.MINUTES);
+            Instant seen = historical ? ts : ts.plusSeconds(60);
             bars.add(new MarketEvent.CandleEvent(
                     "BTC-USDT-SWAP", "1m", ts,
                     new BigDecimal("100.0"), new BigDecimal("100.5"), new BigDecimal("99.5"),
-                    new BigDecimal("100.1"), new BigDecimal("10"), true, ts, ts));
+                    new BigDecimal("100.1"), new BigDecimal("10"), true, seen, seen));
         }
         // Bar 12: strong volume breakout above 100.5 while staying within 1.5*ATR of EMA20
         Instant breakTs = t0.plus(12, ChronoUnit.MINUTES);
+        Instant seen = historical ? breakTs : breakTs.plusSeconds(60);
         bars.add(new MarketEvent.CandleEvent(
                 "BTC-USDT-SWAP", "1m", breakTs,
                 new BigDecimal("100.2"), new BigDecimal("101.0"), new BigDecimal("100.1"),
-                new BigDecimal("100.9"), new BigDecimal("25"), false, breakTs, breakTs));
+                new BigDecimal("100.9"), new BigDecimal("25"), true, seen, seen));
         return bars;
     }
 }

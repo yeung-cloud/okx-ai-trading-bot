@@ -19,6 +19,15 @@ public record PitCandleView(Instant asOf, List<CandleEvent> closed) {
                 .toList();
     }
 
+    /** 规则引擎的 1m 序列已按开盘时间排列，保留原顺序。 */
+    public static List<CandleEvent> closedMinutes(List<CandleEvent> bars, Instant asOf) {
+        if (bars == null || asOf == null) return List.of();
+        return bars.stream().filter(c -> c != null && "1m".equals(c.bar()))
+                .flatMap(c -> confirmed(c).stream())
+                .filter(c -> !c.eventTime().isAfter(asOf))
+                .toList();
+    }
+
     /** 仅接受明确支持的固定周期，避免将月线 M 误当分钟 m。 */
     private static Duration width(String bar) {
         return switch (bar) {
