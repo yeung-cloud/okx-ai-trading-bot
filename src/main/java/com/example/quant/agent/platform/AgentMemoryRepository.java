@@ -13,5 +13,17 @@ public interface AgentMemoryRepository extends JpaRepository<AgentMemoryEntity, 
 
     List<AgentMemoryEntity> findByAgentIdAndUserNameAndEnabledTrueOrderByPinnedDescUpdatedAtDescIdDesc(Long agentId, String userName);
 
+    @org.springframework.data.jpa.repository.Query("""
+            select m from AgentMemoryEntity m
+            where m.agentId = :agentId and m.userName = :owner and m.enabled = true
+              and m.createdAt < :asOf and m.updatedAt < :asOf
+              and (m.sourceTradeId is null or exists (
+                  select t.id from SingleSymbolTradeRecordEntity t
+                  where t.id = m.sourceTradeId and t.agentId = m.agentId and t.userName = m.userName
+                    and t.status = 'CLOSED' and t.closedAt < :asOf))
+            order by m.pinned desc, m.updatedAt desc, m.id desc
+            """)
+    List<AgentMemoryEntity> visibleForReview(Long agentId, String owner, java.time.Instant asOf);
+
     Optional<AgentMemoryEntity> findByIdAndAgentIdAndUserName(Long id, Long agentId, String userName);
 }

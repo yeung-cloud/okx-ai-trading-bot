@@ -93,7 +93,7 @@ class SingleSymbolPriceActionAgentTest {
         assessment(null, null);
         agent.setSystemPrompt("用户定制策略");
         advisor.memoryService = mock(AgentMemoryService.class);
-        when(advisor.memoryService.buildMemoryContext(17L, "test")).thenReturn("上次成交的复盘");
+        when(advisor.memoryService.buildMemoryContext(eq(17L), eq("test"), any(Instant.class))).thenReturn("上次成交的复盘");
         var sell = answer("SHORT");
         sell.putObject("exitPlan").put("rPct", 2.8);
         when(model.completeJson(eq(runtime), anyString(), anyString())).thenReturn(sell);

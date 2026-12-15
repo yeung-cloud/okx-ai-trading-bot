@@ -77,7 +77,10 @@ public interface SingleSymbolTradeRecordRepository extends JpaRepository<SingleS
 
     List<SingleSymbolTradeRecordEntity> findTop6ByAgentIdAndStatusOrderByClosedAtDesc(Long agentId, String status);
 
-    List<SingleSymbolTradeRecordEntity> findTop2ByAgentIdAndStatusAndDirectionAndClosedAtBetweenOrderByClosedAtDescIdDesc(
+    List<SingleSymbolTradeRecordEntity> findTop6ByAgentIdAndStatusAndClosedAtBeforeOrderByClosedAtDescIdDesc(
+            Long agentId, String status, java.time.Instant asOf);
+
+    List<SingleSymbolTradeRecordEntity> findTop2ByAgentIdAndStatusAndDirectionAndClosedAtGreaterThanEqualAndClosedAtBeforeOrderByClosedAtDescIdDesc(
             Long agentId, String status, String direction, java.time.Instant from, java.time.Instant to);
 
     @org.springframework.data.jpa.repository.Query("""

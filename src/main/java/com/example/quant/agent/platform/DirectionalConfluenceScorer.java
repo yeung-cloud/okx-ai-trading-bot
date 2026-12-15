@@ -143,7 +143,7 @@ public class DirectionalConfluenceScorer {
 
     private boolean consecutiveLosses(Long agentId, String candidate, Instant now) {
         if (agentId == null) return false;
-        var recent = trades.findTop2ByAgentIdAndStatusAndDirectionAndClosedAtBetweenOrderByClosedAtDescIdDesc(
+        var recent = trades.findTop2ByAgentIdAndStatusAndDirectionAndClosedAtGreaterThanEqualAndClosedAtBeforeOrderByClosedAtDescIdDesc(
                 agentId, "CLOSED", candidate, now.minus(Duration.ofHours(2)), now);
         return recent.size() == 2 && recent.stream().allMatch(t ->
                 t.getRealizedPnlUsdt() != null && t.getRealizedPnlUsdt().signum() < 0);
