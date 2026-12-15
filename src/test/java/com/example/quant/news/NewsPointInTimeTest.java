@@ -165,4 +165,24 @@ class NewsPointInTimeTest {
         assertEquals(status, guard.status("BTC", T));
         assertEquals("poison", store.recent(T.plusSeconds(180)).get(0).summary());
     }
+
+    @Test void advancingPastPublicationDoesNotRequireAnotherHistoricalRefresh() {
+        add("scheduled", 60, 70, 80);
+        store.refresh(T);
+        assertTrue(store.articles(T.plusSeconds(70)).isEmpty());
+        assertEquals(1, store.articles(T.plusSeconds(71)).size());
+        assertTrue(store.recent(T.plusSeconds(80)).isEmpty());
+        assertEquals(1, store.recent(T.plusSeconds(81)).size());
+    }
+
+    @Test void databasePrecisionCannotMoveVisibilityEarlier() {
+        var item = NewsHeadline.of("RSS", "precision", "BTC 暴涨", "", T.minusSeconds(100), List.of());
+        Instant received = T.plusNanos(101);
+        Instant classified = T.plusSeconds(1).plusNanos(202);
+        clock.advanceTo(classified);
+        store.insert(item, NewsSentimentClassifier.rules(item), received);
+        assertTrue(store.articles(received).isEmpty());
+        assertTrue(store.recent(classified).isEmpty());
+        assertEquals(1, store.recent(classified.plusNanos(1000)).size());
+    }
 }
