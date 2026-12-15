@@ -1,5 +1,7 @@
 package com.example.quant.news;
 
+import com.example.quant.pit.PointInTimeClock;
+import com.example.quant.pit.Visibility;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.time.Instant;
@@ -12,16 +14,25 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 @Component
 public class MacroCalendarProvider {
     private final MarketNewsSettings settings;
     private final MarketNewsHttp http;
-    private volatile List<Release> remote = List.of();
+    private final PointInTimeClock clock;
+    private record Snapshot(Instant receivedAt, List<Release> releases) {}
+    private volatile List<Snapshot> remote = List.of();
     private volatile Instant nextRefresh = Instant.MIN;
 
+    @Autowired
     public MacroCalendarProvider(MarketNewsSettings settings, MarketNewsHttp http) {
+        this(settings, http, Instant::now);
+    }
+
+    MacroCalendarProvider(MarketNewsSettings settings, MarketNewsHttp http, PointInTimeClock clock) {
+        this.clock = clock;
         this.settings = settings;
         this.http = http;
     }
@@ -29,7 +40,9 @@ public class MacroCalendarProvider {
     public record Release(Instant time, String name) {}
 
     public Optional<Release> quietWindow(Instant now) {
-        return Stream.concat(settings.macroEvents().stream().map(t -> new Release(t, "已配置重大宏观数据")), remote.stream())
+        var known = remote.stream().filter(s -> Visibility.visibleBefore(s.receivedAt(), now))
+                .findFirst().stream().flatMap(s -> s.releases().stream());
+        return Stream.concat(settings.macroEvents().stream().map(t -> new Release(t, "已配置重大宏观数据")), known)
                 .filter(r -> !now.isBefore(r.time().minusSeconds(900)) && !now.isAfter(r.time().plusSeconds(1200)))
                 .min(java.util.Comparator.comparing(Release::time));
     }
@@ -59,7 +72,9 @@ public class MacroCalendarProvider {
                 // A malformed release should not suppress other releases in the same response.
             }
         }
-        remote = List.copyOf(releases);
+        // 每小时刷新，保留最近一天的快照，迟到的日历不得改写较早决策。
+        var latest = new Snapshot(clock.now(), List.copyOf(releases));
+        remote = Stream.concat(Stream.of(latest), remote.stream()).limit(25).toList();
         nextRefresh = now.plusSeconds(3600);
     }
 }

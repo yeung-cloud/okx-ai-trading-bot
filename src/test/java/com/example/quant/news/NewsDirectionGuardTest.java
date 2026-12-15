@@ -62,7 +62,7 @@ class NewsDirectionGuardTest {
     @CsvSource({"BULLISH,LONG,BOOST_LONG,20","BULLISH,SHORT,VETO_SHORT,0","BEARISH,LONG,VETO_LONG,0",
             "BEARISH,SHORT,BOOST_SHORT,20","NEUTRAL,LONG,NEUTRAL,10"})
     void appliesHighImpactToCandidateSide(String sentiment, String side, String state, int score) {
-        when(store.recent()).thenReturn(List.of(event(sentiment, 4, NOW.minusSeconds(1), 60, "SYMBOL", List.of("BTC"))));
+        when(store.recent(NOW)).thenReturn(List.of(event(sentiment, 4, NOW.minusSeconds(1), 60, "SYMBOL", List.of("BTC"))));
         var result = guard.evaluate(BTC, side, NOW, 0, 0);
         assertThat(result.state()).isEqualTo(state);
         assertThat(result.score()).isEqualTo(score);
@@ -71,7 +71,7 @@ class NewsDirectionGuardTest {
 
     @Test
     void bothSidesKeepDirectionalNewsDuringMacroAndBtcShockWindows() {
-        when(store.recent()).thenReturn(List.of(event("BEARISH", 5, NOW, 60, "GLOBAL", List.of())));
+        when(store.recent(NOW)).thenReturn(List.of(event("BEARISH", 5, NOW.minusSeconds(1), 60, "GLOBAL", List.of())));
         var macro = guard(List.of(NOW)).compare(BTC, NOW, 0, 0);
         var shock = guard.compare(BTC, NOW, .02, 0);
         assertThat(macro.strictSkip()).isEqualTo("SKIP_MACRO_WINDOW");
@@ -85,7 +85,7 @@ class NewsDirectionGuardTest {
 
     @Test
     void lowImpactFavorableNewsAddsPointsWithoutVetoingTheOtherSide() {
-        when(store.recent()).thenReturn(List.of(event("BULLISH", 3, NOW, 60, "GLOBAL", List.of())));
+        when(store.recent(NOW)).thenReturn(List.of(event("BULLISH", 3, NOW.minusSeconds(1), 60, "GLOBAL", List.of())));
         var result = guard.compare(BTC, NOW, 0, 0);
         assertThat(result.longSide().score()).isEqualTo(20);
         assertThat(result.shortSide().score()).isEqualTo(10);
@@ -94,18 +94,18 @@ class NewsDirectionGuardTest {
 
     @Test
     void dropsExpiredFutureUnrelatedAndLowImpactEventsFromDirectionalGate() {
-        when(store.recent()).thenReturn(List.of(
+        when(store.recent(NOW)).thenReturn(List.of(
                 event("BEARISH",5,NOW.minusSeconds(3600),60,"GLOBAL",List.of()),
                 event("BULLISH",5,NOW.plusSeconds(1),60,"GLOBAL",List.of()),
-                event("BEARISH",5,NOW,60,"SYMBOL",List.of("WBTC")),
-                event("BULLISH",3,NOW,60,"SYMBOL",List.of("BTC"))));
+                event("BEARISH",5,NOW.minusSeconds(1),60,"SYMBOL",List.of("WBTC")),
+                event("BULLISH",3,NOW.minusSeconds(1),60,"SYMBOL",List.of("BTC"))));
         assertThat(guard.evaluate(BTC,"LONG", NOW, 0, 0).state()).isEqualTo("NEUTRAL");
         assertThat(guard.evaluate(BTC,"SHORT", NOW, 0, 0).score()).isEqualTo(10);
     }
 
     @Test
     void vetoTakesPriorityWhenBothDirectionsHaveMaterialEvents() {
-        when(store.recent()).thenReturn(List.of(event("BULLISH",5,NOW,60,"GLOBAL",List.of()),
+        when(store.recent(NOW)).thenReturn(List.of(event("BULLISH",5,NOW.minusSeconds(1),60,"GLOBAL",List.of()),
                 event("BEARISH",4,NOW.minusSeconds(1),60,"SYMBOL",List.of("BTC-USDT-SWAP"))));
         assertThat(guard.evaluate(BTC,"LONG", NOW, 0, 0).state()).isEqualTo("VETO_LONG");
         assertThat(guard.evaluate(BTC,"SHORT", NOW, 0, 0).state()).isEqualTo("VETO_SHORT");
@@ -116,9 +116,9 @@ class NewsDirectionGuardTest {
     void statusHasTwoHourHighImpactWindowIndependentOfDecay() {
         var macro = guard(List.of(NOW));
         when(sources.sourceStatus()).thenReturn(Map.of("CRYPTOPANIC","NOT_CONFIGURED"));
-        when(store.recent()).thenReturn(List.of(event("BEARISH",4,NOW.minusSeconds(7200),5,"GLOBAL",List.of()),
+        when(store.recent(NOW)).thenReturn(List.of(event("BEARISH",4,NOW.minusSeconds(7200),5,"GLOBAL",List.of()),
                 event("BULLISH",5,NOW.minusSeconds(7201),300,"GLOBAL",List.of()),
-                event("BULLISH",3,NOW,300,"GLOBAL",List.of()), event("BULLISH",4,NOW,60,"SYMBOL",List.of("ETH"))));
+                event("BULLISH",3,NOW.minusSeconds(1),300,"GLOBAL",List.of()), event("BULLISH",4,NOW.minusSeconds(1),60,"SYMBOL",List.of("ETH"))));
         assertThat(macro.status(BTC, NOW).macroWindow()).isTrue();
         assertThat(macro.status(BTC, NOW).recentHighImpact()).extracting(NewsDirectionGuard.Event::sentiment)
                 .containsExactly("BEARISH");
@@ -163,7 +163,7 @@ class NewsDirectionGuardTest {
     @Test
     void mergesStaticAndHighImpactFinnhubReleasesAndPreservesLastSuccessOnFailure() throws Exception {
         var http = mock(MarketNewsHttp.class);
-        var calendar = new MacroCalendarProvider(new MarketNewsSettings(true,List.of(NOW.minusSeconds(7200)),List.of(),null,"developer","key"),http);
+        var calendar = new MacroCalendarProvider(new MarketNewsSettings(true,List.of(NOW.minusSeconds(7200)),List.of(),null,"developer","key"),http, () -> NOW.minusSeconds(3999));
         when(http.json(anyString(),anyMap())).thenReturn(new ObjectMapper().readTree("""
                 {"economicCalendar":[{"time":"2026-12-01 12:00:00","event":"CPI","impact":"high"},
                  {"time":"2026-12-02 12:00:00","event":"Other","impact":"low"}]}
@@ -228,15 +228,15 @@ class NewsDirectionGuardTest {
         var calendar = new MacroCalendarProvider(settings, null);
         var ds = new DriverManagerDataSource("jdbc:h2:mem:news_ingestion;MODE=MySQL;DB_CLOSE_DELAY=-1");
         new ResourceDatabasePopulator(new ClassPathResource("db/migration/V80__direction_engine_audit_and_news.sql")).execute(ds);
-        var realStore = new MarketNewsStore(new JdbcTemplate(ds));
+        var realStore = new MarketNewsStore(new JdbcTemplate(ds), () -> NOW);
         var feeds = mock(NewsFeeds.class);
-        var item = NewsHeadline.of("RSS","stable","ETH 暴涨","",Instant.now().minusSeconds(300),List.of());
+        var item = NewsHeadline.of("RSS","stable","ETH 暴涨","",NOW.minusSeconds(300),List.of());
         when(feeds.okx()).thenReturn(List.of());
         when(feeds.rss("https://example.invalid/feed")).thenReturn(List.of(item, item))
                 .thenReturn(List.of(item)).thenThrow(new java.io.IOException("test source down"));
         var classifier = mock(NewsSentimentClassifier.class);
         when(classifier.classify(item)).thenReturn(NewsSentimentClassifier.rules(item));
-        var fetcher = new CryptoNewsFetcher(settings, feeds, calendar, realStore, classifier);
+        var fetcher = new CryptoNewsFetcher(settings, feeds, calendar, realStore, classifier, () -> NOW);
         try {
             fetcher.refresh();
             fetcher.refresh();
@@ -244,11 +244,11 @@ class NewsDirectionGuardTest {
             org.mockito.Mockito.verify(classifier, org.mockito.Mockito.times(1)).classify(item);
             org.mockito.Mockito.verify(feeds, org.mockito.Mockito.never()).cryptoPanic(anyString(), anyString());
             org.mockito.Mockito.verify(feeds, org.mockito.Mockito.never()).finnhub(anyString());
-            assertThat(realStore.recent()).hasSize(1);
+            assertThat(realStore.recent(NOW.plusSeconds(1))).hasSize(1);
             assertThat(fetcher.sourceStatus()).containsEntry("CRYPTOPANIC","NOT_CONFIGURED")
                     .containsEntry("FINNHUB","NOT_CONFIGURED").containsEntry("RSS","UNAVAILABLE");
             assertThat(new NewsDirectionGuard(calendar, realStore, fetcher)
-                    .evaluate("ETH-USDT-SWAP","LONG",Instant.now(),0,0).state()).isEqualTo("BOOST_LONG");
+                    .evaluate("ETH-USDT-SWAP","LONG",NOW.plusSeconds(1),0,0).state()).isEqualTo("BOOST_LONG");
         } finally {
             fetcher.close();
         }
@@ -257,22 +257,22 @@ class NewsDirectionGuardTest {
     @Test
     void startupToleratesNewsTableTemporarilyUnavailable() {
         var ds = new DriverManagerDataSource("jdbc:h2:mem:missing_news_table");
-        var empty = new MarketNewsStore(new JdbcTemplate(ds));
+        var empty = new MarketNewsStore(new JdbcTemplate(ds), () -> NOW);
         empty.load();
-        assertThat(empty.recent()).isEmpty();
+        assertThat(empty.recent(NOW)).isEmpty();
     }
 
     @Test
     void duplicateInsertDoesNotRenewPublishedTimeOrClassification() {
         var ds = new DriverManagerDataSource("jdbc:h2:mem:news_guard;MODE=MySQL;DB_CLOSE_DELAY=-1");
         new ResourceDatabasePopulator(new ClassPathResource("db/migration/V80__direction_engine_audit_and_news.sql")).execute(ds);
-        var realStore = new MarketNewsStore(new JdbcTemplate(ds));
+        var realStore = new MarketNewsStore(new JdbcTemplate(ds), () -> NOW);
         var item = NewsHeadline.of("RSS","stable","BTC 暴涨","",NOW.minusSeconds(1800),List.of());
         realStore.insert(item, NewsSentimentClassifier.rules(item), NOW);
         realStore.insert(item, new NewsSentimentClassifier.Label("NEUTRAL",1,"GLOBAL",List.of(),1,"duplicate"),NOW);
         assertThat(realStore.existingIds(List.of(item))).containsExactly(item.externalId());
         realStore.refresh(NOW);
-        assertThat(realStore.recent()).singleElement().satisfies(e -> {
+        assertThat(realStore.recent(NOW.plusSeconds(1))).singleElement().satisfies(e -> {
             assertThat(e.sentiment()).isEqualTo("BULLISH");
             assertThat(e.publishedAt()).isEqualTo(NOW.minusSeconds(1800));
         });

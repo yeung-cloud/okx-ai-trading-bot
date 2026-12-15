@@ -1,5 +1,7 @@
 package com.example.quant.news;
 
+import com.example.quant.pit.PointInTimeClock;
+import com.example.quant.pit.Visibility;
 import com.example.quant.crypto.OkxRestClient;
 import com.example.quant.market.MarketType;
 import com.example.quant.news.dto.NewsItem;
@@ -17,6 +19,7 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -34,10 +37,17 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
             "/api/v5/support/announcements?annType=announcements-delistings&page=1";
     private static final Duration CACHE_TTL = Duration.ofMinutes(5);
 
+    private final PointInTimeClock clock;
     private final OkxRestClient okxRestClient;
     private final AtomicReference<CacheSnapshot> cache = new AtomicReference<>();
 
+    @Autowired
     public OkxAnnouncementNewsSourceAdapter(OkxRestClient okxRestClient) {
+        this(okxRestClient, Instant::now);
+    }
+
+    OkxAnnouncementNewsSourceAdapter(OkxRestClient okxRestClient, PointInTimeClock clock) {
+        this.clock = clock;
         this.okxRestClient = okxRestClient;
     }
 
@@ -52,14 +62,26 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
             return List.of();
         }
         CacheSnapshot snapshot = loadAnnouncements();
+        return select(snapshot, marketType, symbol, aliases, maxResults, lookbackHours, clock.now());
+    }
+
+    /** 只读现有快照，历史查询不触发网络请求。 */
+    public List<NewsItem> searchAsOf(MarketType marketType, String symbol, String name,
+                                     List<String> keywords, int maxResults, int lookbackHours, Instant asOf) {
+        if (marketType == null || symbol == null || symbol.isBlank()) return List.of();
+        return select(cache.get(), marketType, symbol, aliases(symbol, name, keywords), maxResults, lookbackHours, asOf);
+    }
+
+    private List<NewsItem> select(CacheSnapshot snapshot, MarketType marketType, String symbol, List<String> aliases,
+                                  int maxResults, int lookbackHours, Instant asOf) {
+        if (snapshot == null || !Visibility.visibleBefore(snapshot.fetchedAt(), asOf)) return List.of();
         List<OfficialAnnouncement> announcements = snapshot.items();
-        Instant cutoff = lookbackHours > 0 ? Instant.now().minus(Duration.ofHours(lookbackHours)) : Instant.MIN;
+        Instant cutoff = lookbackHours > 0 ? asOf.minus(Duration.ofHours(lookbackHours)) : Instant.MIN;
         int limit = Math.max(1, Math.min(50, maxResults));
         List<NewsItem> matches = announcements.stream()
-                .filter(item -> item.publishedAt() == null || !item.publishedAt().isBefore(cutoff))
+                .filter(item -> Visibility.visibleBefore(item.publishedAt(), asOf) && !item.publishedAt().isBefore(cutoff))
                 .filter(item -> matches(item, aliases))
-                .sorted(Comparator.comparing(OfficialAnnouncement::publishedAt,
-                        Comparator.nullsLast(Comparator.reverseOrder())))
+                .sorted(Comparator.comparing(OfficialAnnouncement::publishedAt).reversed())
                 .limit(limit)
                 .map(item -> toNewsItem(item, marketType, symbol, aliases))
                 .toList();
@@ -70,7 +92,7 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
     }
 
     private CacheSnapshot loadAnnouncements() {
-        Instant now = Instant.now();
+        Instant now = clock.now();
         CacheSnapshot current = cache.get();
         if (current != null && current.fetchedAt().plus(CACHE_TTL).isAfter(now)) {
             return current;
@@ -87,7 +109,7 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
                 }
                 validatePayload(root);
                 List<OfficialAnnouncement> parsed = parse(root);
-                CacheSnapshot refreshed = new CacheSnapshot(now, parsed);
+                CacheSnapshot refreshed = new CacheSnapshot(clock.now(), parsed);
                 cache.set(refreshed);
                 log.info("OKX announcement refresh completed type=announcements-delistings count={}", parsed.size());
                 return refreshed;
@@ -119,7 +141,8 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
                 }
                 String url = text(detail, "url");
                 Instant publishedAt = epochMillis(detail.path("pTime").asText(""));
-                String key = title + "|" + (publishedAt == null ? "" : publishedAt) + "|" + url;
+                if (publishedAt == null) continue;
+                String key = title + "|" + publishedAt + "|" + url;
                 unique.putIfAbsent(key, new OfficialAnnouncement(
                         text(detail, "annType"), title, url, publishedAt));
             }
