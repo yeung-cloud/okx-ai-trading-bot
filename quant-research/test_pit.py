@@ -1,10 +1,14 @@
 """Synthetic tests only. No local market cache or network required."""
+from dataclasses import FrozenInstanceError, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import unittest
 
 import numpy as np
 
 from backtest import Market, replay
+from pit import Candle, Event, PointInTimeView, ReplayClock
+from pit.canary import assert_same_prefix
 from regime import CALM, Features
 from risk import load_config
 
@@ -53,3 +57,71 @@ class OpeningFillTests(unittest.TestCase):
         base = self.simulate(5, gap=True)
         self.assertEqual('stop', base['ledger'][0]['reason'])
         self.assertEqual(base['ledger'], self.simulate(5, gap=True, timeout_volume=0.)['ledger'])
+
+
+class PointInTimeTests(unittest.TestCase):
+    def setUp(self):
+        self.open = datetime(2025, 1, 1, 12, tzinfo=timezone.utc)
+        self.minute = timedelta(minutes=1)
+        self.close = self.open + self.minute
+        self.bar = Candle(self.open, self.minute, 100., 102., 99., 101., 10.)
+
+    def test_only_complete_confirmed_bars_at_or_before_close(self):
+        source = [replace(self.bar, open_time=self.close),
+                  replace(self.bar, bar_width=5 * self.minute),
+                  replace(self.bar, confirmed=False), self.bar]
+        before = PointInTimeView(self.close - timedelta(microseconds=1), source)
+        self.assertEqual((), before.closed)
+        at = PointInTimeView(self.close, source)
+        source.clear()
+        self.assertEqual((self.bar,), at.closed)
+        with self.assertRaises(FrozenInstanceError):
+            at.closed[0].close = 0.
+        with self.assertRaises(FrozenInstanceError):
+            at.as_of = self.open
+
+    def test_strict_events_deep_copy_and_chronological_order(self):
+        payload = {'nested': [{'score': 3}]}
+        first = Event(self.open, payload)
+        second = Event(self.close - timedelta(microseconds=1), {'score': 4})
+        events = [Event(self.close, {}), second, first, Event(self.close + self.minute, {})]
+        view = PointInTimeView(self.close, events=events)
+        events.clear()
+        payload['nested'][0]['score'] = 777
+        self.assertEqual([self.open, second.visible_at], [e.visible_at for e in view.events])
+        nested = view.events[0].payload['nested']
+        self.assertEqual(3, nested[0]['score'])
+        with self.assertRaises(TypeError):
+            nested[0]['score'] = 12
+        with self.assertRaises(TypeError):
+            nested[0] = {}
+
+    def test_replay_clock_freezes_offset_and_never_rewinds(self):
+        clock = ReplayClock(datetime.fromisoformat("2025-01-01T20:00:00+08:00"))
+        frozen = PointInTimeView(clock.now(), [self.bar])
+        clock.advance_to(self.close)
+        self.assertEqual(self.open, frozen.as_of)
+        self.assertEqual((), frozen.closed)
+        self.assertEqual((self.bar,), PointInTimeView(clock.now(), [self.bar]).closed)
+        with self.assertRaises(ValueError):
+            clock.advance_to(self.open)
+
+    def test_reject_ambiguous_time_and_nonpositive_period(self):
+        naive = self.open.replace(tzinfo=None)
+        with self.assertRaises(ValueError):
+            PointInTimeView(naive)
+        with self.assertRaises(ValueError):
+            Event(naive, {})
+        with self.assertRaises(ValueError):
+            replace(self.bar, open_time=naive)
+        with self.assertRaises(ValueError):
+            replace(self.bar, bar_width=timedelta(0))
+
+    def test_future_mutation_preserves_the_visible_prefix(self):
+        baseline = PointInTimeView(self.close, [self.bar, replace(self.bar, open_time=self.close)])
+        poisoned = PointInTimeView(self.close, [self.bar, replace(self.bar, open_time=self.close, close=99.)])
+        assert_same_prefix(baseline, poisoned)
+        with self.assertRaisesRegex(AssertionError, r'closed\[0\]'):
+            assert_same_prefix(baseline, PointInTimeView(self.close, [replace(self.bar, close=99.)]))
+        with self.assertRaisesRegex(AssertionError, r'events\[0\]'):
+            assert_same_prefix(baseline, PointInTimeView(self.close, [self.bar], [Event(self.open, {})]))
