@@ -1,15 +1,18 @@
 """Synthetic tests only. No local market cache or network required."""
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import unittest
 
 import numpy as np
 
-from backtest import Market, replay
+from backtest import Market, candidate_indices, day_ids, replay
+from exam import HOME, START, periods
+from feed import SWAPS
 from pit import Candle, Event, PointInTimeView, ReplayClock
 from pit.canary import assert_same_prefix
-from regime import CALM, Features
+from regime import CALM, Features, aggregate
 from risk import load_config
 
 
@@ -57,6 +60,38 @@ class OpeningFillTests(unittest.TestCase):
         base = self.simulate(5, gap=True)
         self.assertEqual('stop', base['ledger'][0]['reason'])
         self.assertEqual(base['ledger'], self.simulate(5, gap=True, timeout_volume=0.)['ledger'])
+
+
+class SyntheticReplayTests(unittest.TestCase):
+    @staticmethod
+    def minutes(seed, price, n):
+        # Same 122-day synthetic path as the audit, no historical cache.
+        rng = np.random.default_rng(seed)
+        close = price * np.exp(np.cumsum(rng.normal(0, .0011, n)))
+        opening = np.r_[price, close[:-1]]
+        high = np.maximum(opening, close) * (1 + rng.uniform(0, .001, n))
+        low = np.minimum(opening, close) * (1 - rng.uniform(0, .001, n))
+        return np.column_stack((opening, high, low, close, rng.lognormal(3, 1, n)))
+
+    def test_rebuilding_signals_after_entry_volume_mutation_preserves_ledger(self):
+        _, left, right = next(periods())
+        days = day_ids(START, right)
+        cfg = load_config(HOME / 'fund-config.json')
+        rules = json.loads((HOME / 'instruments.json').read_text())
+        raw = [self.minutes(100, 23000., right * 5), self.minutes(101, 1600., right * 5)]
+
+        def simulate():
+            markets = [Market.build(s, aggregate(rows, 5), rows, rules[s], {})
+                       for s, rows in zip(SWAPS, raw)]
+            candidates = candidate_indices(markets, np.full(right, 12), days)
+            return replay(markets, cfg, days, START, left, right, candidates)['ledger']
+
+        baseline = simulate()
+        self.assertTrue(baseline)
+        first = baseline[0]
+        self.assertEqual("2021-12-01T01:15:00+00:00", first['entry'])
+        raw[SWAPS.index(first['symbol'])][first['entryIndex'], 4] = 0.
+        self.assertEqual(baseline, simulate())
 
 
 class PointInTimeTests(unittest.TestCase):
