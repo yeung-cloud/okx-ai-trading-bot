@@ -29,9 +29,11 @@ final class SingleSymbolEntryRisk {
     static final class EntrySizing implements AutoCloseable {
         private final TradingAgentEntity agent;
         private final double multiplier;
+        private final BigDecimal equity;
         private final EntrySizing previous;
 
-        private EntrySizing(TradingAgentEntity agent, double multiplier) {
+        private EntrySizing(TradingAgentEntity agent, double multiplier, BigDecimal equity) {
+            this.equity = equity;
             this.agent = agent;
             this.multiplier = multiplier;
             this.previous = ACTIVE_ENTRY.get();
@@ -43,10 +45,51 @@ final class SingleSymbolEntryRisk {
         }
     }
 
-    static EntrySizing forEntry(TradingAgentEntity agent, double multiplier) {
-        var sizing = new EntrySizing(agent, multiplier);
+    static EntrySizing forEntry(TradingAgentEntity agent, double multiplier, BigDecimal equity) {
+        var sizing = new EntrySizing(agent, multiplier, equity);
         ACTIVE_ENTRY.set(sizing);
         return sizing;
+    }
+
+    static BigDecimal exchangeEquity(TradingAgentEntity agent, SingleSymbolTradeRecordRepository trades,
+                                     com.example.quant.config.TradingMode mode) {
+        BigDecimal base = agent.getAllocatedBudgetUsdt();
+        if (base == null) return BigDecimal.ZERO;
+        var pnl = trades.settledAgentNet(agent.getUserName(), agent.getId(), FixedSymbolExchangeScope.capture(mode));
+        return base.add(pnl == null ? BigDecimal.ZERO : pnl);
+    }
+
+    private static BigDecimal sizingEquity(TradingAgentEntity agent) {
+        var sizing = ACTIVE_ENTRY.get();
+        return sizing != null && sizing.agent == agent ? sizing.equity : agent.currentEquityUsdt();
+    }
+
+    static BigDecimal lossRate(com.example.quant.config.ContractProperties contracts,
+                               com.example.quant.config.AgentProperties agents) {
+        BigDecimal percent = agents.risk().singleTradeRiskPercent();
+        BigDecimal rate = contracts.maxSingleLossRate();
+        return rate == null || percent == null ? BigDecimal.ZERO : rate.min(percent.movePointLeft(2));
+    }
+
+    static BigDecimal lossLimitedSize(TradingAgentEntity agent, BigDecimal equity, BigDecimal rate,
+                                      Plan plan, OkxInstrumentRules rules) {
+        var sizing = ACTIVE_ENTRY.get();
+        double multiplier = sizing != null && sizing.agent == agent ? sizing.multiplier : 1.0;
+        if (equity == null || equity.signum() <= 0 || rate == null || rate.signum() <= 0
+                || rate.compareTo(ONE) > 0 || !Double.isFinite(multiplier) || multiplier <= 0) {
+            throw new EntryRiskException("ENTRY_LOSS_BUDGET_UNKNOWN: 单笔风险预算不可用");
+        }
+        BigDecimal budget = equity.min(sizingEquity(agent)).multiply(rate)
+                .multiply(BigDecimal.valueOf(Math.min(1.0, multiplier)));
+        BigDecimal perContract = lossPerContract(plan.entry(), plan.stop(), plan.policy(), rules);
+        BigDecimal cap = rules.floorToLot(budget.divide(perContract, 24, RoundingMode.DOWN));
+        if (cap.compareTo(rules.minSize()) < 0)
+            throw new EntryRiskException("ENTRY_LOSS_MIN_SIZE: 最小下单量的预计止损和往返成本超过单笔风险预算");
+        return cap;
+    }
+
+    static BigDecimal lossPerContract(BigDecimal entry, BigDecimal stop, ExitPolicy policy, OkxInstrumentRules rules) {
+        return entry.subtract(stop).abs().add(entry.multiply(policy.costFraction())).multiply(rules.contractValue());
     }
 
     static Plan plan(TradingAgentEntity agent, String symbol, String side, BigDecimal entry,
@@ -105,7 +148,7 @@ final class SingleSymbolEntryRisk {
         if (targetMove.compareTo(costMove) <= 0 || tp.subtract(entry).abs().compareTo(costMove) <= 0) {
             throw new EntryRiskException("ENTRY_TP1_COST: 第一档止盈扣除往返成本后没有正收益");
         }
-        BigDecimal equity = agent.currentEquityUsdt();
+        BigDecimal equity = sizingEquity(agent);
         if (equity.signum() <= 0 || leverage <= 0 || !Double.isFinite(riskMultiplier)) {
             throw new EntryRiskException("ENTRY_SIZING_INVALID: Agent 净值、杠杆或风险倍率无效");
         }
@@ -177,7 +220,7 @@ final class SingleSymbolEntryRisk {
         return book;
     }
 
-    private static void requireFreshTimestamp(long timestamp, String reason) {
+    static void requireFreshTimestamp(long timestamp, String reason) {
         long now = System.currentTimeMillis();
         if (timestamp < now - 10_000 || timestamp > now + 2_000) {
             throw new EntryRiskException(reason + ": 价格时间戳缺失或已过期");

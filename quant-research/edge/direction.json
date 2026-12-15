@@ -1,0 +1,13 @@
+{
+  "name": "directional-v6",
+  "researchOnly": true,
+  "exploration": "Post hoc study. V3 trades on the same five years indicated calm longs lost less on pullback and calm shorts lost less on spot confirmation. No fresh forward observations. No further tuning after opening the spring results.",
+  "priorWindow": ["2020-02-23", "2020-03-01", "2020-06-24"],
+  "review": ["2023-01-01", "2026-12-01"],
+  "variants": ["anchor", "broad", "mirror"],
+  "anchor": "Calm long on shallow retracement, calm short on spot confirmation. For range and nervous, require both spot confirmation on the original impulse and a shallow retracement one complete bar later. Revalidate hourly trend for calm entries. No free-fall entries.",
+  "broad": "Shallow retracement long, spot confirmation short in all allowed regimes.",
+  "mirror": "Opposite assignment as a negative control. Never eligible in training.",
+  "training": "Train anchor and broad, never mirror, on preceding 3-4 months and require minimum 8 trades and positive net return minus drawdown. Cash otherwise. Costs, risk, instrument priority and time limits unchanged. Evaluate standalone anchor also under doubled costs, 2022, and 2023 onward.",
+  "supplementary": "After freeze check anchor, broad and mirror on the earlier 2020 spring before examining its performance. The earlier interval is a backward diagnostic, not a true forward holdout."
+}

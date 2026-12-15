@@ -24,6 +24,28 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class P7AccountRiskAndRecoveryTest {
+    private PositionSummary position(String symbol, String side, String size, String pnl, String notional) {
+        return new PositionSummary(symbol, side, size, BigDecimal.TEN, pnl == null ? null : new BigDecimal(pnl),
+                BigDecimal.ONE, BigDecimal.ONE, "isolated", BigDecimal.TEN, BigDecimal.ZERO,
+                new BigDecimal(notional), BigDecimal.ONE, "OKX_DEMO");
+    }
+
+    @Test
+    void countsSignedNetShortAndRejectsIncompleteRiskData() {
+        var properties = new AccountRiskProperties();
+        properties.setMaxSameDirectionPositions(1);
+        var guard = new AccountRiskGuardService(properties, null, null);
+        var shortLeg = position("SOL-USDT-SWAP", "net", "-4", "0", "-500");
+        assertEquals("MAX_SAME_DIRECTION_POSITIONS", guard.evaluateNewEntry(new AccountRiskGuardService.CheckRequest(
+                "BTC-USDT-SWAP", "sell", BigDecimal.TEN, BigDecimal.TEN, BigDecimal.ZERO, List.of(shortLeg))).rejectCode());
+        assertEquals("ACCOUNT_GROSS_EXPOSURE_EXCEEDED", guard.evaluateNewEntry(new AccountRiskGuardService.CheckRequest(
+                "BTC-USDT-SWAP", "buy", new BigDecimal("4501"), BigDecimal.TEN, BigDecimal.ZERO, List.of(shortLeg))).rejectCode());
+        for (var incomplete : List.of(position("SOL-USDT-SWAP","net","-4",null,"500"),
+                position("SOL-USDT-SWAP","long","4","0","0"))) {
+            assertEquals("POSITION_RISK_UNKNOWN", guard.evaluateNewEntry(new AccountRiskGuardService.CheckRequest(
+                    "BTC-USDT-SWAP", "buy", BigDecimal.TEN, BigDecimal.TEN, BigDecimal.ZERO, List.of(incomplete))).rejectCode());
+        }
+    }
 
     @Test
     void blocksOnUnrealizedPnlDailyLossGrossExposureCorrelationGroupAndKillSwitch() {
@@ -38,8 +60,7 @@ class P7AccountRiskAndRecoveryTest {
         AccountRiskGuardService guard = new AccountRiskGuardService(props, null, new SimpleMeterRegistry());
 
         // 1. Unrealized PnL (-25) + Realized (-10) = -35 on 1000 equity = 3.5% >= 3.0% -> CLOSE_ONLY
-        PositionSummary losingPos = new PositionSummary("SOL-USDT-SWAP", "long", "1",
-                new BigDecimal("100"), new BigDecimal("-25"), "OKX_DEMO");
+        PositionSummary losingPos = position("SOL-USDT-SWAP", "long", "1", "-25", "100");
         var uPnlRes = guard.evaluateNewEntry(new AccountRiskGuardService.CheckRequest(
                 "DOGE-USDT-SWAP", "LONG", new BigDecimal("200"),
                 new BigDecimal("1000"), new BigDecimal("-10"), List.of(losingPos)));
@@ -48,8 +69,7 @@ class P7AccountRiskAndRecoveryTest {
         assertTrue(uPnlRes.closeOnlyTriggered());
 
         // 2. Gross exposure exceeded: existing 800 + proposed 300 > 1000
-        PositionSummary bigPos = new PositionSummary("SOL-USDT-SWAP", "long", "8",
-                new BigDecimal("100"), BigDecimal.ZERO, "OKX_DEMO");
+        PositionSummary bigPos = position("SOL-USDT-SWAP", "long", "8", "0", "800");
         var expRes = guard.evaluateNewEntry(new AccountRiskGuardService.CheckRequest(
                 "DOGE-USDT-SWAP", "LONG", new BigDecimal("300"),
                 new BigDecimal("1000"), BigDecimal.ZERO, List.of(bigPos)));
@@ -57,8 +77,7 @@ class P7AccountRiskAndRecoveryTest {
         assertEquals("ACCOUNT_GROSS_EXPOSURE_EXCEEDED", expRes.rejectCode());
 
         // 3. Majors correlation group cap (max 1): BTC open -> ETH blocked
-        PositionSummary btcPos = new PositionSummary("BTC-USDT-SWAP", "long", "0.001",
-                new BigDecimal("60000"), BigDecimal.ZERO, "OKX_DEMO");
+        PositionSummary btcPos = position("BTC-USDT-SWAP", "long", "0.001", "0", "60");
         var groupRes = guard.evaluateNewEntry(new AccountRiskGuardService.CheckRequest(
                 "ETH-USDT-SWAP", "LONG", new BigDecimal("100"),
                 new BigDecimal("1000"), BigDecimal.ZERO, List.of(btcPos)));

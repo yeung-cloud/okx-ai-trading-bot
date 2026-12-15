@@ -155,7 +155,8 @@ public class OkxCurrentOrderSyncService {
 
     private List<TradeOrderEntity> ordersWithStatus(String status) {
         // Read in a fresh persistence context so earlier scans cannot hide newly committed fills or statuses.
-        return orderTransaction.execute(tx -> tradeOrderRepository.findByStatus(status));
+        return orderTransaction.execute(tx -> tradeOrderRepository.findByStatus(status).stream()
+                .filter(row -> exchangeMode().equals(row.getExchangeMode())).toList());
     }
 
     private int reconcileTerminalFills() {
@@ -226,7 +227,8 @@ public class OkxCurrentOrderSyncService {
             return false;
         }
         if (upper.startsWith("SP") && singleSymbolTrades != null) {
-            return singleSymbolTrades.countOwnedProtection(cid, currentUsername(), row.getInstId(), row.getPosSide(), row.getSide()) == 1;
+            return singleSymbolTrades.countOwnedProtection(cid, currentUsername(), row.getInstId(), row.getPosSide(),
+                    row.getSide(), exchangeMode()) == 1;
         }
         return upper.startsWith("ASS") || upper.startsWith("SS") || upper.startsWith("CLOSE");
     }
@@ -265,6 +267,7 @@ public class OkxCurrentOrderSyncService {
         String status = algo ? localAlgoStatus(order.status()) : localStatus(order.status(), order.filledSize());
         if (!canMergeFacts(entity, status, order.filledSize(), order.updatedAt())) return false;
         entity.setUserName(currentUsername());
+        entity.setExchangeMode(exchangeMode());
         Instant now = Instant.now();
         if (!hasText(entity.getOrderRole())) {
             entity.setOrderRole(defaultText(order.role(), order.reduceOnly() ? "TAKE_PROFIT" : "ENTRY"));
@@ -472,8 +475,8 @@ public class OkxCurrentOrderSyncService {
         pauseBetweenMissingOrders();
         OkxCurrentOrderService.OrderDetail detail = currentOrderService.orderDetail(
                 parent.getInstId(), childOrderId, "");
-        TradeOrderEntity child = tradeOrderRepository.findFirstByUserNameAndOkxOrdId(
-                        parent.getUserName(), childOrderId)
+        TradeOrderEntity child = tradeOrderRepository.findFirstByUserNameAndOkxOrdIdAndExchangeMode(
+                        parent.getUserName(), childOrderId, exchangeMode())
                 .orElseGet(TradeOrderEntity::new);
         copyChildIdentity(parent, child, childOrderId);
         if (detail == null || !hasText(detail.ordId()) || !childOrderId.equals(detail.ordId())) {
@@ -506,6 +509,7 @@ public class OkxCurrentOrderSyncService {
     private static void copyChildIdentity(TradeOrderEntity parent, TradeOrderEntity child, String childOrderId) {
         Instant now = Instant.now();
         child.setUserName(parent.getUserName());
+        child.setExchangeMode(parent.getExchangeMode());
         child.setTradePlanId(parent.getTradePlanId());
         child.setPendingOrderId(parent.getPendingOrderId());
         child.setOrderRole(parent.getOrderRole());
@@ -619,15 +623,15 @@ public class OkxCurrentOrderSyncService {
     private Optional<TradeOrderEntity> findExisting(OkxCurrentOrderView order) {
         String okxOrderId = defaultText(order.ordId(), order.algoId());
         if (hasText(okxOrderId)) {
-            Optional<TradeOrderEntity> byOkxId = tradeOrderRepository.findFirstByUserNameAndOkxOrdId(
-                    currentUsername(), okxOrderId);
+            Optional<TradeOrderEntity> byOkxId = tradeOrderRepository.findFirstByUserNameAndOkxOrdIdAndExchangeMode(
+                    currentUsername(), okxOrderId, exchangeMode());
             if (byOkxId.isPresent()) {
                 return byOkxId;
             }
         }
         String clientOrderId = defaultText(order.clOrdId(), order.algoClOrdId());
         if (hasText(clientOrderId)) {
-            return tradeOrderRepository.findFirstByUserNameAndClOrdId(currentUsername(), clientOrderId);
+            return tradeOrderRepository.findFirstByUserNameAndClOrdIdAndExchangeMode(currentUsername(), clientOrderId, exchangeMode());
         }
         return Optional.empty();
     }
@@ -712,5 +716,9 @@ public class OkxCurrentOrderSyncService {
         private static ChildReconciliation incomplete() {
             return new ChildReconciliation(BigDecimal.ZERO, BigDecimal.ZERO, false);
         }
+    }
+
+    private String exchangeMode() {
+        return tradingMode == null ? "UNKNOWN" : tradingMode.name();
     }
 }

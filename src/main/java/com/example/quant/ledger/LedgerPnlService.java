@@ -12,6 +12,13 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class LedgerPnlService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private final TradingDayResolver tradingDayResolver;
     private final TradeFillRepository fills;
     private final AccountBillRepository bills;
@@ -29,7 +36,7 @@ public class LedgerPnlService {
     }
 
     public Summary summary(String owner) {
-        boolean synced = syncStates != null && syncStates.findById(owner)
+        boolean synced = syncStates != null && syncStates.findById(new AccountLedgerSyncStateEntity.Key(owner, exchangeMode))
                 .map(AccountLedgerSyncStateEntity::getStatus)
                 .filter("RECENT_WINDOW_SYNCED"::equals)
                 .isPresent();
@@ -38,7 +45,7 @@ public class LedgerPnlService {
 
     /** Returns ledger facts belonging only to the supplied automatic-trade lifecycles. */
     public Summary summary(String owner, Set<String> pendingOrderIds) {
-        boolean synced = syncStates != null && syncStates.findById(owner)
+        boolean synced = syncStates != null && syncStates.findById(new AccountLedgerSyncStateEntity.Key(owner, exchangeMode))
                 .map(AccountLedgerSyncStateEntity::getStatus)
                 .filter("RECENT_WINDOW_SYNCED"::equals)
                 .isPresent();
@@ -48,7 +55,7 @@ public class LedgerPnlService {
         if (pendingOrderIds == null || pendingOrderIds.isEmpty()) {
             return new Summary(null, null, null, null, null, "NO_AUTO_TRADE_LIFECYCLE");
         }
-        List<TradeFillEntity> scopedFills = fills.findByUserName(owner).stream()
+        List<TradeFillEntity> scopedFills = fills.findByUserNameAndExchangeMode(owner, exchangeMode).stream()
                 .filter(fill -> pendingOrderIds.contains(fill.getPendingOrderId()))
                 .filter(LedgerPnlService::traceable)
                 .toList();
@@ -56,7 +63,7 @@ public class LedgerPnlService {
                 .filter(LedgerPnlService::hasText).collect(Collectors.toSet());
         Set<String> scopedInstruments = scopedFills.stream().map(TradeFillEntity::getInstId)
                 .filter(LedgerPnlService::hasText).collect(Collectors.toSet());
-        List<AccountBillEntity> ownerBills = bills.findByUserName(owner);
+        List<AccountBillEntity> ownerBills = bills.findByUserNameAndExchangeMode(owner, exchangeMode);
         List<AccountBillEntity> scopedFunding = ownerBills.stream()
                 .filter(bill -> "FUNDING".equals(bill.getCategory()))
                 .filter(bill -> scopedOrderIds.contains(bill.getOrdId()))
@@ -90,14 +97,14 @@ public class LedgerPnlService {
         if (!ledgerSynced) {
             return new Summary(null, null, null, null, null, "LEDGER_SYNC_REQUIRED");
         }
-        List<TradeFillEntity> ownerFills = fills.findByUserName(owner).stream()
+        List<TradeFillEntity> ownerFills = fills.findByUserNameAndExchangeMode(owner, exchangeMode).stream()
                 .filter(LedgerPnlService::traceable)
                 .toList();
         Set<String> managedInstruments = ownerFills.stream()
                 .map(TradeFillEntity::getInstId)
                 .filter(value -> value != null && !value.isBlank())
                 .collect(Collectors.toSet());
-        List<AccountBillEntity> ownerBills = bills.findByUserName(owner);
+        List<AccountBillEntity> ownerBills = bills.findByUserNameAndExchangeMode(owner, exchangeMode);
         BigDecimal gross = ownerFills.stream()
                 .map(TradeFillEntity::getFillPnl).map(LedgerPnlService::zero).reduce(BigDecimal.ZERO, BigDecimal::add);
         BigDecimal fees = ownerFills.stream()

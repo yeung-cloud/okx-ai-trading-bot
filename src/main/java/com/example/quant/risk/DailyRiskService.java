@@ -1,6 +1,7 @@
 package com.example.quant.risk;
 
 import com.example.quant.config.AgentProperties;
+import com.example.quant.agent.platform.AccountDayRisk;
 import com.example.quant.ledger.LedgerPnlService;
 import com.example.quant.common.TradingDayResolver;
 import java.math.BigDecimal;
@@ -13,6 +14,16 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class DailyRiskService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private AccountDayRisk dayRisk;
+
     private final AgentProperties properties;
     private final DailyRiskStateRepository states;
     private final DailyRiskEntryClaimRepository claims;
@@ -87,28 +98,36 @@ public class DailyRiskService {
                 || !"EXCHANGE_RECENT_LEDGER".equals(summary.dataQuality())) {
             return Decision.blocked("DAILY_LEDGER_SYNC_REQUIRED");
         }
-        DailyRiskStateEntity state = states.findForUpdate(owner, day)
+        DailyRiskStateEntity state = states.findForUpdate(owner, day, exchangeMode)
                 .orElseGet(() -> newState(owner, day, accountEquity, effectiveNow, latestState(owner)));
-        if (entryKey != null && claims.findByUserNameAndTradeDayAndEntryKey(owner, day, entryKey).isPresent()) {
+        if (entryKey != null && claims.findByUserNameAndTradeDayAndEntryKeyAndExchangeMode(owner, day, entryKey, exchangeMode).isPresent()) {
             return Decision.allowed("DAILY_RISK_ENTRY_ALREADY_CLAIMED");
         }
-        if (claims.unsettledCloses(owner) > 0) return Decision.blocked("DAILY_RISK_PRIOR_CLOSE_UNSETTLED");
+        BigDecimal realized = summary.todayNetRealizedPnl();
+        BigDecimal reserved = BigDecimal.ZERO;
+        if (dayRisk != null) {
+            try {
+                var snapshot = dayRisk.read(owner, exchangeMode, day, entryKey);
+                realized = snapshot.realized();
+                reserved = snapshot.reserved();
+            } catch (AccountDayRisk.Incomplete incomplete) {
+                return Decision.blocked(incomplete.getMessage());
+            }
+        }
         BigDecimal baseline = positive(state.getStartingEquity(), accountEquity);
         BigDecimal maxDailyLoss;
         if (maxDailyLossPctOverride != null && maxDailyLossPctOverride.signum() > 0) {
             maxDailyLoss = baseline.multiply(percentRate(maxDailyLossPctOverride));
         } else {
             maxDailyLoss = baseline.multiply(percentRate(properties.risk().maxDailyLossPercent()));
-            if (contractLimits != null && contractLimits.maxDailyLossRate() != null) {
-                maxDailyLoss = maxDailyLoss.min(baseline.multiply(contractLimits.maxDailyLossRate()));
-            }
         }
-        BigDecimal reserved = claims.outstandingLoss(owner);
-        BigDecimal committedLoss = summary.todayNetRealizedPnl().min(BigDecimal.ZERO).abs()
-                .add(reserved == null ? BigDecimal.ZERO : reserved).add(projectedLoss);
+        if (contractLimits != null && contractLimits.maxDailyLossRate() != null) {
+            maxDailyLoss = maxDailyLoss.min(baseline.multiply(contractLimits.maxDailyLossRate()));
+        }
+        BigDecimal committedLoss = realized.min(BigDecimal.ZERO).abs().add(reserved).add(projectedLoss);
         if (committedLoss.compareTo(maxDailyLoss) > 0) return Decision.blocked("MAX_DAILY_LOSS_REACHED");
-        if (summary.todayNetRealizedPnl().signum() < 0
-                && summary.todayNetRealizedPnl().abs().compareTo(maxDailyLoss) >= 0) {
+        if (realized.signum() < 0
+                && realized.abs().compareTo(maxDailyLoss) >= 0) {
             return Decision.blocked("MAX_DAILY_LOSS_REACHED");
         }
         if (state.getEntryCount() >= Math.max(0, properties.risk().maxDailyTrades())) {
@@ -136,6 +155,7 @@ public class DailyRiskService {
         states.save(state);
         DailyRiskEntryClaimEntity claim = new DailyRiskEntryClaimEntity();
         claim.setUserName(owner);
+        claim.setExchangeMode(exchangeMode);
         claim.setTradeDay(day);
         claim.setEntryKey(entryKey);
         claim.setClaimedAt(effectiveNow);
@@ -146,9 +166,9 @@ public class DailyRiskService {
 
     @Transactional
     public void releaseDefinitiveFailure(String owner, String entryKey, Instant now) {
-        claims.findFirstByUserNameAndEntryKey(owner, entryKey).ifPresent(claim -> {
+        claims.findFirstByUserNameAndEntryKeyAndExchangeMode(owner, entryKey, exchangeMode).ifPresent(claim -> {
             if (!claim.isOutcomeRecorded()) {
-                states.findForUpdate(owner, claim.getTradeDay()).ifPresent(state -> {
+                states.findForUpdate(owner, claim.getTradeDay(), exchangeMode).ifPresent(state -> {
                     state.setEntryCount(Math.max(0, state.getEntryCount() - 1));
                     state.setUpdatedAt(now == null ? Instant.now() : now);
                     states.save(state);
@@ -165,11 +185,11 @@ public class DailyRiskService {
         }
         Instant effectiveNow = now == null ? Instant.now() : now;
         LocalDate outcomeDay = tradingDayResolver.tradingDate(effectiveNow);
-        claims.findFirstByUserNameAndEntryKey(owner, entryKey).ifPresent(claim -> {
+        claims.findFirstByUserNameAndEntryKeyAndExchangeMode(owner, entryKey, exchangeMode).ifPresent(claim -> {
             if (claim.isOutcomeRecorded()) {
                 return;
             }
-            DailyRiskStateEntity state = states.findForUpdate(owner, outcomeDay)
+            DailyRiskStateEntity state = states.findForUpdate(owner, outcomeDay, exchangeMode)
                     .orElseGet(() -> newState(owner, outcomeDay, BigDecimal.ZERO, effectiveNow, latestState(owner)));
             if (netPnl.signum() < 0) {
                 state.setConsecutiveLosses(state.getConsecutiveLosses() + 1);
@@ -187,7 +207,7 @@ public class DailyRiskService {
     }
 
     public boolean awaitsOutcome(String owner, String entryKey) {
-        return claims.existsByUserNameAndEntryKeyAndOutcomeRecordedFalse(owner, entryKey);
+        return claims.existsByUserNameAndEntryKeyAndOutcomeRecordedFalseAndExchangeMode(owner, entryKey, exchangeMode);
     }
 
     @Transactional
@@ -197,7 +217,7 @@ public class DailyRiskService {
         }
         Instant effectiveNow = now == null ? Instant.now() : now;
         LocalDate day = tradingDayResolver.tradingDate(effectiveNow);
-        states.findForUpdate(owner, day).ifPresent(state -> {
+        states.findForUpdate(owner, day, exchangeMode).ifPresent(state -> {
             state.setConsecutiveLosses(0);
             state.setLastLossAt(null);
             state.setEntryCount(0);
@@ -207,13 +227,14 @@ public class DailyRiskService {
     }
 
     private DailyRiskStateEntity latestState(String owner) {
-        return states.findFirstByUserNameOrderByTradeDayDesc(owner).orElse(null);
+        return states.findFirstByUserNameAndExchangeModeOrderByTradeDayDesc(owner, exchangeMode).orElse(null);
     }
 
-    private static DailyRiskStateEntity newState(String owner, LocalDate day, BigDecimal equity, Instant now,
+    private DailyRiskStateEntity newState(String owner, LocalDate day, BigDecimal equity, Instant now,
                                                   DailyRiskStateEntity previous) {
         DailyRiskStateEntity state = new DailyRiskStateEntity();
         state.setUserName(owner);
+        state.setExchangeMode(exchangeMode);
         state.setTradeDay(day);
         state.setStartingEquity(equity);
         // 跨交易日重置连续亏损计数（避免永久死锁），仅保留最近一次亏损时间以延续跨午夜短冷却。
@@ -237,5 +258,13 @@ public class DailyRiskService {
     public record Decision(boolean allowed, String reason) {
         static Decision allowed(String reason) { return new Decision(true, reason); }
         static Decision blocked(String reason) { return new Decision(false, reason); }
+    }
+
+    /** Funding repairs do not replay the historical loss streak or cooldown. */
+    @Transactional
+    public void correctRecordedNet(String owner, String entryKey, BigDecimal net) {
+        claims.findFirstByUserNameAndEntryKeyAndExchangeMode(owner, entryKey, exchangeMode)
+                .filter(DailyRiskEntryClaimEntity::isOutcomeRecorded)
+                .ifPresent(claim -> claim.setNetPnl(net));
     }
 }

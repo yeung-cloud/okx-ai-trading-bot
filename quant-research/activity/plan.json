@@ -1,0 +1,12 @@
+{
+  "name": "rolling-volume-v7",
+  "researchOnly": true,
+  "ordersEnabled": false,
+  "targetPerAssetPerMonth": 8,
+  "controls": [4, 16],
+  "riskCapPercent": 0.05,
+  "coverage": {"minActiveMonths": 48, "minTrades": 500, "maxQuietDays": 31},
+  "selection": "Calibrate each market on the last 3-4 months of eligible 8-hour peak relative volumes. Next month take the first qualifying setup per market per interval. No minimum trading quota, no fitting to profits, no change to production gates.",
+  "costs": "Use original per-side contract taker fee 5 bp plus 1 bp BTC or 5 bp ETH slippage. Reprice and resize when doubled. Compare original configured risk on the same signals.",
+  "audit": "Five-year continuous, 2022 standalone, 2023 onward, doubled friction, both pace controls, original risk and December 1-13 after the sample. Ongoing past-data reuse. All research locked."
+}

@@ -507,22 +507,25 @@ public class TradingAgentOrchestrator {
                                     return OrderExecutionResult.rejected("Agent 预算不足：" + reservation.reason());
                                 }
                             }
+                            PendingOrder pending;
                             try {
-                                PendingOrder pending = reservation != null
+                                pending = reservation != null
                                         ? pendingOrderService.createAutoPendingOrder(
                                                 MarketType.OKX_SWAP, plan, pendingOrderId,
                                                 perTradeMargin, reservation.reservationId(), null, null)
                                         : pendingOrderService.createPendingOrder(MarketType.OKX_SWAP, plan);
-                                createdOrderRef[0] = pending;
-                                return orderConfirmService.confirmAgentAuto(
-                                        pending.id(), perTradeMargin, agent.getMaxLeverage(),
-                                        null, agent.getMaxDailyLossPct());
                             } catch (RuntimeException ex) {
                                 if (reservation != null && budgetService != null) {
                                     budgetService.release(reservation.reservationId(), "AGENT_ORDER_CREATE_FAILED");
                                 }
                                 throw ex;
                             }
+                            // After creation only the order lifecycle can release this reservation.
+                            // A timeout or a lost local ACK may still represent a live exchange order.
+                            createdOrderRef[0] = pending;
+                            return orderConfirmService.confirmAgentAuto(
+                                    pending.id(), perTradeMargin, agent.getMaxLeverage(),
+                                    null, agent.getMaxDailyLossPct());
                         });
                         if (budgetBlockReasonRef[0] != null) {
                             errorCode = budgetBlockReasonRef[0];

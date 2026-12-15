@@ -1269,7 +1269,7 @@ class AutoTradeLifecycleServiceTest {
         winner.setStatus("CLOSE_SUBMITTING");
         when(closes.saveAndFlush(any(ClosePositionRecordEntity.class)))
                 .thenThrow(new DataIntegrityViolationException("duplicate close_cl_ord_id"));
-        when(closes.findByUserNameAndCloseClOrdId(any(), any()))
+        when(closes.findByUserNameAndCloseClOrdIdAndExchangeMode(any(), any(), any()))
                 .thenReturn(java.util.Optional.empty());
         when(closes.findByUserNameAndPendingOrderIdOrderByCreatedAtDesc(
                 "local-admin", order.id().toString())).thenReturn(List.of(winner));
@@ -1301,7 +1301,7 @@ class AutoTradeLifecycleServiceTest {
         failed.setStatus("CLOSE_FAILED_BEFORE_SEND");
         when(closes.saveAndFlush(any(ClosePositionRecordEntity.class)))
                 .thenThrow(new DataIntegrityViolationException("duplicate pending_order_id"));
-        when(closes.findByUserNameAndCloseClOrdId(any(), any()))
+        when(closes.findByUserNameAndCloseClOrdIdAndExchangeMode(any(), any(), any()))
                 .thenReturn(java.util.Optional.empty());
         when(closes.findByUserNameAndPendingOrderIdOrderByCreatedAtDesc(
                 "local-admin", order.id().toString())).thenReturn(List.of(failed));

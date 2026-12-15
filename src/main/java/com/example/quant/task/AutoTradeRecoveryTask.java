@@ -30,6 +30,13 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class AutoTradeRecoveryTask {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private static final Logger log = LoggerFactory.getLogger(AutoTradeRecoveryTask.class);
     private static final Set<OrderStatus> RELEASE_RESERVED_STATUSES = EnumSet.of(
             OrderStatus.REJECTED,
@@ -166,6 +173,7 @@ public class AutoTradeRecoveryTask {
         // 即使所有 Agent 已暂停或删除，只要账户仍有未平持仓或未完结订单，仍必须继续执行生命周期保护与超时平仓
         if (exchangePositionRepository != null) {
             exchangePositionRepository.findByOwnershipNot("CLOSED").stream()
+                    .filter(row -> exchangeMode.equals(row.getExchangeMode()))
                     .filter(pos -> pos.getSize() != null && pos.getSize().signum() > 0)
                     .map(com.example.quant.account.ExchangePositionEntity::getUserName)
                     .filter(AutoTradeRecoveryTask::hasText)
@@ -173,6 +181,7 @@ public class AutoTradeRecoveryTask {
         }
         if (pendingOrderRepository != null) {
             pendingOrderRepository.findByStatusIn(ACTIVE_LIFECYCLE_ORDER_STATUSES).stream()
+                    .filter(row -> exchangeMode.equals(row.getExchangeMode()))
                     .map(com.example.quant.order.PendingOrderEntity::getUserName)
                     .filter(AutoTradeRecoveryTask::hasText)
                     .forEach(ownersToRecover::add);

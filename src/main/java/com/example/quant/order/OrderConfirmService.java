@@ -7,6 +7,7 @@ import com.example.quant.agent.budget.AutoTradeBudgetService;
 import com.example.quant.agent.market.OrderBookLiquidityService;
 import com.example.quant.agent.market.OrderBookLiquiditySnapshot;
 import com.example.quant.agent.plan.TradePlanRecordService;
+import com.example.quant.agent.platform.SingleSymbolAccountLock;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.config.AgentProperties;
 import com.example.quant.okxtrade.OkxTradeAdapter;
@@ -56,6 +57,8 @@ public class OrderConfirmService {
     private final TradePlanRecordService tradePlanRecordService;
     private final AutoTradeBudgetService budgetService;
     private final Clock clock;
+    @Autowired
+    private SingleSymbolAccountLock accountLock;
     private com.example.quant.observability.QuantObservabilityService observabilityService;
 
     @Autowired(required = false)
@@ -365,14 +368,16 @@ public class OrderConfirmService {
                 }
             }
             order.markConfirmed(now);
-            order.transition(OrderStatus.CONFIRMED, OrderStatus.SUBMITTING);
+            if (!order.transition(OrderStatus.CONFIRMED, OrderStatus.SUBMITTING)) {
+                return OrderExecutionResult.rejected("订单状态已变化，等待对账");
+            }
             log.info("Risk passed, submitting OKX order id={} instId={} side={} posSide={} ordType={} tdMode={} size={} px={}",
                     order.id(), order.instId(), order.side(), order.posSide(), order.orderType(), order.tdMode(),
                     order.size(), order.price());
             OrderExecutionResult acceptedResult = null;
             Instant orderSentTime = clock.instant();
             try {
-                OrderExecutionResult result = okxTradeAdapter.placeOrder(order);
+                OrderExecutionResult result = submitUnderAccountLock(owner, order, autoFixedMargin && !agentManagedAuto);
                 Instant ackTime = clock.instant();
                 if (result.submitted()) acceptedResult = result;
                 if (result.submitted()) {
@@ -440,6 +445,26 @@ public class OrderConfirmService {
                 throw new OrderSubmitStatusUnknownException(ex.getMessage(), ex);
             }
         }
+    }
+
+    private OrderExecutionResult submitUnderAccountLock(String owner, PendingOrder order, boolean runtimeSwitchRequired) {
+        if (accountLock == null) return okxTradeAdapter.placeOrder(order);
+        var entered = new java.util.concurrent.atomic.AtomicBoolean();
+        OrderExecutionResult result;
+        try {
+            result = accountLock.run(owner, () -> {
+                if (runtimeSwitchRequired && systemControlService != null && !systemControlService.autoTradeEnabled())
+                    throw new OrderNotSubmittedException("AUTO_TRADE_STOPPED", null);
+                entered.set(true);
+                return okxTradeAdapter.placeOrder(order);
+            });
+        } catch (RuntimeException failure) {
+            if (entered.get() || failure instanceof OrderNotSubmittedException) throw failure;
+            throw new OrderNotSubmittedException("ACCOUNT_ENTRY_LOCK_FAILED", failure);
+        }
+        if (!entered.get()) throw new OrderNotSubmittedException("ACCOUNT_ENTRY_BUSY", null);
+        if (result == null) throw new IllegalStateException("ACCOUNT_ENTRY_RESULT_UNKNOWN");
+        return result;
     }
 
     private static final BigDecimal MIN_AGENT_WEIGHTED_NET_RISK_REWARD = new BigDecimal("1.20");

@@ -12,7 +12,7 @@ import java.util.UUID;
 
 @Entity
 @Table(name = "pending_order_state")
-public class PendingOrderEntity {
+public class PendingOrderEntity extends com.example.quant.common.ExchangeScoped {
     @jakarta.persistence.Version
     @Column(name = "state_version", nullable = false)
     private Long stateVersion;
@@ -263,5 +263,13 @@ public class PendingOrderEntity {
 
     public void setExternalOrderId(String externalOrderId) {
         this.externalOrderId = externalOrderId;
+    }
+
+    public String getStatus() { return status; }
+    public Instant getUpdatedAt() { return updatedAt; }
+
+    public boolean mayHaveBeenSubmitted() {
+        return ("REJECTED".equals(status) && externalOrderId != null && !externalOrderId.isBlank())
+                || ("ENTRY_TIMEOUT_CANCELLED".equals(status) && submittedAt != null);
     }
 }

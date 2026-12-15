@@ -95,7 +95,7 @@ class SingleSymbolRealtimeTradingEngineTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"1.0,false,false,0.56,44.8", "0.6,true,false,0.16,12.8", "0.6,true,true,0.16,12.8"})
+    @CsvSource({"1.0,false,false,0.03,2.4", "0.6,true,false,0.01,0.8", "0.6,true,true,0.01,0.8"})
     void engineRespects1MinuteWarmupThenOpensWithFixedMarginAndContinuesAfterTpClose(
             double confidence, boolean losingStreak, boolean rangeMode,
             BigDecimal expectedContracts, BigDecimal expectedMargin) throws Exception {
@@ -155,7 +155,7 @@ class SingleSymbolRealtimeTradingEngineTest {
         snapshot.putArray("asks").addArray().add("80000").add("500");
         when(restClient.publicGet(startsWith("/api/v5/market/books?"))).thenReturn(book);
         when(restClient.privateGet("/api/v5/account/balance")).thenReturn(
-                om.readTree("{\"code\":\"0\",\"data\":[{\"details\":[{\"ccy\":\"USDT\",\"availBal\":\"1000\"}]}]}"));
+                om.readTree("{\"code\":\"0\",\"data\":[{\"totalEq\":\"1000\",\"details\":[{\"ccy\":\"USDT\",\"availBal\":\"1000\"}]}]}"));
         when(restClient.privateGet(startsWith("/api/v5/account/max-size?"))).thenReturn(
                 om.readTree("{\"code\":\"0\",\"data\":[{\"instId\":\"BTC-USDT-SWAP\",\"maxBuy\":\"500\"}]}"));
         when(restClient.publicGet(startsWith("/api/v5/public/instruments?"))).thenReturn(okResp);
@@ -196,9 +196,15 @@ class SingleSymbolRealtimeTradingEngineTest {
         when(agentRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
         when(runRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
+        SingleSymbolProperties props = new SingleSymbolProperties();
         SingleSymbolRealtimeTradingEngine engine = new SingleSymbolRealtimeTradingEngine(
                 agentRepo, runRepo, store, gateway, rulesProvider, posModeProvider,
-                positionSnapshotService, restClient, new SingleSymbolProperties(), null, om, new ExitPolicyResolver());
+                positionSnapshotService, restClient, props, null, om, new ExitPolicyResolver());
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> engine.processAgent(99L, true));
+        props.setEnabled(true);
+        props.setAllowedTradingMode(com.example.quant.config.TradingMode.LIVE);
+        assertNull(engine.processAgent(99L, false));
+        props.setAllowedTradingMode(com.example.quant.config.TradingMode.DEMO);
 
         // 1. 预热期内不应下单
         assertNull(engine.processAgent(99L, false));
@@ -331,6 +337,7 @@ class SingleSymbolRealtimeTradingEngineTest {
         assertEquals(0, new BigDecimal("15").compareTo(agent.getCumulativeRealizedPnlUsdt()));
         assertEquals(0, new BigDecimal("65").compareTo(agent.currentEquityUsdt()));
         assertNull(engine.processAgent(99L, false));
+        assertNull(engine.processAgent(99L, true));
         verify(gateway, times(1)).placeOrder(any(), any());
 
         // 冷却结束后自动开下一单
@@ -338,7 +345,7 @@ class SingleSymbolRealtimeTradingEngineTest {
         AgentRunEntity nextRun = engine.processAgent(99L, false);
         assertNotNull(nextRun);
         assertEquals("OPEN_LONG", nextRun.getDecision());
-        assertEquals(0, new BigDecimal("48").compareTo(agent.getActiveMarginUsdt()));
+        assertEquals(0, new BigDecimal("6.4").compareTo(agent.getActiveMarginUsdt()));
         verify(gateway, times(2)).placeOrder(any(), any());
 
         // Exchange-side manual exit with remaining equity: close the ledger, pause, and do not reopen.
@@ -354,13 +361,14 @@ class SingleSymbolRealtimeTradingEngineTest {
 
         // Resume deliberately to exercise a separate budget-exhaustion exit.
         agent.setStatus(TradingAgentStatus.RUNNING);
+        agent.setNextTradeAt(Instant.now().minusSeconds(1));
         engine.processAgent(99L, true);
         // 4. 模拟亏损 -65 USDT → 净值归零 → 自动暂停不再开单
         ObjectNode lossResp = om.createObjectNode();
         lossResp.put("code", "0");
         lossResp.putArray("data").addObject()
                 .put("posSide", "long").put("instId", "BTC-USDT-SWAP").put("mgnMode", "isolated")
-                .put("type", "2").put("closeTotalPos", "0.6").put("closeAvgPx", "80123").put("fee", "-0.10")
+                .put("type", "2").put("closeTotalPos", lastOrder.get().get("sz").toString()).put("closeAvgPx", "80123").put("fee", "-0.10")
                 .put("cTime", now.toEpochMilli())
                 .put("realizedPnl", "-80.0")
                 .put("uTime", String.valueOf(Instant.now().toEpochMilli()));

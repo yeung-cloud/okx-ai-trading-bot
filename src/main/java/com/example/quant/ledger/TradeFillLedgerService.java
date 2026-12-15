@@ -10,6 +10,13 @@ import java.util.List;
 
 @Service
 public class TradeFillLedgerService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private final TradeFillRepository repository;
 
     public TradeFillLedgerService(TradeFillRepository repository) {
@@ -17,14 +24,15 @@ public class TradeFillLedgerService {
     }
 
     public void record(TradeOrderEntity order, OkxCurrentOrderService.Fill fill) {
-        if (order == null || fill == null || blank(fill.tradeId())) {
+        if (order == null || !exchangeMode.equals(order.getExchangeMode()) || fill == null || blank(fill.tradeId())) {
             return;
         }
-        if (repository.findByUserNameAndInstIdAndTradeId(
-                order.getUserName(), order.getInstId(), fill.tradeId()).isPresent()) {
+        if (repository.findByUserNameAndInstIdAndTradeIdAndExchangeMode(
+                order.getUserName(), order.getInstId(), fill.tradeId(), exchangeMode).isPresent()) {
             return;
         }
         TradeFillEntity row = new TradeFillEntity();
+        row.setExchangeMode(exchangeMode);
         row.setUserName(order.getUserName());
         row.setTradePlanId(order.getTradePlanId());
         row.setPendingOrderId(order.getPendingOrderId());
@@ -44,14 +52,15 @@ public class TradeFillLedgerService {
     }
 
     public void record(ClosePositionRecordEntity close, String ordId, OkxCurrentOrderService.Fill fill) {
-        if (close == null || fill == null || blank(fill.tradeId()) || blank(ordId)) {
+        if (close == null || !exchangeMode.equals(close.getExchangeMode()) || fill == null || blank(fill.tradeId()) || blank(ordId)) {
             return;
         }
-        if (repository.findByUserNameAndInstIdAndTradeId(
-                close.getUserName(), close.getInstId(), fill.tradeId()).isPresent()) {
+        if (repository.findByUserNameAndInstIdAndTradeIdAndExchangeMode(
+                close.getUserName(), close.getInstId(), fill.tradeId(), exchangeMode).isPresent()) {
             return;
         }
         TradeFillEntity row = new TradeFillEntity();
+        row.setExchangeMode(exchangeMode);
         row.setUserName(close.getUserName());
         row.setPendingOrderId(close.getPendingOrderId());
         row.setInstId(close.getInstId());
@@ -74,14 +83,16 @@ public class TradeFillLedgerService {
             return List.of();
         }
         List<TradeFillEntity> rows = repository.findByUserNameAndPendingOrderId(userName, pendingOrderId);
-        return rows == null ? List.of() : rows;
+        return rows == null ? List.of() : rows.stream()
+                .filter(row -> exchangeMode.equals(row.getExchangeMode())).toList();
     }
 
     private void save(TradeFillEntity row) {
         try {
             repository.saveAndFlush(row);
-        } catch (DataIntegrityViolationException ignored) {
-            // Database unique key is the final duplicate-event guard.
+        } catch (DataIntegrityViolationException conflict) {
+            if (repository.findByUserNameAndInstIdAndTradeIdAndExchangeMode(
+                    row.getUserName(), row.getInstId(), row.getTradeId(), exchangeMode).isEmpty()) throw conflict;
         }
     }
 

@@ -12,7 +12,7 @@ import java.time.Instant;
 
 @Entity
 @Table(name = "trade_order")
-public class TradeOrderEntity {
+public class TradeOrderEntity extends com.example.quant.common.ExchangeScoped {
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;

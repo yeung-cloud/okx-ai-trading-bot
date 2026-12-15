@@ -329,7 +329,8 @@ public class ClosePositionRecoveryService {
         if (currentOrderService == null) {
             return;
         }
-        List<ClosePositionRecordEntity> closed = closePositionRecordRepository.findByUserNameAndStatus(currentUsername(), "CLOSED");
+        List<ClosePositionRecordEntity> closed = closePositionRecordRepository.findByUserNameAndStatus(currentUsername(), "CLOSED")
+                .stream().filter(this::inCurrentExchange).toList();
         closed.stream()
                 .filter(record -> hasText(record.getCloseClOrdId()))
                 .filter(record -> record.getRealizedPnl() == null || record.getFee() == null)
@@ -341,9 +342,12 @@ public class ClosePositionRecoveryService {
                 });
         if (dailyRiskService != null) {
             for (var record : closed) {
-                if (hasText(record.getPendingOrderId())
-                        && dailyRiskService.awaitsOutcome(currentUsername(), record.getPendingOrderId())) {
-                    recordDailyRiskOutcome(record, now);
+                if (record.getSingleSymbolAgentId() != null || !hasText(record.getPendingOrderId())) continue;
+                if (record.getUpdatedAt() != null && record.getUpdatedAt().isBefore(now.minus(Duration.ofDays(2))))
+                    continue;
+                boolean pending = dailyRiskService.awaitsOutcome(currentUsername(), record.getPendingOrderId());
+                if (pending || (record.getFundingFee() == null && closedPositionFunding != null)) {
+                    recordDailyRiskOutcome(record, now, pending);
                 }
             }
         }
@@ -358,14 +362,18 @@ public class ClosePositionRecoveryService {
     }
 
     public List<String> ownersWithUnresolvedCloses() {
-        return closePositionRecordRepository.findOwnersWithStatusIn(UNRESOLVED);
+        var owners = new java.util.LinkedHashSet<>(closePositionRecordRepository.findOwnersWithStatusIn(UNRESOLVED));
+        Instant now = Instant.now();
+        owners.addAll(closePositionRecordRepository.fundingDueOwners(exchangeMode(), now.minus(Duration.ofDays(2)), now));
+        return List.copyOf(owners);
     }
 
     private List<ClosePositionRecordEntity> unresolvedCloseRecords() {
         String username = currentUsername();
         List<ClosePositionRecordEntity> records = new ArrayList<>();
         for (String status : UNRESOLVED) {
-            records.addAll(closePositionRecordRepository.findByUserNameAndStatus(username, status));
+            records.addAll(closePositionRecordRepository.findByUserNameAndStatus(username, status).stream()
+                    .filter(this::inCurrentExchange).toList());
         }
         return records;
     }
@@ -428,6 +436,7 @@ public class ClosePositionRecoveryService {
         }
 
         ClosePositionRecordEntity record = new ClosePositionRecordEntity();
+        record.setExchangeMode(exchangeMode());
         record.setUserName(currentUsername());
         record.setInstId(order.instId());
         record.setPosSide(order.posSide());
@@ -505,6 +514,7 @@ public class ClosePositionRecoveryService {
         }
         List<ClosePositionRecordEntity> matches = closePositionRecordRepository
                 .findByUserNameAndStatus(currentUsername(), "CLOSED").stream()
+                .filter(this::inCurrentExchange)
                 .filter(record -> record != null && record.getSingleSymbolAgentId() == null && !hasText(record.getPendingOrderId()))
                 .filter(record -> "MANUAL".equals(record.getSource()))
                 .filter(record -> "COMPLETE".equals(record.getPnlCompleteness()))
@@ -546,6 +556,7 @@ public class ClosePositionRecoveryService {
             return new ProtectionCancelRetryResult(0, 0);
         }
         List<TradeOrderEntity> failedProtections = tradeOrderRepository.findByStatus("PROTECTION_CANCEL_FAILED").stream()
+                .filter(row -> exchangeMode().equals(row.getExchangeMode()))
                 .filter(ClosePositionRecoveryService::ownedByCurrentUser)
                 .toList();
         int retried = 0;
@@ -611,6 +622,7 @@ public class ClosePositionRecoveryService {
         }
         List<TradeOrderEntity> protections = new ArrayList<>(tradeOrderRepository
                 .findByInstIdAndReduceOnlyTrueAndStatusIn(record.getInstId(), ACTIVE_PROTECTION_STATUSES).stream()
+                .filter(row -> exchangeMode().equals(row.getExchangeMode()))
                 .filter(ClosePositionRecoveryService::ownedByCurrentUser)
                 .filter(protection -> matchesPositionSide(record, protection))
                 .filter(protection -> !hasText(record.getPendingOrderId())
@@ -620,6 +632,7 @@ public class ClosePositionRecoveryService {
             List<TradeOrderEntity> boundProtections = tradeOrderRepository
                     .findByPendingOrderIdAndReduceOnlyTrueAndStatusIn(
                             record.getPendingOrderId(), ACTIVE_PROTECTION_STATUSES).stream()
+                .filter(row -> exchangeMode().equals(row.getExchangeMode()))
                     .filter(ClosePositionRecoveryService::ownedByCurrentUser)
                     .toList();
             for (TradeOrderEntity protection : boundProtections) {
@@ -719,6 +732,10 @@ public class ClosePositionRecoveryService {
     }
 
     private void recordDailyRiskOutcome(ClosePositionRecordEntity record, Instant now) {
+        recordDailyRiskOutcome(record, now, true);
+    }
+
+    private void recordDailyRiskOutcome(ClosePositionRecordEntity record, Instant now, boolean pending) {
         if (dailyRiskService == null || record == null || !hasText(record.getPendingOrderId())
                 || record.getRealizedPnl() == null || record.getFee() == null) {
             return;
@@ -741,14 +758,23 @@ public class ClosePositionRecoveryService {
                 if (bought.signum() <= 0 || bought.compareTo(sold) != 0) return;
                 netPnl = allFillsNet;
                 if (record.getFundingFee() == null && closedPositionFunding != null) {
+                    if (record.getNextAttemptAt() != null && now.isBefore(record.getNextAttemptAt())) return;
                     try {
                         closedPositionFunding.lookup(record, fills, bought, allFillsNet).ifPresent(value -> {
                             record.setFundingFee(value);
-                            closePositionRecordRepository.save(record);
+                            record.setNextAttemptAt(null);
+                            if ("FUNDING_HISTORY_RECONCILIATION_PENDING".equals(record.getRecoveryResult()))
+                                record.setRecoveryResult("FUNDING_RECONCILED");
                         });
                     } catch (RuntimeException unavailable) {
+                        // An unavailable history page and an incomplete page use the same delayed retry.
+                    }
+                    if (record.getFundingFee() == null) {
+                        record.setNextAttemptAt(now.plusSeconds(60));
                         record.setRecoveryResult("FUNDING_HISTORY_RECONCILIATION_PENDING");
                     }
+                    closePositionRecordRepository.save(record);
+                    if (record.getFundingFee() == null) return;
                 }
             } else if (record.getPendingOrderId() != null) {
                 try {
@@ -764,7 +790,15 @@ public class ClosePositionRecoveryService {
             // Unknown funding must not reset a loss streak based on an unverified positive outcome.
             return;
         }
-        dailyRiskService.recordReconciledOutcome(record.getUserName(), record.getPendingOrderId(), netPnl, now);
+        if (pending) {
+            Instant closedAt = record.getUpdatedAt();
+            var days = new com.example.quant.common.TradingDayResolver();
+            Instant outcomeTime = closedAt != null && days.tradingDate(closedAt).isBefore(days.tradingDate(now))
+                    ? closedAt : now;
+            dailyRiskService.recordReconciledOutcome(record.getUserName(), record.getPendingOrderId(), netPnl, outcomeTime);
+        } else if (record.getFundingFee() != null) {
+            dailyRiskService.correctRecordedNet(record.getUserName(), record.getPendingOrderId(), netPnl);
+        }
     }
 
     private void recordEvent(ClosePositionRecordEntity record, TradeEventType eventType, String oldStatus,
@@ -862,5 +896,15 @@ public class ClosePositionRecoveryService {
         public CloseRecoveryResult(int closed) {
             this(closed, 0, 0);
         }
+    }
+
+    private String exchangeMode() {
+        return trading == null ? "UNKNOWN" : trading.mode().name();
+    }
+
+    private boolean inCurrentExchange(ClosePositionRecordEntity receipt) {
+        String mode = receipt.getSingleSymbolAgentId() == null
+                ? receipt.getExchangeMode() : receipt.getFixedSymbolExchangeMode();
+        return trading == null || exchangeMode().equals(mode);
     }
 }

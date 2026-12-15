@@ -1,0 +1,12 @@
+{
+  "name": "ny-window-v5",
+  "researchOnly": true,
+  "exploration": "2021-09 through 2022-12, compared 08:35, 09:35, morning, weekend and full time screens, strength, volume and market direction. Reuses five-year data from earlier trials. No inference of scheduled announcements or of causation.",
+  "priorWindow": ["2020-06-24","2020-07-01","2020-09-24"],
+  "review": ["2023-01-01","2026-12-01"],
+  "variants": ["sync","strong","volume"],
+  "sync": "Weekday 08:35 New York. Last 5-minute return at least 0.3% absolute and same direction for both spot assets. Calm follows hourly trend. Nervous needs 4x previous day mean volume, half size. Range requires a confirmed rejection of the outer band with at least 2x friction to the mean. BTC first.",
+  "strong": "Same with 0.6% minimum.",
+  "volume": "Same as sync but require 4x volume even when calm or ranging.",
+  "selection": "Same rolling selection as V4, prior 3-4 months, score positive and at least 8 trades, else cash. The sync variant is also the prespecified standalone diagnostic on full, 2022, post-exploration and doubled costs. All three fixed rules tested in the additional earlier summer window."
+}

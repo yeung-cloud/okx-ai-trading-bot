@@ -289,7 +289,10 @@ public class TradingAgentService {
         entity.setLastErrorCode(null);
         entity.setStartedAt(now);
         if (isSingleSymbol && (entity.getActivePositionSide() == null || entity.getActivePositionSide().isBlank())) {
-            entity.setNextTradeAt(now.plusSeconds(60)); // 启动后 1 分钟准时开首单
+            Instant warmupEnd = now.plusSeconds(60);
+            if (entity.getNextTradeAt() == null || entity.getNextTradeAt().isBefore(warmupEnd)) {
+                entity.setNextTradeAt(warmupEnd);
+            }
         }
         entity.setUpdatedAt(now);
         TradingAgentEntity saved = agentRepository.save(entity);

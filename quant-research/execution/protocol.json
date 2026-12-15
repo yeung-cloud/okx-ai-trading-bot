@@ -1,0 +1,15 @@
+{
+  "name": "execution-confirmation-v3",
+  "base": "V2 impulse",
+  "variants": ["follow", "pullback", "spot"],
+  "researchOnly": true,
+  "definitions": {
+    "follow": "Allow entry only if the next completed 5-minute close continues in the signal direction. Enter on the following open.",
+    "pullback": "Allow entry only if the next completed 5-minute bar retraces up to 0.5 pre-signal ATR, then enter on the next open.",
+    "spot": "Require matching 15-minute BTC and ETH spot momentum, and own spot 5-minute volume at least twice its preceding 24-hour mean. No extra delay."
+  },
+  "reuse": "Retain all V2 regime, settlement and sizing limits. One signal per symbol per UTC eight hours. Rescreen time and risk at the effective entry. No limits filled on touch, no discounted costs.",
+  "priorWindow": ["2020-12-25", "2021-01-01", "2021-03-25"],
+  "activityDiagnostic": {"fiveYearEntries": 100, "activeMonths": 12, "bearEntries": 8},
+  "admission": "Only retest in research. For the rolling run pick the highest positive prior return minus minute drawdown with at least eight entries or stay in cash. Report all three standalone runs regardless of rank and the previously unused earlier period per rule, without choosing a new winner from these results. No orders."
+}

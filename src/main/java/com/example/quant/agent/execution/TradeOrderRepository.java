@@ -10,15 +10,15 @@ public interface TradeOrderRepository extends JpaRepository<TradeOrderEntity, Lo
 
     Optional<TradeOrderEntity> findFirstByOkxOrdId(String okxOrdId);
 
-    Optional<TradeOrderEntity> findFirstByUserNameAndOkxOrdId(String userName, String okxOrdId);
+    Optional<TradeOrderEntity> findFirstByUserNameAndOkxOrdIdAndExchangeMode(String userName, String okxOrdId, String exchangeMode);
 
     Optional<TradeOrderEntity> findFirstByClOrdId(String clOrdId);
 
-    Optional<TradeOrderEntity> findFirstByUserNameAndClOrdId(String userName, String clOrdId);
+    Optional<TradeOrderEntity> findFirstByUserNameAndClOrdIdAndExchangeMode(String userName, String clOrdId, String exchangeMode);
 
     List<TradeOrderEntity> findByStatus(String status);
 
-    long countByUserNameAndStatusIn(String userName, Collection<String> statuses);
+    long countByUserNameAndStatusInAndExchangeMode(String userName, Collection<String> statuses, String exchangeMode);
 
     List<TradeOrderEntity> findByPendingOrderIdOrderByCreatedAtAsc(String pendingOrderId);
 

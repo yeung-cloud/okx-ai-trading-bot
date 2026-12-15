@@ -25,6 +25,12 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class PendingOrderServiceTest {
+    @Test
+    void autoReservationPreservesGeneratedIdAcrossReloadWhenNoCustomIdWasSupplied() {
+        var order = autoReservedOrder(null);
+        assertThat(order.clientOrderId()).startsWith("qa").hasSize(32);
+        assertThat(PendingOrderEntity.from(order, "alice").toDomain().clientOrderId()).isEqualTo(order.clientOrderId());
+    }
 
     @Test
     void rejectsPendingOrderForAShareMarket() {

@@ -29,6 +29,17 @@ public class AccountSnapshotService {
         this.trading = trading;
     }
 
+    /** Trading must never substitute spendable cash or available margin for account equity. */
+    public BigDecimal verifiedEquity() {
+        JsonNode response = okxRestClient.privateGet("/api/v5/account/balance");
+        if (response == null || !"0".equals(response.path("code").asText())
+                || !response.path("data").isArray() || response.path("data").size() != 1)
+            throw new IllegalStateException("ACCOUNT_EQUITY_UNAVAILABLE");
+        BigDecimal equity = reportedDecimal(response.path("data").get(0), "totalEq");
+        if (equity == null || equity.signum() <= 0) throw new IllegalStateException("ACCOUNT_EQUITY_UNAVAILABLE");
+        return equity;
+    }
+
     public AccountSummary summary() {
         try {
             JsonNode data = okxRestClient.privateGet("/api/v5/account/balance").path("data");

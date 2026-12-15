@@ -79,8 +79,8 @@ class OkxCurrentOrderSyncServiceTest {
     @Test
     void upsertsCurrentOkxNormalAndAlgoOrdersIntoTradeOrder() {
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
-        when(repository.findFirstByUserNameAndOkxOrdId(any(), any())).thenReturn(Optional.empty());
-        when(repository.findFirstByUserNameAndClOrdId(any(), any())).thenReturn(Optional.empty());
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode(any(), any(), any())).thenReturn(Optional.empty());
+        when(repository.findFirstByUserNameAndClOrdIdAndExchangeMode(any(), any(), any())).thenReturn(Optional.empty());
         when(repository.save(any(TradeOrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
         OkxCurrentOrderSyncService service = new OkxCurrentOrderSyncService(
                 new OkxCurrentOrderService(new CurrentOrderGateway()),
@@ -109,7 +109,7 @@ class OkxCurrentOrderSyncServiceTest {
     @Test
     void normalizesBlankClientOrderIdsToNullBeforeSaving() {
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
-        when(repository.findFirstByUserNameAndOkxOrdId(any(), any())).thenReturn(Optional.empty());
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode(any(), any(), any())).thenReturn(Optional.empty());
         when(repository.save(any(TradeOrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
         OkxCurrentOrderSyncService service = new OkxCurrentOrderSyncService(
                 new OkxCurrentOrderService(new BlankClientIdCurrentOrderGateway()),
@@ -142,9 +142,9 @@ class OkxCurrentOrderSyncServiceTest {
         existing.setClOrdId("AUTOentry1");
         existing.setStatus("UNKNOWN_SUBMIT_STATUS");
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
-        when(repository.findFirstByUserNameAndOkxOrdId(any(), any())).thenReturn(Optional.empty());
-        when(repository.findFirstByUserNameAndClOrdId("local-admin", "AUTOentry1")).thenReturn(Optional.of(existing));
-        when(repository.findFirstByUserNameAndClOrdId("local-admin", "qa123sl")).thenReturn(Optional.empty());
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode(any(), any(), any())).thenReturn(Optional.empty());
+        when(repository.findFirstByUserNameAndClOrdIdAndExchangeMode("local-admin", "AUTOentry1", "UNKNOWN")).thenReturn(Optional.of(existing));
+        when(repository.findFirstByUserNameAndClOrdIdAndExchangeMode("local-admin", "qa123sl", "UNKNOWN")).thenReturn(Optional.empty());
         when(repository.save(any(TradeOrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
         OkxCurrentOrderSyncService service = new OkxCurrentOrderSyncService(
                 new OkxCurrentOrderService(new CurrentOrderGateway()),
@@ -175,8 +175,8 @@ class OkxCurrentOrderSyncServiceTest {
         stale.setFilledSize(new BigDecimal("4"));
         stale.setOkxUpdatedAt(Instant.ofEpochMilli(2000));
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
-        when(repository.findFirstByUserNameAndOkxOrdId(any(), any())).thenReturn(Optional.empty());
-        when(repository.findFirstByUserNameAndClOrdId(any(), any())).thenReturn(Optional.empty());
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode(any(), any(), any())).thenReturn(Optional.empty());
+        when(repository.findFirstByUserNameAndClOrdIdAndExchangeMode(any(), any(), any())).thenReturn(Optional.empty());
         org.springframework.test.util.ReflectionTestUtils.setField(stale, "id", 1L);
         when(repository.findById(1L)).thenReturn(Optional.of(stale));
         when(repository.findByStatus("PARTIALLY_FILLED")).thenReturn(List.of(stale));
@@ -214,7 +214,7 @@ class OkxCurrentOrderSyncServiceTest {
         order.setOkxOrdId("ord-1");
         order.setStatus("SUBMITTED");
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
-        when(repository.findFirstByUserNameAndOkxOrdId("alice", "ord-1")).thenReturn(Optional.of(order));
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode("alice", "ord-1", "UNKNOWN")).thenReturn(Optional.of(order));
         OkxOrderEventService ws = new OkxOrderEventService(repository, mock(TradeFillLedgerService.class));
         String filled = "filled".equals(wsState) ? "10" : "4";
         ObjectMapper json = new ObjectMapper();
@@ -349,7 +349,7 @@ class OkxCurrentOrderSyncServiceTest {
         when(repository.findByStatus("RECONCILING")).thenReturn(List.of());
         when(repository.findByStatus("ALGO_EFFECTIVE")).thenReturn(List.of());
         when(repository.findByStatus("ALGO_PARTIALLY_EFFECTIVE")).thenReturn(List.of());
-        when(repository.findFirstByUserNameAndOkxOrdId("alice", "child-xau"))
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode("alice", "child-xau", "UNKNOWN"))
                 .thenReturn(Optional.empty());
         when(repository.save(any(TradeOrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
         OkxCurrentOrderService current = mock(OkxCurrentOrderService.class);

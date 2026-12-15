@@ -24,6 +24,13 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Service
 public class SettledProfitService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private final SingleSymbolTradeRecordRepository fixedTrades;
     private final ClosePositionRecordRepository closes;
     private final TradeFillRepository fills;
@@ -47,7 +54,7 @@ public class SettledProfitService {
         LocalDate today = LocalDate.now(TradingDayResolver.BUSINESS_ZONE);
         Map<LocalDate, BigDecimal> days = new TreeMap<>();
         Set<OrderKey> fixedEntries = new HashSet<>();
-        for (var row : fixedTrades.findSettledExchangeTrades(owner)) {
+        for (var row : fixedTrades.findSettledExchangeTrades(owner, exchangeMode)) {
             if (fixedEntries.add(new OrderKey(row.getSymbol(), row.getOrderId()))) {
                 add(days, row.getClosedAt(), row.getRealizedPnlUsdt());
             }
@@ -57,6 +64,7 @@ public class SettledProfitService {
         Map<String, ClosePositionRecordEntity> lifecycles = new HashMap<>();
         Map<OrderKey, String> receiptOwners = new HashMap<>();
         for (var receipt : closes.findByUserNameAndStatus(owner, "CLOSED")) {
+            if (!exchangeMode.equals(receipt.getExchangeMode())) continue;
             String pending = receipt.getPendingOrderId();
             if (receipt.getSingleSymbolAgentId() != null || pending == null || pending.isBlank()) continue;
             lifecycles.put(pending, receipt); // Unique by (user_name, pending_order_id).
@@ -69,7 +77,7 @@ public class SettledProfitService {
         Map<String, List<TradeFillEntity>> lifecycleFills = new HashMap<>();
         Set<String> overlappingFixed = new HashSet<>();
         if (!lifecycles.isEmpty()) {
-            for (var fill : fills.findSettledLifecycleFills(owner)) {
+            for (var fill : fills.findSettledLifecycleFills(owner, exchangeMode)) {
                 OrderKey order = new OrderKey(fill.getInstId(), fill.getOrdId());
                 String pending = fill.getPendingOrderId();
                 // Reconciliation may adopt a manual close whose fills were saved before binding.
@@ -97,6 +105,10 @@ public class SettledProfitService {
     }
 
     private record Settlement(Instant closedAt, BigDecimal net) {}
+
+    public static boolean completeLifecycle(ClosePositionRecordEntity receipt, List<TradeFillEntity> fills) {
+        return settlement(receipt, fills) != null;
+    }
 
     private static Settlement settlement(ClosePositionRecordEntity receipt, List<TradeFillEntity> fills) {
         BigDecimal funding = receipt.getFundingFee();

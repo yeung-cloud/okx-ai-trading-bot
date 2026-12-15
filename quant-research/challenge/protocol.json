@@ -1,0 +1,16 @@
+{
+  "id": "restricted-frequency-v2",
+  "candidates": ["impulse", "retest", "exhaustion"],
+  "history": ["2021-09-01", "2026-12-01"],
+  "rollingStart": "2021-12-01",
+  "outside": [
+    ["earlier", "2021-03-25", "2021-04-01", "2021-09-01"],
+    ["recent", "2026-12-01", "2026-12-01", "2026-12-14"]
+  ],
+  "training": "First 3 months then previous 4 months. Rank by net return minus minute drawdown. Require at least 8 entries and positive training score or remain in cash for the next month.",
+  "selection": "For supplementary windows freeze one rule before opening those files. Use only first three months of 2021-09 through 2021-11. If no rule qualifies, test the least bad one for diagnosis only. Do not trade.",
+  "tests": "Compare Sharpe and drawdown to equal-weight spot in the rolling run, standalone 2022, and double-cost run. Also show unselected individual rules and fresh monthly accounts. Never join reset accounts to the primary equity curve.",
+  "frequency": "First eligible signal per asset per UTC eight-hour interval, skip the five minutes following and sixty minutes preceding scheduled funding. One position total.",
+  "leverage": "Unchanged risk rules. No increase in notional or trade risk. Base cost model unchanged.",
+  "ordersEnabled": false
+}

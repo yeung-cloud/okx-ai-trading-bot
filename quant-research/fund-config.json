@@ -1,0 +1,9 @@
+{
+  "version": 0,
+  "capital": 1000,
+  "minLeverage": 1,
+  "maxLeverage": 20,
+  "trade": {"amount": null, "percent": 0.5},
+  "daily": {"amount": null, "percent": 3},
+  "drawdown": {"amount": null, "percent": 15}
+}

@@ -31,6 +31,13 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class AutoTradeProfitService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private static final ZoneId DISPLAY_ZONE = TradingDayResolver.BUSINESS_ZONE;
     private static final BigDecimal ONE_HUNDRED = BigDecimal.valueOf(100);
 
@@ -118,7 +125,7 @@ public class AutoTradeProfitService {
                 .filter(record -> !Set.of("FAILED", "REJECTED", "CANCELLED", "ENTRY_TIMEOUT_CANCELLED")
                         .contains(nullToEmpty(record.getStatus()).toUpperCase()))
                 .toList();
-        List<TradeFillEntity> fills = tradeFillRepository == null ? List.of() : tradeFillRepository.findByUserName(username);
+        List<TradeFillEntity> fills = tradeFillRepository == null ? List.of() : tradeFillRepository.findByUserNameAndExchangeMode(username, exchangeMode);
         Set<String> entryFilledLifecycles = entryFilledLifecycles(username, submittedRecords, fills);
         int executedCount = entryFilledLifecycles.size();
         Set<String> autoPendingIds = records.stream().map(AutoTradeRecordEntity::getPendingOrderId)
@@ -162,7 +169,7 @@ public class AutoTradeProfitService {
                 ? closeProfit.todayRealizedNetPnl() : null;
 
         if (singleSymbolTradeRecordRepository != null) {
-            for (var trade : singleSymbolTradeRecordRepository.findSettledExchangeTrades(username)) {
+            for (var trade : singleSymbolTradeRecordRepository.findSettledExchangeTrades(username, exchangeMode)) {
                 realizedPnl = zeroIfNull(realizedPnl).add(trade.getRealizedPnlUsdt());
                 todayRealizedPnl = zeroIfNull(todayRealizedPnl);
                 if (today.equals(tradingDayResolver.tradingDate(trade.getClosedAt()))) {
@@ -320,6 +327,7 @@ public class AutoTradeProfitService {
         Set<String> closedPendingIds = new HashSet<>();
         for (ClosePositionRecordEntity record : closePositionRecordRepository
                 .findByUserNameOrderByCreatedAtDesc(username, Pageable.unpaged())) {
+            if (!exchangeMode.equals(record.getExchangeMode())) continue;
             if (!"CLOSED".equalsIgnoreCase(nullToEmpty(record.getStatus()))) {
                 continue;
             }

@@ -47,6 +47,14 @@ public class PositionSnapshotService {
     }
 
     private List<PositionSummary> readPositions(boolean strict) {
+        return readPositions(strict, false);
+    }
+
+    public List<PositionSummary> verifiedRiskPositions() {
+        return readPositions(true, true);
+    }
+
+    private List<PositionSummary> readPositions(boolean strict, boolean preserveUnknownRisk) {
         JsonNode response = okxRestClient.privateGet("/api/v5/account/positions?instType=SWAP");
         if (response == null || strict && (!"0".equals(response.path("code").asText())
                 || !response.path("data").isArray())) throw new IllegalStateException("无法确认交易所持仓");
@@ -62,13 +70,15 @@ public class PositionSnapshotService {
                 throw new IllegalStateException("交易所持仓缺少合约、方向或保证金模式");
             }
             if (strict) PositionSideMatcher.signedSize(instId, item.path("pos").asText());
-            OwnershipState state = ownership(instId, posSide);
+            // The risk gate counts every exchange leg, including positions outside our own lifecycle.
+            OwnershipState state = preserveUnknownRisk ? new OwnershipState("NOT_RECONCILED", "OWNERSHIP_UNKNOWN")
+                    : ownership(instId, posSide);
             positions.add(new PositionSummary(
                     instId,
                     posSide,
                     item.path("pos").asText(),
                     decimal(item, "avgPx"),
-                    decimal(item, "upl"),
+                    preserveUnknownRisk ? nullableDecimal(item, "upl") : decimal(item, "upl"),
                     margin,
                     initialMargin,
                     item.path("mgnMode").asText(""),
@@ -91,8 +101,9 @@ public class PositionSnapshotService {
             return new OwnershipState("NOT_RECONCILED", "OWNERSHIP_UNKNOWN");
         }
         String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
-        return ownership.findByUserNameAndInstIdAndPosSide(owner, instId,
-                        posSide == null || posSide.isBlank() ? "net" : posSide.trim().toLowerCase())
+        return ownership.findByUserNameAndInstIdAndPosSideAndExchangeMode(owner, instId,
+                        posSide == null || posSide.isBlank() ? "net" : posSide.trim().toLowerCase(),
+                        trading == null ? "UNKNOWN" : trading.mode().name())
                 .map(row -> new OwnershipState(row.getOwnership(), row.getReason()))
                 .orElseGet(() -> new OwnershipState("NOT_RECONCILED", "OWNERSHIP_UNKNOWN"));
     }

@@ -25,6 +25,26 @@ import org.junit.jupiter.api.Test;
 
 class OkxRestOrderGatewayTest {
     @Test
+    void readyAloneCannotAuthorizeEntriesOrLeverage() {
+        OkxRestClient client = mock(OkxRestClient.class);
+        TradingReadinessService readiness = new TradingReadinessService();
+        readiness.update(TradingEngineState.READY, "READY");
+        var gateway = gateway(client, readiness, TradingMode.DEMO, List.of());
+        assertThatThrownBy(() -> gateway.placeOrder(Map.of())).hasMessageContaining("ENTRY_GUARD_UNAVAILABLE");
+        assertThatThrownBy(() -> gateway.placeAlgoOrder(Map.of())).hasMessageContaining("ALGO_ENTRY_NOT_AUTHORIZED");
+        var risk = mock(com.example.quant.agent.platform.PreTradeRiskEngine.class);
+        gateway.configureEntryRisk(risk);
+        org.mockito.Mockito.doThrow(new IllegalStateException("KILL_SWITCH_ACTIVE")).when(risk).requireEntriesEnabled();
+        assertThatThrownBy(() -> gateway.setLeverage(Map.of())).hasMessageContaining("KILL_SWITCH_ACTIVE");
+        org.mockito.Mockito.doAnswer(call -> {
+            readiness.update(TradingEngineState.DEGRADED, "DISCONNECTED");
+            return null;
+        }).when(risk).verify(Map.of(), TradingMode.DEMO);
+        assertThatThrownBy(() -> gateway.placeOrder(Map.of())).isInstanceOf(OrderNotSubmittedException.class);
+        verifyNoInteractions(client);
+    }
+
+    @Test
     void hedgeAmendValidatesTheActualLegAndOmitsLocalSideFromTheWire() {
         OkxRestClient client = mock(OkxRestClient.class);
         var shortPosition = new PositionSummary("BTC-USDT-SWAP", "short", "3", BigDecimal.TEN,

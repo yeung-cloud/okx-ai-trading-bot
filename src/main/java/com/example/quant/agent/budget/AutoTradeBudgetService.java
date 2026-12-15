@@ -26,8 +26,16 @@ public class AutoTradeBudgetService {
         this(agentProperties, null);
     }
 
-    @Autowired
+    private final String exchangeMode;
+
     public AutoTradeBudgetService(AgentProperties agentProperties, BudgetReservationRepository repository) {
+        this(agentProperties, repository, null);
+    }
+
+    @Autowired
+    public AutoTradeBudgetService(AgentProperties agentProperties, BudgetReservationRepository repository,
+                                  com.example.quant.config.TradingProperties trading) {
+        this.exchangeMode = trading == null ? "UNKNOWN" : trading.mode().name();
         this.agentProperties = agentProperties == null ? new AgentProperties() : agentProperties;
         this.repository = repository;
         loadActiveReservations();
@@ -162,7 +170,7 @@ public class AutoTradeBudgetService {
         if (rows == null) {
             return List.of();
         }
-        return rows.stream().map(this::fromEntity).toList();
+        return rows.stream().filter(row -> exchangeMode.equals(row.getExchangeMode())).map(this::fromEntity).toList();
     }
 
     public synchronized Optional<BudgetReservation> reservation(UUID reservationId) {
@@ -186,7 +194,7 @@ public class AutoTradeBudgetService {
         if (repository != null) {
             Optional<BudgetReservationEntity> row = repository.findFirstByUserNameAndPendingOrderId(
                     currentUserName(), pendingOrderId.toString());
-            return row == null ? Optional.empty() : row.map(this::fromEntity);
+            return row == null ? Optional.empty() : row.filter(r -> exchangeMode.equals(r.getExchangeMode())).map(this::fromEntity);
         }
         return reservations.values().stream()
                 .filter(item -> currentUserName().equals(item.userName()))
@@ -301,6 +309,7 @@ public class AutoTradeBudgetService {
                     .toList();
         }
         List<BudgetReservation> active = rows.stream()
+                .filter(row -> exchangeMode.equals(row.getExchangeMode()))
                 .map(this::fromEntity)
                 .toList();
         Map<UUID, BudgetReservation> merged = new LinkedHashMap<>();
@@ -331,6 +340,7 @@ public class AutoTradeBudgetService {
             return;
         }
         BudgetReservationEntity entity = findEntity(reservation.reservationId()).orElseGet(BudgetReservationEntity::new);
+        entity.setExchangeMode(exchangeMode);
         entity.setReservationId(reservation.reservationId().toString());
         entity.setPlanId(reservation.planId() == null ? null : reservation.planId().toString());
         entity.setPendingOrderId(reservation.pendingOrderId() == null ? null : reservation.pendingOrderId().toString());
@@ -351,7 +361,7 @@ public class AutoTradeBudgetService {
     private Optional<BudgetReservationEntity> findEntity(UUID reservationId) {
         Optional<BudgetReservationEntity> row = repository.findByUserNameAndReservationId(
                 currentUserName(), reservationId.toString());
-        return row == null ? Optional.empty() : row;
+        return row == null ? Optional.empty() : row.filter(r -> exchangeMode.equals(r.getExchangeMode()));
     }
 
     private BudgetReservation fromEntity(BudgetReservationEntity entity) {

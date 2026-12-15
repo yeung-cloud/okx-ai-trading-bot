@@ -13,8 +13,8 @@ import java.time.LocalDate;
 
 @Entity
 @Table(name = "daily_risk_entry_claim", uniqueConstraints =
-        @UniqueConstraint(name = "uk_daily_risk_entry", columnNames = {"user_name", "trade_day", "entry_key"}))
-public class DailyRiskEntryClaimEntity {
+        @UniqueConstraint(name = "uk_daily_risk_entry", columnNames = {"user_name", "exchange_mode", "trade_day", "entry_key"}))
+public class DailyRiskEntryClaimEntity extends com.example.quant.common.ExchangeScoped {
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
@@ -46,4 +46,7 @@ public class DailyRiskEntryClaimEntity {
     public boolean isOutcomeRecorded() { return outcomeRecorded; }
     public void setOutcomeRecorded(boolean value) { outcomeRecorded = value; }
     public void setNetPnl(BigDecimal value) { netPnl = value; }
+
+    public BigDecimal getReservedLossUsdt() { return reservedLossUsdt; }
+    public BigDecimal getNetPnl() { return netPnl; }
 }

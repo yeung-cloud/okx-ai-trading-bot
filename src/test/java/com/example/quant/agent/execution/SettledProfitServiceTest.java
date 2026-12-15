@@ -79,6 +79,7 @@ class SettledProfitServiceTest {
         var trade = new SingleSymbolTradeRecordEntity();
         trade.setAgentId(100L); // History has no dependency on an extant agent.
         trade.setUserName(owner);
+        trade.setExchangeMode("UNKNOWN");
         trade.setSymbol(SYMBOL);
         trade.setOrderId(order);
         trade.setDirection("LONG");
@@ -123,5 +124,96 @@ class SettledProfitServiceTest {
         fill.setFillPnl(new BigDecimal(gross));
         fill.setFee(new BigDecimal(fee));
         return fill;
+    }
+
+    @Test
+    void sameExchangeIdIsIndependentAndLegacyFundingDoesNotPoisonAnotherDay() {
+        var other = fill("p2", "order", "same", "sell", "-50", "0", AFTER);
+        other.setExchangeMode("LIVE");
+        fills.save(other);
+        var partial = fill("p1", "order", "same", "sell", "-18", "0", AFTER);
+        partial.setExchangeMode("DEMO");
+        fills.saveAndFlush(partial);
+        var previous = receipt("alice", "old", "old-exit", BEFORE);
+        previous.setFundingFee(null);
+        closes.save(previous);
+        var trade = new SingleSymbolTradeRecordEntity();
+        trade.setUserName("alice");
+        trade.setSymbol(SYMBOL);
+        trade.setOrderId("fixed");
+        trade.setExchangeMode("DEMO");
+        trade.setStatus("CLOSED");
+        trade.setOpenedAt(AFTER);
+        trade.setClosedAt(AFTER);
+        trade.setRealizedPnlUsdt(new BigDecimal("-15"));
+        var day = LocalDate.of(2026, 11, 1);
+        var risk = new com.example.quant.agent.platform.AccountDayRisk(fills, bills, closes, fixed, claims, orders,
+                executions, symbol -> null, exchangeOrders);
+        var snapshot = risk.read("alice", "DEMO", day, null);
+        assertThat(snapshot.realized()).isEqualByComparingTo("-18");
+        trade.setDirection("LONG");
+        trade.setAgentId(101L);
+        trade.setContractSize(BigDecimal.ONE);
+        trade.setEntryPrice(BigDecimal.TEN);
+        trade.setMarginUsdt(BigDecimal.ONE);
+        fixed.saveAndFlush(trade);
+        assertThat(risk.read("alice", "DEMO", day, null).realized()).isEqualByComparingTo("-33");
+        assertThat(risk.read("alice", "LIVE", day, null).realized()).isEqualByComparingTo("-50");
+    }
+
+    @Autowired TradeOrderRepository exchangeOrders;
+    @Autowired com.example.quant.ledger.AccountBillRepository bills;
+    @Autowired com.example.quant.risk.DailyRiskEntryClaimRepository claims;
+    @Autowired com.example.quant.order.PendingOrderRepository orders;
+    @Autowired com.example.quant.agent.platform.SingleSymbolExecutionFillRepository executions;
+
+    @Test
+    void adoptedManualExitMustHaveUniqueOwnerInThisExchange() {
+        var close = receipt("alice", "life", "manual", AFTER);
+        close.setExchangeMode("DEMO");
+        closes.save(close);
+        var anonymous = fill(null, "manual", "exit", "sell", "-10", "-0.1", AFTER);
+        anonymous.setExchangeMode("DEMO");
+        fills.saveAndFlush(anonymous);
+        var other = receipt("alice", "live", "manual", AFTER);
+        other.setExchangeMode("LIVE");
+        closes.saveAndFlush(other);
+        assertThat(fills.findByUserNameAndPendingOrderId("alice", "life"))
+                .extracting(TradeFillEntity::getTradeId).containsExactly("exit");
+        assertThat(fills.findByUserNameAndPendingOrderId("alice", "live")).isEmpty();
+        var duplicate = receipt("alice", "another", "manual", AFTER);
+        duplicate.setExchangeMode("DEMO");
+        closes.saveAndFlush(duplicate);
+        assertThat(fills.findByUserNameAndPendingOrderId("alice", "life")).isEmpty();
+    }
+
+    @Test
+    void overnightFundingMustReconcileAndOnlyTodaysFillsAreCharged() {
+        var close = receipt("alice", "life", "exit", AFTER);
+        close.setExchangeMode("DEMO");
+        closes.save(close);
+        var opened = fill("life", "entry", "1", "buy", "0", "-0.20", BEFORE);
+        var closed = fill("life", "exit", "2", "sell", "-18", "-0.10", AFTER);
+        opened.setExchangeMode("DEMO");
+        closed.setExchangeMode("DEMO");
+        fills.saveAllAndFlush(java.util.List.of(opened, closed));
+        var risk = new com.example.quant.agent.platform.AccountDayRisk(fills, bills, closes, fixed, claims, orders,
+                executions, symbol -> null, exchangeOrders);
+        var day = LocalDate.of(2026, 11, 1);
+        assertThatThrownBy(() -> risk.read("alice", "DEMO", day, null))
+                .hasMessage("DAILY_RISK_PRIOR_CLOSE_UNSETTLED");
+        var bill = new com.example.quant.ledger.AccountBillEntity();
+        bill.setUserName("alice");
+        bill.setExchangeMode("DEMO");
+        bill.setInstId(SYMBOL);
+        bill.setBillId("funding");
+        bill.setType("8");
+        bill.setSubType("173");
+        bill.setCurrency("USDT");
+        bill.setBillTime(AFTER);
+        bill.setCategory("FUNDING");
+        bill.setPnl(new BigDecimal("-0.50"));
+        bills.saveAndFlush(bill);
+        assertThat(risk.read("alice", "DEMO", day, null).realized()).isEqualByComparingTo("-18.60");
     }
 }

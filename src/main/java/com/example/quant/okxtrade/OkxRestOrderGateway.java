@@ -1,5 +1,6 @@
 package com.example.quant.okxtrade;
 
+import com.example.quant.agent.platform.PreTradeRiskEngine;
 import com.example.quant.config.TradingProperties;
 import com.example.quant.config.TradingMode;
 import com.example.quant.crypto.OkxRestClient;
@@ -20,6 +21,12 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
     private final TradingMode tradingMode;
     private TradingReadinessService tradingReadinessService;
     private ExposureReductionGuard exposureReductionGuard;
+    private PreTradeRiskEngine entryRisk;
+
+    @Autowired
+    void configureEntryRisk(PreTradeRiskEngine entryRisk) {
+        this.entryRisk = entryRisk;
+    }
 
     public OkxRestOrderGateway(OkxRestClient okxRestClient) {
         this(okxRestClient, null);
@@ -63,7 +70,11 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
     @Override
     public JsonNode placeOrder(Map<String, Object> payload, TradingOperationContext context) {
         try {
-            requireTradingEnabled(context, stringPayload(payload));
+            var type = context == null ? TradingOperationType.OPEN_POSITION : context.operationType();
+            if (type != TradingOperationType.REDUCE_POSITION && type != TradingOperationType.OPEN_POSITION
+                    && type != TradingOperationType.ADD_POSITION)
+                throw new IllegalStateException("ORDER_OPERATION_MISMATCH");
+            requireTradingEnabled(context, stringPayload(payload), payload);
         } catch (RuntimeException ex) {
             throw new OrderNotSubmittedException("PRE_ORDER_SETUP_FAILED: " + ex.getMessage(), ex);
         }
@@ -215,6 +226,11 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
     @Override
     public JsonNode placeAlgoOrder(Map<String, String> payload, TradingOperationContext context) {
         try {
+            if (tradingMode.writesEnabled() && (context == null
+                    || (context.operationType() != TradingOperationType.PLACE_STOP_LOSS
+                    && context.operationType() != TradingOperationType.PLACE_TAKE_PROFIT
+                    && context.operationType() != TradingOperationType.REDUCE_POSITION)))
+                throw new IllegalStateException("ALGO_ENTRY_NOT_AUTHORIZED");
             requireTradingEnabled(context, payload);
         } catch (RuntimeException ex) {
             throw new OrderNotSubmittedException("PRE_ALGO_SETUP_FAILED: " + ex.getMessage(), ex);
@@ -280,6 +296,11 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
     }
 
     private void requireTradingEnabled(TradingOperationContext context, Map<String, String> payload) {
+        requireTradingEnabled(context, payload, null);
+    }
+
+    private void requireTradingEnabled(TradingOperationContext context, Map<String, String> payload,
+                                       Map<String, Object> order) {
         if (!tradingMode.writesEnabled()) {
             audit(context, payload, false, "TRADING_MODE_DISABLED");
             throw new IllegalStateException("交易模式为DISABLED（实盘交易已禁用）；OKX写请求未发送");
@@ -293,7 +314,20 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
             audit(context, payload, true, "VERIFIED_RISK_REDUCTION");
             return;
         }
-        if (tradingReadinessService == null || tradingReadinessService.ready()) {
+        boolean entry = order != null || (context != null && context.operationType() == TradingOperationType.SET_LEVERAGE);
+        boolean ready = tradingReadinessService == null ? !entry : tradingReadinessService.ready();
+        if (entry && ready) {
+            try {
+                if (entryRisk == null) throw new IllegalStateException("ENTRY_GUARD_UNAVAILABLE");
+                if (order == null) entryRisk.requireEntriesEnabled();
+                else entryRisk.verify(order, tradingMode);
+                ready = tradingReadinessService.ready();
+            } catch (RuntimeException ex) {
+                audit(context, payload, false, "ENTRY_RISK_BLOCKED");
+                throw ex;
+            }
+        }
+        if (ready) {
             audit(context, payload, true, "READY");
             return;
         }

@@ -72,7 +72,7 @@ class AutoTradeProfitServiceTest {
         TradeFillEntity entry = fill("p1", "entry-1", "t1", "2");
         entry.setSide("sell");
         entry.setPosSide("net");
-        when(fills.findByUserName("local-admin")).thenReturn(List.of(entry));
+        when(fills.findByUserNameAndExchangeMode("local-admin", "UNKNOWN")).thenReturn(List.of(entry));
         when(orders.findByUserNameAndPendingOrderIdOrderByCreatedAtAsc("local-admin", "p1"))
                 .thenReturn(List.of(order("entry-1", false, "2")));
         AutoTradeProfitService service = new AutoTradeProfitService(records,
@@ -97,7 +97,7 @@ class AutoTradeProfitServiceTest {
         TradeFillEntity entry = fill("p1", "entry-1", "t1", "1");
         entry.setSide("buy");
         entry.setPosSide("long");
-        when(fills.findByUserName("local-admin")).thenReturn(List.of(entry));
+        when(fills.findByUserNameAndExchangeMode("local-admin", "UNKNOWN")).thenReturn(List.of(entry));
         when(orders.findByUserNameAndPendingOrderIdOrderByCreatedAtAsc("local-admin", "p1"))
                 .thenReturn(List.of(order("entry-1", false, "1")));
         AutoTradeProfitService service = new AutoTradeProfitService(records,
@@ -276,7 +276,7 @@ class AutoTradeProfitServiceTest {
                 autoRecord("BTC-USDT-SWAP", "ENTRY_SUBMITTED", "p2"),
                 qaRecord("ETH-USDT-SWAP", "pqa")
         ));
-        when(fills.findByUserName("local-admin")).thenReturn(List.of(
+        when(fills.findByUserNameAndExchangeMode("local-admin", "UNKNOWN")).thenReturn(List.of(
                 fill("p1", "entry-1", "t1", "1"), fill("p1", "entry-1", "t2", "1"),
                 fill("p2", "entry-2", "t3", "1")
         ));
@@ -310,7 +310,7 @@ class AutoTradeProfitServiceTest {
         when(closes.findByUserNameOrderByCreatedAtDesc(eq("local-admin"), any(Pageable.class)))
                 .thenReturn(List.of(closeFor("xau-1", "-10"), closeFor("xau-2", "-23.2472"),
                         closeFor("btc", "-2.691673"), closeFor("eth-qa", "999")));
-        when(fills.findByUserName("local-admin")).thenReturn(List.of(
+        when(fills.findByUserNameAndExchangeMode("local-admin", "UNKNOWN")).thenReturn(List.of(
                 fill("xau-1", "entry-1", "e1", "717"), fill("xau-2", "entry-2", "e2", "717"),
                 fill("btc", "entry-btc", "e3", "1")));
         when(orders.findByUserNameAndPendingOrderIdOrderByCreatedAtAsc("local-admin", "xau-1"))
@@ -347,7 +347,7 @@ class AutoTradeProfitServiceTest {
         entry.setInstId(instId);
         entry.setPosSide("long");
         entry.setSide("buy");
-        when(fills.findByUserName(owner)).thenReturn(List.of(entry));
+        when(fills.findByUserNameAndExchangeMode(owner, "UNKNOWN")).thenReturn(List.of(entry));
         when(orders.findByUserNameAndPendingOrderIdOrderByCreatedAtAsc(owner, "p1"))
                 .thenReturn(List.of(order("entry-1", false, "1")));
         service.configureTradeFacts(fills, orders, null);

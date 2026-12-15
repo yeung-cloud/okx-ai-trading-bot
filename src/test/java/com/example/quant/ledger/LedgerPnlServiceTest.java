@@ -17,12 +17,12 @@ class LedgerPnlServiceTest {
         fill.setInstId("BTC-USDT-SWAP");
         fill.setFillPnl(new BigDecimal("10"));
         fill.setFee(new BigDecimal("-0.20"));
-        when(fills.findByUserName("alice")).thenReturn(List.of(fill));
+        when(fills.findByUserNameAndExchangeMode("alice", "UNKNOWN")).thenReturn(List.of(fill));
         AccountBillRepository bills = mock(AccountBillRepository.class);
         AccountBillEntity funding = bill("FUNDING", "BTC-USDT-SWAP", "-1.20", "0");
         AccountBillEntity externalFunding = bill("FUNDING", "ETH-USDT-SWAP", "-9", "0");
         AccountBillEntity trade = bill("TRADE", "BTC-USDT-SWAP", "10", "-0.10");
-        when(bills.findByUserName("alice")).thenReturn(List.of(funding, externalFunding, trade));
+        when(bills.findByUserNameAndExchangeMode("alice", "UNKNOWN")).thenReturn(List.of(funding, externalFunding, trade));
         LedgerPnlService service = new LedgerPnlService(fills, bills);
 
         LedgerPnlService.Summary summary = service.summary("alice", true);
@@ -41,9 +41,9 @@ class LedgerPnlServiceTest {
         external.setInstId("ETH-USDT-SWAP");
         external.setFillPnl(new BigDecimal("100"));
         external.setFee(new BigDecimal("-1"));
-        when(fills.findByUserName("alice")).thenReturn(List.of(external));
+        when(fills.findByUserNameAndExchangeMode("alice", "UNKNOWN")).thenReturn(List.of(external));
         AccountBillRepository bills = mock(AccountBillRepository.class);
-        when(bills.findByUserName("alice")).thenReturn(List.of(
+        when(bills.findByUserNameAndExchangeMode("alice", "UNKNOWN")).thenReturn(List.of(
                 bill("FUNDING", "ETH-USDT-SWAP", "-5", "0")));
 
         LedgerPnlService.Summary summary = new LedgerPnlService(fills, bills).summary("alice", true);

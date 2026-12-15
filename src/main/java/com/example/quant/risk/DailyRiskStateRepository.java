@@ -10,8 +10,9 @@ import org.springframework.data.repository.query.Param;
 
 public interface DailyRiskStateRepository extends JpaRepository<DailyRiskStateEntity, Long> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("select state from DailyRiskStateEntity state where state.userName = :owner and state.tradeDay = :day")
-    Optional<DailyRiskStateEntity> findForUpdate(@Param("owner") String owner, @Param("day") LocalDate day);
+    @Query("select state from DailyRiskStateEntity state where state.userName = :owner and state.tradeDay = :day and state.exchangeMode = :mode")
+    Optional<DailyRiskStateEntity> findForUpdate(@Param("owner") String owner, @Param("day") LocalDate day,
+                                                  @Param("mode") String mode);
 
-    Optional<DailyRiskStateEntity> findFirstByUserNameOrderByTradeDayDesc(String userName);
+    Optional<DailyRiskStateEntity> findFirstByUserNameAndExchangeModeOrderByTradeDayDesc(String userName, String exchangeMode);
 }

@@ -24,7 +24,7 @@ class OkxOrderEventServiceTest {
         TradeOrderEntity order = order("SUBMITTED", null);
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
         TradeFillLedgerService ledger = mock(TradeFillLedgerService.class);
-        when(repository.findFirstByUserNameAndOkxOrdId("alice", "ord-1")).thenReturn(Optional.of(order));
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode("alice", "ord-1", "UNKNOWN")).thenReturn(Optional.of(order));
         OkxOrderEventService service = new OkxOrderEventService(repository, ledger);
 
         AuthUserContext.runAs("alice", () -> {
@@ -46,7 +46,7 @@ class OkxOrderEventServiceTest {
     void mapsPartialFillThenCancelWithoutLosingFilledSize() throws Exception {
         TradeOrderEntity order = order("SUBMITTED", null);
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
-        when(repository.findFirstByUserNameAndOkxOrdId("alice", "ord-1")).thenReturn(Optional.of(order));
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode("alice", "ord-1", "UNKNOWN")).thenReturn(Optional.of(order));
         OkxOrderEventService service = new OkxOrderEventService(repository, mock(TradeFillLedgerService.class));
 
         AuthUserContext.runAs("alice", () -> {
@@ -64,7 +64,7 @@ class OkxOrderEventServiceTest {
         TradeOrderEntity order = order("SUBMITTED", null);
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
         TradeFillLedgerService ledger = mock(TradeFillLedgerService.class);
-        when(repository.findFirstByUserNameAndOkxOrdId("alice", "ord-1")).thenReturn(Optional.of(order));
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode("alice", "ord-1", "UNKNOWN")).thenReturn(Optional.of(order));
         OkxOrderEventService service = new OkxOrderEventService(repository, ledger);
         JsonNode finalEvent = JSON.readTree("""
                 {"instType":"SWAP","instId":"BTC-USDT-SWAP","ordId":"ord-1","clOrdId":"AUTO1",
@@ -85,7 +85,7 @@ class OkxOrderEventServiceTest {
     @Test
     void refusesToAttachUnknownExchangeOrderToCurrentOwner() throws Exception {
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
-        when(repository.findFirstByUserNameAndOkxOrdId("alice", "ord-1")).thenReturn(Optional.empty());
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode("alice", "ord-1", "UNKNOWN")).thenReturn(Optional.empty());
         OkxOrderEventService service = new OkxOrderEventService(repository, mock(TradeFillLedgerService.class));
 
         boolean applied = AuthUserContext.callAs("alice", () -> service.apply(event("live", "0", "1000", "")));
@@ -98,7 +98,7 @@ class OkxOrderEventServiceTest {
     void rejectsOrderEventWithoutExchangeUpdateTimestamp() throws Exception {
         TradeOrderEntity order = order("SUBMITTED", null);
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
-        when(repository.findFirstByUserNameAndOkxOrdId("alice", "ord-1")).thenReturn(Optional.of(order));
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode("alice", "ord-1", "UNKNOWN")).thenReturn(Optional.of(order));
         OkxOrderEventService service = new OkxOrderEventService(repository, mock(TradeFillLedgerService.class));
         JsonNode malformed = event("filled", "10", "", "trade-1");
 

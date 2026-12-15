@@ -48,7 +48,8 @@ class SingleSymbolLiveEntryTest {
         when(rest.privateGet(contains("/trade/orders-algo-pending?"))).thenReturn(empty);
         when(rest.tradingMode()).thenReturn(com.example.quant.config.TradingMode.DEMO);
         when(rest.privateGet(contains("max-size"))).thenReturn(response(Map.of("instId", SYMBOL, "maxBuy", "2", "maxSell", "9.99")));
-        when(rest.privateGet(contains("balance"))).thenReturn(response(Map.of("details", List.of(Map.of("ccy", "USDT", "availBal", "34000")))));
+        when(rest.privateGet(contains("balance"))).thenReturn(response(Map.of("totalEq", "34000",
+                "details", List.of(Map.of("ccy", "USDT", "availBal", "34000")))));
         when(gateway.setLeverage(any())).thenAnswer(call -> response(call.<Map<String,String>>getArgument(0)));
         when(gateway.queryOrder(any())).thenAnswer(call -> {
             Map<String, String> key = call.getArgument(0);
@@ -158,13 +159,38 @@ class SingleSymbolLiveEntryTest {
 
     @Test
     void newAutoLongRebasesStopOntoFreshAskAndCapsSizeByEquity() {
-        agent.setAllocatedBudgetUsdt(new BigDecimal("100"));
+        agent.setAllocatedBudgetUsdt(new BigDecimal("200"));
         acceptOrder();
         var fill = service.open(agent, SYMBOL, "long", new BigDecimal("50000"), new BigDecimal("100"),
                 new BigDecimal("99"), service.policyFor(agent, SYMBOL), "model", "reason", null, rules, List.of(10));
         assertEquals(0, new BigDecimal("80001").compareTo(fill.intent().price()));
         assertEquals(0, new BigDecimal("79200.9").compareTo(fill.intent().sl()));
-        assertEquals(0, new BigDecimal("1.1").compareTo(fill.intent().size()));
+        assertEquals(0, new BigDecimal("0.2").compareTo(fill.intent().size()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"100,50000,0", "50000,200,-100"})
+    void smallerEquityLimitsRiskIncludingRoundTripCosts(String account, String budget, String pnl) {
+        agent.setAllocatedBudgetUsdt(new BigDecimal(budget));
+        agent.setCumulativeRealizedPnlUsdt(new BigDecimal(pnl));
+        doReturn(response(Map.of("totalEq", account, "details", List.of(Map.of("ccy","USDT","availBal","100")))))
+                .when(rest).privateGet(contains("balance"));
+        acceptOrder();
+        // One contract risks 3.20 price loss plus 0.96 in costs. 0.3 contracts would exceed 1 USDT.
+        assertEquals(0, new BigDecimal("0.2").compareTo(open().intent().size()));
+    }
+
+    @Test
+    void missingEquityOrUnaffordableMinimumBlocksBeforeLeverage() {
+        agent.setAllocatedBudgetUsdt(new BigDecimal("80"));
+        assertTrue(assertThrows(SingleSymbolLiveEntry.EntryRiskException.class, this::open)
+                .getMessage().contains("ENTRY_LOSS_MIN_SIZE"));
+        doReturn(response(Map.of("details", List.of(Map.of("ccy","USDT","availBal","34000")))))
+                .when(rest).privateGet(contains("balance"));
+        assertThrows(SingleSymbolLiveEntry.EntryRiskException.class, this::open);
+        verify(gateway, never()).setLeverage(any());
+        verify(gateway, never()).placeOrder(any(), any());
+        assertNull(agent.getPendingEntryJson());
     }
 
     @ParameterizedTest

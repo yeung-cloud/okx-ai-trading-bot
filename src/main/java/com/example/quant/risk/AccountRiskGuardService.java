@@ -81,6 +81,11 @@ public class AccountRiskGuardService {
                 || (systemControlService != null && systemControlService.emergencyStopEnabled());
     }
 
+    public void requireEntriesEnabled() {
+        if (isKillSwitchActive() || (systemControlService != null && systemControlService.emergencyStopAtSubmission()))
+            throw new IllegalStateException("KILL_SWITCH_ACTIVE");
+    }
+
     public void activateKillSwitch(String reason) {
         runtimeKillSwitch.set(true);
         killSwitchReason = reason == null ? "MANUAL_KILL_SWITCH" : reason;
@@ -111,10 +116,13 @@ public class AccountRiskGuardService {
             return CheckDecision.reject("KILL_SWITCH_ACTIVE",
                     "Global kill-switch active: " + killSwitchReason, true);
         }
-        if (req == null || req.symbol() == null || req.symbol().isBlank()) {
-            return CheckDecision.reject("INVALID_RISK_REQUEST", "symbol required", false);
+        if (req == null || req.symbol() == null || req.symbol().isBlank() || normalizeDir(req.direction()) == null
+                || req.proposedNotionalUsdt() == null || req.proposedNotionalUsdt().signum() <= 0
+                || req.accountEquityUsdt() == null || req.accountEquityUsdt().signum() <= 0
+                || req.todayRealizedPnlUsdt() == null || req.openPositions() == null) {
+            return CheckDecision.reject("INVALID_RISK_REQUEST", "Incomplete account risk snapshot", false);
         }
-        List<PositionSummary> positions = req.openPositions() == null ? List.of() : req.openPositions();
+        List<PositionSummary> positions = req.openPositions();
         String normSym = req.symbol().trim().toUpperCase(Locale.ROOT);
         String normDir = normalizeDir(req.direction());
 
@@ -126,16 +134,22 @@ public class AccountRiskGuardService {
         boolean targetIsMajor = MAJORS.contains(normSym);
 
         for (PositionSummary pos : positions) {
-            if (pos == null || !isOpen(pos.size())) continue;
-            if (pos.unrealizedPnl() != null) {
-                totalUnrealizedPnl = totalUnrealizedPnl.add(pos.unrealizedPnl());
+            BigDecimal size;
+            try {
+                size = new BigDecimal(pos.size());
+            } catch (NumberFormatException | NullPointerException ex) {
+                return CheckDecision.reject("POSITION_SIZE_UNKNOWN", "Invalid position", false);
             }
-            BigDecimal notional = pos.notionalUsd() != null && pos.notionalUsd().signum() > 0
-                    ? pos.notionalUsd().abs()
-                    : estimateNotional(pos);
-            existingGrossExposure = existingGrossExposure.add(notional);
-
-            if (normDir.equals(normalizeDir(pos.posSide()))) {
+            if (size.signum() == 0) continue;
+            String side = "net".equalsIgnoreCase(pos.posSide())
+                    ? (size.signum() < 0 ? "SHORT" : "LONG") : normalizeDir(pos.posSide());
+            if (side == null || pos.instId() == null || pos.instId().isBlank() || pos.unrealizedPnl() == null
+                    || pos.notionalUsd() == null || pos.notionalUsd().signum() == 0) {
+                return CheckDecision.reject("POSITION_RISK_UNKNOWN", "Missing position side, notional or uPnL", false);
+            }
+            totalUnrealizedPnl = totalUnrealizedPnl.add(pos.unrealizedPnl());
+            existingGrossExposure = existingGrossExposure.add(pos.notionalUsd().abs());
+            if (normDir.equals(side)) {
                 sameDirCount++;
             }
             boolean posIsMajor = pos.instId() != null && MAJORS.contains(pos.instId().trim().toUpperCase(Locale.ROOT));
@@ -144,15 +158,15 @@ public class AccountRiskGuardService {
             }
         }
 
-        if (req.accountEquityUsdt() != null && req.accountEquityUsdt().signum() > 0
-                && properties.maxDailyLossPctWithUnrealized() != null
+        if (properties.maxDailyLossPctWithUnrealized() != null
                 && properties.maxDailyLossPctWithUnrealized().signum() > 0) {
-            BigDecimal realizedPnl = req.todayRealizedPnlUsdt() == null ? BigDecimal.ZERO : req.todayRealizedPnlUsdt();
+            BigDecimal realizedPnl = req.todayRealizedPnlUsdt();
             BigDecimal combinedPnl = realizedPnl.add(totalUnrealizedPnl);
             if (combinedPnl.signum() < 0) {
                 BigDecimal lossPct = combinedPnl.abs().multiply(HUNDRED)
                         .divide(req.accountEquityUsdt(), 4, RoundingMode.HALF_UP);
-                if (lossPct.compareTo(properties.maxDailyLossPctWithUnrealized()) >= 0) {
+                if (combinedPnl.abs().multiply(HUNDRED).compareTo(
+                        req.accountEquityUsdt().multiply(properties.maxDailyLossPctWithUnrealized())) >= 0) {
                     boolean closeOnly = properties.dailyLossAction() == AccountRiskProperties.DailyLossAction.CLOSE_ONLY;
                     incrementBlock("DAILY_LOSS_WITH_UPNL_BREACHED");
                     return CheckDecision.reject("DAILY_LOSS_WITH_UPNL_BREACHED",
@@ -164,7 +178,7 @@ public class AccountRiskGuardService {
         }
 
         // 2. 账户总名义敞口上限
-        BigDecimal proposed = req.proposedNotionalUsdt() == null ? BigDecimal.ZERO : req.proposedNotionalUsdt().abs();
+        BigDecimal proposed = req.proposedNotionalUsdt();
         BigDecimal nextGross = existingGrossExposure.add(proposed);
         if (properties.accountMaxGrossExposureUsdt() != null
                 && properties.accountMaxGrossExposureUsdt().signum() > 0
@@ -203,27 +217,9 @@ public class AccountRiskGuardService {
         }
     }
 
-    private static boolean isOpen(String size) {
-        if (size == null || size.isBlank()) return false;
-        try {
-            return new BigDecimal(size.trim()).signum() != 0;
-        } catch (NumberFormatException ex) {
-            return false;
-        }
-    }
-
-    private static BigDecimal estimateNotional(PositionSummary pos) {
-        try {
-            BigDecimal sz = new BigDecimal(pos.size().trim()).abs();
-            BigDecimal px = pos.effectivePrice();
-            return px == null ? BigDecimal.ZERO : sz.multiply(px);
-        } catch (Exception ex) {
-            return BigDecimal.ZERO;
-        }
-    }
-
     private static String normalizeDir(String dir) {
-        if (dir == null) return "LONG";
-        return ("SHORT".equalsIgnoreCase(dir) || "sell".equalsIgnoreCase(dir)) ? "SHORT" : "LONG";
+        if ("SHORT".equalsIgnoreCase(dir) || "sell".equalsIgnoreCase(dir)) return "SHORT";
+        if ("LONG".equalsIgnoreCase(dir) || "buy".equalsIgnoreCase(dir)) return "LONG";
+        return null;
     }
 }

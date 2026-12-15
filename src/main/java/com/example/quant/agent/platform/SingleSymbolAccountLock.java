@@ -14,7 +14,7 @@ import org.springframework.stereotype.Component;
 
 /** Serialize a user's decision and its durable exchange intent, including across MySQL-backed instances. */
 @Component
-class SingleSymbolAccountLock {
+public class SingleSymbolAccountLock {
     private final DataSource dataSource;
     private final ReentrantLock[] locks = new ReentrantLock[64];
 
@@ -23,7 +23,7 @@ class SingleSymbolAccountLock {
         for (int i = 0; i < locks.length; i++) locks[i] = new ReentrantLock();
     }
 
-    <T> T run(String owner, Supplier<T> work) {
+    public <T> T run(String owner, Supplier<T> work) {
         return runWithTimeout(owner, 0, work);
     }
 

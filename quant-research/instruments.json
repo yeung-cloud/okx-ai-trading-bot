@@ -1,0 +1,24 @@
+{
+  "BTC-USDT-SWAP": {
+    "instId": "BTC-USDT-SWAP",
+    "ctVal": "0.01",
+    "ctValCcy": "BTC",
+    "lotSz": "0.01",
+    "minSz": "0.01",
+    "tickSz": "0.1",
+    "lever": "100",
+    "source": "https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=BTC-USDT-SWAP",
+    "observedDate": "2026-12-14"
+  },
+  "ETH-USDT-SWAP": {
+    "instId": "ETH-USDT-SWAP",
+    "ctVal": "0.1",
+    "ctValCcy": "ETH",
+    "lotSz": "0.01",
+    "minSz": "0.01",
+    "tickSz": "0.01",
+    "lever": "100",
+    "source": "https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=ETH-USDT-SWAP",
+    "observedDate": "2026-12-14"
+  }
+}

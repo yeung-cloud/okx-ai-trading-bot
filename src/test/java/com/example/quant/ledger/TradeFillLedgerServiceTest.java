@@ -19,7 +19,7 @@ class TradeFillLedgerServiceTest {
     @Test
     void persistsExchangeFillOnceByOwnerInstrumentAndTradeId() {
         TradeFillRepository repository = mock(TradeFillRepository.class);
-        when(repository.findByUserNameAndInstIdAndTradeId("alice", "BTC-USDT-SWAP", "trade-1"))
+        when(repository.findByUserNameAndInstIdAndTradeIdAndExchangeMode("alice", "BTC-USDT-SWAP", "trade-1", "UNKNOWN"))
                 .thenReturn(Optional.empty());
         when(repository.saveAndFlush(any())).thenAnswer(invocation -> invocation.getArgument(0));
         TradeOrderEntity order = new TradeOrderEntity();
@@ -47,7 +47,7 @@ class TradeFillLedgerServiceTest {
     void repeatedWsAndRestReplayKeepsSignedFeeAndPersistsFillOnlyOnce() {
         TradeFillRepository repository = mock(TradeFillRepository.class);
         TradeFillEntity existing = new TradeFillEntity();
-        when(repository.findByUserNameAndInstIdAndTradeId("alice", "XAU-USDT-SWAP", "xau-fill-1"))
+        when(repository.findByUserNameAndInstIdAndTradeIdAndExchangeMode("alice", "XAU-USDT-SWAP", "xau-fill-1", "UNKNOWN"))
                 .thenReturn(Optional.empty(), Optional.of(existing));
         when(repository.saveAndFlush(any())).thenAnswer(invocation -> invocation.getArgument(0));
         TradeOrderEntity order = new TradeOrderEntity();

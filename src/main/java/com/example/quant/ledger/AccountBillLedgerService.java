@@ -45,37 +45,7 @@ public class AccountBillLedgerService {
             if (!data.isArray()) {
                 throw new IllegalStateException("OKX_BILLS_DATA_INVALID");
             }
-            Set<String> seenBillIds = new HashSet<>();
-            for (JsonNode item : data) {
-                String billId = text(item, "billId");
-                Instant billTime = time(text(item, "ts"));
-                if (billId.isBlank() || billTime == null
-                        || !seenBillIds.add(billId)
-                        || repository.findByUserNameAndBillId(owner, billId).isPresent()) {
-                    continue;
-                }
-                AccountBillEntity row = new AccountBillEntity();
-                row.setUserName(owner);
-                row.setBillId(billId);
-                row.setType(text(item, "type"));
-                row.setSubType(text(item, "subType"));
-                row.setCategory(category(text(item, "type"), text(item, "subType")));
-                row.setCurrency(text(item, "ccy"));
-                row.setInstId(text(item, "instId"));
-                row.setOrdId(text(item, "ordId"));
-                row.setClOrdId(text(item, "clOrdId"));
-                row.setTradeId(text(item, "tradeId"));
-                row.setPnl(decimal(item, "pnl"));
-                row.setFee(decimal(item, "fee"));
-                row.setBalanceChange(decimal(item, "balChg"));
-                row.setBillTime(billTime);
-                try {
-                    repository.saveAndFlush(row);
-                    saved++;
-                } catch (DataIntegrityViolationException ignored) {
-                    // Database unique key absorbs duplicate pages and duplicate runtime syncs.
-                }
-            }
+            saved = saveBills(owner, data);
             saveState(owner, "RECENT_WINDOW_SYNCED", null);
             return new SyncResult("RECENT_WINDOW_SYNCED", saved, null);
         } catch (RuntimeException ex) {
@@ -88,12 +58,77 @@ public class AccountBillLedgerService {
         }
     }
 
+    /** Refresh the full Shanghai-day funding window before accepting additional exposure. */
+    public void refreshFunding(String owner, String mode, Instant start) {
+        if (!exchangeMode().equals(mode) || !AuthUserContext.currentUsername().filter(owner::equals).isPresent())
+            throw new IllegalStateException("FUNDING_SCOPE_MISMATCH");
+        synchronized (ownerLocks.computeIfAbsent(owner, ignored -> new Object())) {
+            String path = "/api/v5/account/bills-archive?instType=SWAP&type=8&limit=100&begin=" + start.toEpochMilli();
+            String cursor = "";
+            for (int page = 0; page < 10; page++) {
+                String url = cursor.isEmpty() ? path : path + "&after=" + OkxRestClient.encode(cursor);
+                JsonNode data = restClient.privateGet(url).path("data");
+                if (!data.isArray()) throw new IllegalStateException("FUNDING_PAGE_UNKNOWN");
+                for (JsonNode item : data) {
+                    if (!"FUNDING".equals(category(text(item, "type"), text(item, "subType")))
+                            || text(item, "pnl").isBlank() || text(item, "instId").isBlank())
+                        throw new IllegalStateException("FUNDING_BILL_INCOMPLETE");
+                }
+                saveBills(owner, data);
+                if (data.size() < 100) return;
+                String last = text(data.get(data.size() - 1), "billId");
+                if (last.isBlank() || last.equals(cursor)) break;
+                cursor = last;
+            }
+            throw new IllegalStateException("FUNDING_WINDOW_INCOMPLETE");
+        }
+    }
+
+    private int saveBills(String owner, JsonNode data) {
+        int saved = 0;
+        Set<String> seenBillIds = new HashSet<>();
+        for (JsonNode item : data) {
+            String billId = text(item, "billId");
+            Instant billTime = time(text(item, "ts"));
+            if (billId.isBlank() || billTime == null) throw new IllegalStateException("INVALID_BILL_ID_OR_TIME");
+            if (!seenBillIds.add(billId)
+                    || repository.findByUserNameAndBillIdAndExchangeMode(owner, billId, exchangeMode()).isPresent()) {
+                continue;
+            }
+            AccountBillEntity row = new AccountBillEntity();
+            row.setUserName(owner);
+            row.setExchangeMode(exchangeMode());
+            row.setBillId(billId);
+            row.setType(text(item, "type"));
+            row.setSubType(text(item, "subType"));
+            row.setCategory(category(text(item, "type"), text(item, "subType")));
+            row.setCurrency(text(item, "ccy"));
+            row.setInstId(text(item, "instId"));
+            row.setOrdId(text(item, "ordId"));
+            row.setClOrdId(text(item, "clOrdId"));
+            row.setTradeId(text(item, "tradeId"));
+            row.setPnl(decimal(item, "pnl"));
+            row.setFee(decimal(item, "fee"));
+            row.setBalanceChange(decimal(item, "balChg"));
+            row.setBillTime(billTime);
+            try {
+                repository.saveAndFlush(row);
+                saved++;
+            } catch (DataIntegrityViolationException conflict) {
+                if (repository.findByUserNameAndBillIdAndExchangeMode(owner, billId, exchangeMode()).isEmpty())
+                    throw conflict;
+            }
+        }
+        return saved;
+    }
+
     private void saveState(String owner, String status, String error) {
         if (syncStates == null) {
             return;
         }
-        AccountLedgerSyncStateEntity row = syncStates.findById(owner).orElseGet(AccountLedgerSyncStateEntity::new);
+        AccountLedgerSyncStateEntity row = syncStates.findById(new AccountLedgerSyncStateEntity.Key(owner, exchangeMode())).orElseGet(AccountLedgerSyncStateEntity::new);
         row.setUserName(owner);
+        row.setExchangeMode(exchangeMode());
         row.setStatus(status);
         row.setSyncedAt(Instant.now());
         row.setErrorMessage(error);
@@ -138,5 +173,9 @@ public class AccountBillLedgerService {
 
     public record SyncResult(String status, int saved, String errorMessage) {
         public boolean ready() { return "RECENT_WINDOW_SYNCED".equals(status); }
+    }
+
+    private String exchangeMode() {
+        return restClient.tradingMode() == null ? "UNKNOWN" : restClient.tradingMode().name();
     }
 }

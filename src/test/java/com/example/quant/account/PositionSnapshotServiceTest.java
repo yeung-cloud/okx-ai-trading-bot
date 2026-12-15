@@ -90,7 +90,7 @@ class PositionSnapshotServiceTest {
         external.setOwnership("UNMANAGED");
         external.setReason("NO_TRACEABLE_LOCAL_FILL_CHAIN");
         ExchangePositionRepository repository = mock(ExchangePositionRepository.class);
-        when(repository.findByUserNameAndInstIdAndPosSide("alice", "BTC-USDT-SWAP", "long"))
+        when(repository.findByUserNameAndInstIdAndPosSideAndExchangeMode("alice", "BTC-USDT-SWAP", "long", "UNKNOWN"))
                 .thenReturn(Optional.of(external));
         PositionSnapshotService service = new PositionSnapshotService(new FixedOkxRestClient(root));
         service.configureOwnership(repository);

@@ -1,5 +1,6 @@
 package com.example.quant.controller;
 
+import com.example.quant.auth.AdminOnly;
 import com.example.quant.config.AccountRiskProperties;
 import com.example.quant.risk.AccountRiskGuardService;
 import java.util.Map;
@@ -31,6 +32,7 @@ public class AccountRiskController {
         );
     }
 
+    @AdminOnly
     @PostMapping("/kill-switch")
     public Map<String, Object> toggleKillSwitch(
             @RequestParam boolean enabled,

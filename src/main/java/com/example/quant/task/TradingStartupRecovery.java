@@ -77,6 +77,7 @@ public class TradingStartupRecovery {
         }
         if (exchangePositionRepository != null) {
             exchangePositionRepository.findByOwnershipNot("CLOSED").stream()
+                    .filter(row -> trading == null || trading.mode().name().equals(row.getExchangeMode()))
                     .filter(p -> p.getSize() != null && p.getSize().signum() > 0)
                     .map(com.example.quant.account.ExchangePositionEntity::getUserName)
                     .filter(u -> u != null && !u.isBlank() && !u.equals(primaryOwner))

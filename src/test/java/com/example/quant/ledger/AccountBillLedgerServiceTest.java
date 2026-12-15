@@ -27,7 +27,7 @@ class AccountBillLedgerServiceTest {
                 ]}
                 """);
         AccountBillRepository repository = mock(AccountBillRepository.class);
-        when(repository.findByUserNameAndBillId(any(), any())).thenReturn(Optional.empty());
+        when(repository.findByUserNameAndBillIdAndExchangeMode(any(), any(), any())).thenReturn(Optional.empty());
         when(repository.saveAndFlush(any())).thenAnswer(invocation -> invocation.getArgument(0));
         AccountBillLedgerService service = new AccountBillLedgerService(new FixedRestClient(response), repository);
 
@@ -49,7 +49,7 @@ class AccountBillLedgerServiceTest {
         AccountBillLedgerService service = new AccountBillLedgerService(
                 new FixedRestClient(response), mock(AccountBillRepository.class));
         AccountLedgerSyncStateRepository states = mock(AccountLedgerSyncStateRepository.class);
-        when(states.findById("alice")).thenReturn(Optional.empty());
+        when(states.findById(new AccountLedgerSyncStateEntity.Key("alice", "UNKNOWN"))).thenReturn(Optional.empty());
         when(states.save(any())).thenThrow(new IllegalStateException("db unavailable"));
         service.configureSyncStates(states);
 
@@ -70,5 +70,24 @@ class AccountBillLedgerServiceTest {
             assertThat(path).isEqualTo("/api/v5/account/bills-archive?instType=SWAP&limit=100");
             return response;
         }
+    }
+
+    @Test
+    void fundingRefreshRejectsCrossModeAndInvalidPage() throws Exception {
+        var client = mock(OkxRestClient.class);
+        when(client.tradingMode()).thenReturn(com.example.quant.config.TradingMode.DEMO);
+        var repo = mock(AccountBillRepository.class);
+        var service = new AccountBillLedgerService(client, repo);
+        AuthUserContext.runAs("alice", () -> {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    service.refreshFunding("alice", "LIVE", java.time.Instant.EPOCH))
+                    .hasMessage("FUNDING_SCOPE_MISMATCH");
+            org.mockito.Mockito.verify(client, org.mockito.Mockito.never()).privateGet(any());
+            when(client.privateGet(any())).thenReturn(new ObjectMapper().createObjectNode());
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    service.refreshFunding("alice", "DEMO", java.time.Instant.EPOCH))
+                    .hasMessage("FUNDING_PAGE_UNKNOWN");
+        });
+        org.mockito.Mockito.verifyNoInteractions(repo);
     }
 }

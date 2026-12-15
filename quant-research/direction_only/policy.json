@@ -1,0 +1,16 @@
+{
+  "name": "direction-only-v11",
+  "ordersEnabled": false,
+  "tags": ["trend", "range"],
+  "labelMinutes": 30,
+  "trainingDays": 180,
+  "refitDays": 7,
+  "minLabels": 80,
+  "ridge": 0.25,
+  "margin": 0.04,
+  "primary": "walk",
+  "comparisons": ["structure", "reverse", "adaptive", "trend_walk", "range_walk", "separate"],
+  "exploration": "The separate rule was added after looking at walk and single-state diagnostics. All results are retrospective, not a blind forward test.",
+  "contract": "Never add or suppress an entry. Preserve the original direction on weak evidence. Keep breakout, transition, free-fall, frequency, size limits, fees and cooldown logic unchanged.",
+  "evaluation": "Lock every original entry in rolling and recent before comparing future moves. Separate single-position portfolio replay, where exits and risk feedback can affect subsequent entries. No authorization to trade."
+}

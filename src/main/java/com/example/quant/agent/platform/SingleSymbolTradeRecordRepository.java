@@ -9,17 +9,17 @@ public interface SingleSymbolTradeRecordRepository extends JpaRepository<SingleS
     @org.springframework.data.jpa.repository.Query(value = """
             SELECT COUNT(*) FROM single_symbol_protection_leg l
             JOIN single_symbol_trade_record r ON r.id = l.trade_id
-            WHERE l.client_id = :clientId AND r.user_name = :owner AND r.symbol = :symbol
+            WHERE l.client_id = :clientId AND r.user_name = :owner AND r.symbol = :symbol AND r.exchange_mode = :mode
               AND (LOWER(r.direction) = LOWER(:side) OR :side = 'net')
               AND ((r.direction = 'LONG' AND :orderSide = 'sell') OR (r.direction = 'SHORT' AND :orderSide = 'buy'))
             """, nativeQuery = true)
-    long countOwnedProtection(String clientId, String owner, String symbol, String side, String orderSide);
+    long countOwnedProtection(String clientId, String owner, String symbol, String side, String orderSide, String mode);
 
     @org.springframework.data.jpa.repository.Query(value = """
             SELECT COUNT(*) FROM single_symbol_trade_record r
             WHERE r.user_name = :owner AND r.symbol = :symbol AND r.direction = :direction
               AND r.status = 'CLOSED' AND r.closed_at IS NOT NULL AND r.order_id NOT LIKE 'PAPER-%'
-              AND (r.exchange_mode = :exchangeMode OR (r.exchange_mode IS NULL AND r.exit_policy_json IS NULL))
+              AND r.exchange_mode = :exchangeMode
               AND ((:reduceOnly = FALSE AND r.order_id = :exchangeId)
                 OR (:reduceOnly = TRUE AND ((r.attachment_terminal = TRUE AND r.attached_algo_id = :exchangeId)
                   OR EXISTS (SELECT 1 FROM single_symbol_protection_leg l WHERE l.trade_id = r.id
@@ -47,11 +47,20 @@ public interface SingleSymbolTradeRecordRepository extends JpaRepository<SingleS
     @org.springframework.data.jpa.repository.Query("""
             select r.orderId as orderId, r.symbol as symbol, r.closedAt as closedAt,
                    r.realizedPnlUsdt as realizedPnlUsdt from SingleSymbolTradeRecordEntity r
-             where r.userName = :owner and r.status = 'CLOSED' and r.orderId is not null
+             where r.userName = :owner and r.exchangeMode = :mode and r.status = 'CLOSED' and r.orderId is not null
                and r.orderId not like 'PAPER-%' and r.closedAt is not null and r.realizedPnlUsdt is not null
              order by r.closedAt, r.id
             """)
-    List<SettledTrade> findSettledExchangeTrades(String owner);
+    List<SettledTrade> findSettledExchangeTrades(String owner, String mode);
+
+    @org.springframework.data.jpa.repository.Query("""
+            select r from SingleSymbolTradeRecordEntity r
+             where r.userName = :owner and r.agentId = :agentId and r.status = 'CLOSED'
+               and r.closedAt >= :start and r.orderId not like 'PAPER-%'
+               and r.exchangeMode = :mode
+            """)
+    List<SingleSymbolTradeRecordEntity> closedForDailyRisk(String owner, Long agentId, String mode,
+                                                           java.time.Instant start);
 
     List<SingleSymbolTradeRecordEntity> findByAgentIdAndUserNameOrderByOpenedAtDesc(
             Long agentId, String userName, Pageable pageable);
@@ -70,4 +79,19 @@ public interface SingleSymbolTradeRecordRepository extends JpaRepository<SingleS
 
     List<SingleSymbolTradeRecordEntity> findTop2ByAgentIdAndStatusAndDirectionAndClosedAtBetweenOrderByClosedAtDescIdDesc(
             Long agentId, String status, String direction, java.time.Instant from, java.time.Instant to);
+
+    @org.springframework.data.jpa.repository.Query("""
+            select r from SingleSymbolTradeRecordEntity r where r.userName = :owner
+              and (r.exchangeMode = :mode or r.exchangeMode is null or r.exchangeMode = 'UNKNOWN')
+              and (r.orderId is null or r.orderId not like 'PAPER-%')
+              and (r.status = 'OPEN' or (r.status = 'CLOSED' and (r.closedAt >= :start or r.closedAt is null)))
+            """)
+    List<SingleSymbolTradeRecordEntity> riskTrades(String owner, String mode, java.time.Instant start);
+
+    @org.springframework.data.jpa.repository.Query("""
+            select coalesce(sum(r.realizedPnlUsdt), 0) from SingleSymbolTradeRecordEntity r
+            where r.userName = :owner and r.agentId = :agentId and r.exchangeMode = :mode
+              and r.status = 'CLOSED' and r.closedAt is not null and r.orderId not like 'PAPER-%'
+            """)
+    java.math.BigDecimal settledAgentNet(String owner, Long agentId, String mode);
 }

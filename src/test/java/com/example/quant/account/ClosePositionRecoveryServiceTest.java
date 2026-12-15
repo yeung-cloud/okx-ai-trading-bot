@@ -940,4 +940,45 @@ class ClosePositionRecoveryServiceTest {
             throw new IllegalStateException("OKX positions unavailable");
         }
     }
+
+    @Test
+    void missingFundingRetriesEvenAfterLossWasRecorded() {
+        var repository = mock(ClosePositionRecordRepository.class);
+        var trades = mock(TradeOrderRepository.class);
+        var pending = new PendingOrderService(120);
+        var budget = new AutoTradeBudgetService(new AgentProperties());
+        PendingOrder order = autoOrder(pending, budget);
+        var record = closeRecord(order);
+        record.setStatus("CLOSED");
+        record.setRealizedPnl(new BigDecimal("0.50"));
+        record.setFee(new BigDecimal("-0.40"));
+        record.setFundingFee(null);
+        when(repository.findByUserNameAndStatus("local-admin", "CLOSED")).thenReturn(List.of(record));
+        var ledger = mock(TradeFillLedgerService.class);
+        var entry = fillRow("entry", "1", "10", "0", "-0.40");
+        var exit = fillRow("exit", "2", "10", "0.50", "-0.40");
+        entry.setSide("sell");
+        exit.setSide("buy");
+        entry.setFeeCurrency("USDT");
+        exit.setFeeCurrency("USDT");
+        when(ledger.fillsForPendingOrder("local-admin", order.id().toString())).thenReturn(List.of(entry, exit));
+        var risk = mock(DailyRiskService.class);
+        when(risk.awaitsOutcome("local-admin", order.id().toString())).thenReturn(false);
+        var service = new ClosePositionRecoveryService(repository, trades, pending, budget,
+                new FixedPositionSnapshotService(List.of()));
+        service.configureDailyRisk(risk);
+        service.configureCloseLedger(mock(OkxCurrentOrderService.class), ledger);
+        Instant now = Instant.parse("2026-06-18T01:00:00Z");
+        var funding = mock(ClosedPositionFunding.class);
+        when(funding.lookup(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(java.util.Optional.empty(), java.util.Optional.of(new BigDecimal("-0.10")));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "closedPositionFunding", funding);
+        service.runOnce(now);
+        assertThat(record.getFundingFee()).isNull();
+        service.runOnce(now.plusSeconds(120));
+        assertThat(record.getFundingFee()).isEqualByComparingTo("-0.10");
+        verify(risk).correctRecordedNet("local-admin", order.id().toString(), new BigDecimal("-0.40"));
+    }
+
 }

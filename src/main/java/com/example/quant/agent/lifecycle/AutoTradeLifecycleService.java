@@ -64,6 +64,13 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class AutoTradeLifecycleService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private static final Logger log = LoggerFactory.getLogger(AutoTradeLifecycleService.class);
     private final PendingOrderService pendingOrderService;
     private final AutoTradeBudgetService budgetService;
@@ -1093,6 +1100,7 @@ public class AutoTradeLifecycleService {
                 .filter(item -> clientId.equals(item.getClOrdId()))
                 .findFirst().orElseGet(TradeOrderEntity::new);
         Instant now = Instant.now();
+        entity.setExchangeMode(exchangeMode);
         entity.setUserName(currentUsername());
         entity.setTradePlanId(order.tradePlanId() == null ? null : order.tradePlanId().toString());
         entity.setPendingOrderId(order.id().toString());
@@ -1147,7 +1155,7 @@ public class AutoTradeLifecycleService {
                 closePositionRecordRepository.saveAndFlush(intent);
             } catch (DataIntegrityViolationException collision) {
                 ClosePositionRecordEntity concurrentIntent = closePositionRecordRepository
-                        .findByUserNameAndCloseClOrdId(intentOwner, closeClOrdId)
+                        .findByUserNameAndCloseClOrdIdAndExchangeMode(intentOwner, closeClOrdId, exchangeMode)
                         .or(() -> closePositionRecordRepository
                                 .findByUserNameAndPendingOrderIdOrderByCreatedAtDesc(
                                         intentOwner, pendingOrderId).stream().findFirst())
@@ -1255,6 +1263,7 @@ public class AutoTradeLifecycleService {
             return null;
         }
         ClosePositionRecordEntity record = new ClosePositionRecordEntity();
+        record.setExchangeMode(exchangeMode);
         record.setUserName(AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER));
         record.setInstId(order.instId());
         record.setPosSide(order.posSide());
@@ -1872,6 +1881,7 @@ public class AutoTradeLifecycleService {
         }
         Instant now = Instant.now();
         TradeOrderEntity entity = new TradeOrderEntity();
+        entity.setExchangeMode(exchangeMode);
         entity.setUserName(currentUsername());
         entity.setTradePlanId(order.tradePlanId() == null ? null : order.tradePlanId().toString());
         entity.setPendingOrderId(order.id().toString());

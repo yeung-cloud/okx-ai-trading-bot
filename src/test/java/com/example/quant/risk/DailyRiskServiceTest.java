@@ -112,9 +112,9 @@ class DailyRiskServiceTest {
 
         private DailyRiskService service() {
             DailyRiskStateRepository stateRepository = mock(DailyRiskStateRepository.class);
-            when(stateRepository.findForUpdate(anyString(), any(LocalDate.class))).thenAnswer(invocation ->
+            when(stateRepository.findForUpdate(anyString(), any(LocalDate.class), anyString())).thenAnswer(invocation ->
                     Optional.ofNullable(states.get(key(invocation.getArgument(0), invocation.getArgument(1)))));
-            when(stateRepository.findFirstByUserNameOrderByTradeDayDesc(anyString())).thenAnswer(invocation ->
+            when(stateRepository.findFirstByUserNameAndExchangeModeOrderByTradeDayDesc(anyString(), anyString())).thenAnswer(invocation ->
                     states.values().stream()
                             .filter(state -> state.getUserName().equals(invocation.getArgument(0)))
                             .max(java.util.Comparator.comparing(DailyRiskStateEntity::getTradeDay)));
@@ -124,10 +124,10 @@ class DailyRiskServiceTest {
                 return state;
             });
             DailyRiskEntryClaimRepository claimRepository = mock(DailyRiskEntryClaimRepository.class);
-            when(claimRepository.findByUserNameAndTradeDayAndEntryKey(anyString(), any(LocalDate.class), anyString()))
+            when(claimRepository.findByUserNameAndTradeDayAndEntryKeyAndExchangeMode(anyString(), any(LocalDate.class), anyString(), anyString()))
                     .thenAnswer(invocation -> Optional.ofNullable(claims.get(claimKey(
                             invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2)))));
-            when(claimRepository.findFirstByUserNameAndEntryKey(anyString(), anyString())).thenAnswer(invocation ->
+            when(claimRepository.findFirstByUserNameAndEntryKeyAndExchangeMode(anyString(), anyString(), anyString())).thenAnswer(invocation ->
                     claims.values().stream()
                             .filter(claim -> claim.getUserName().equals(invocation.getArgument(0))
                                     && claim.getEntryKey().equals(invocation.getArgument(1)))

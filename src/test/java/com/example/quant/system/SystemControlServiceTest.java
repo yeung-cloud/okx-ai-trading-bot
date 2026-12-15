@@ -18,6 +18,21 @@ import static org.mockito.Mockito.when;
 class SystemControlServiceTest {
 
     @Test
+    void anotherInstancesStopBlocksSubmissionAndSurvivesUnrelatedSaves() {
+        var repo = mock(SystemControlRepository.class);
+        var service = new SystemControlService(tradingProperties(), repo);
+        var stored = new SystemControlEntity();
+        stored.setEmergencyStop(true);
+        when(repo.findById("GLOBAL")).thenReturn(Optional.of(stored));
+        assertThat(service.emergencyStopAtSubmission()).isTrue();
+        service.disableAutoTrade();
+        assertThat(stored.isEmergencyStop()).isTrue();
+        service.resume();
+        assertThat(stored.isEmergencyStop()).isFalse();
+        assertThat(service.emergencyStopAtSubmission()).isFalse();
+    }
+
+    @Test
     void persistsAutoTradeRuntimeStateAndRestoresItAfterRestart() {
         SystemControlRepository repository = mock(SystemControlRepository.class);
         when(repository.findById("GLOBAL")).thenReturn(Optional.empty());
@@ -191,5 +206,49 @@ class SystemControlServiceTest {
 
     private static TradingProperties tradingProperties() {
         return new TradingProperties("SEMI_AUTO", true, true, 120, false);
+    }
+
+    @Test
+    void staleSaveRetriesAgainstStoppedRowAndResumeFailureStaysStopped() {
+        var repo = mock(SystemControlRepository.class);
+        var service = new SystemControlService(tradingProperties(), repo);
+        var stopped = new SystemControlEntity();
+        stopped.setEmergencyStop(true);
+        when(repo.findById("GLOBAL")).thenReturn(Optional.of(new SystemControlEntity()), Optional.of(stopped));
+        var conflict = new org.springframework.dao.OptimisticLockingFailureException("stale");
+        when(repo.save(any())).thenThrow(conflict).thenReturn(stopped).thenThrow(conflict);
+        service.disableAutoTrade();
+        assertThat(stopped.isEmergencyStop()).isTrue();
+        assertThat(service.emergencyStopEnabled()).isTrue();
+        assertThatThrownBy(service::resume).isSameAs(conflict);
+        assertThat(service.emergencyStopAtSubmission()).isTrue();
+    }
+
+    @Test
+    void resumingFromAStaleInstanceDoesNotRestoreItsFormerAutoTradeFlag() {
+        var repo = mock(SystemControlRepository.class);
+        var service = new SystemControlService(tradingProperties(), repo);
+        service.enableAutoTrade(BigDecimal.TEN, AutoTradeRiskMode.STRICT);
+        var stopped = new SystemControlEntity();
+        stopped.setEmergencyStop(true);
+        when(repo.findById("GLOBAL")).thenReturn(Optional.of(stopped));
+        service.resume();
+        assertThat(service.autoTradeEnabled()).isFalse();
+        assertThat(stopped.isAutoTradeEnabled()).isFalse();
+        assertThat(stopped.isEmergencyStop()).isFalse();
+    }
+
+    @Test
+    void stopAndResumeOnPeerCannotReviveStaleScheduler() {
+        var repo = mock(SystemControlRepository.class);
+        var peer = new SystemControlService(tradingProperties(), repo);
+        peer.enableAutoTrade(BigDecimal.TEN);
+        var resumed = new SystemControlEntity();
+        resumed.setAutoTradeEnabled(false);
+        resumed.setEmergencyStop(false);
+        when(repo.findById("GLOBAL")).thenReturn(Optional.of(resumed));
+        assertThat(peer.autoTradeEnabled()).isFalse();
+        peer.selectTradingOwner("alice");
+        assertThat(resumed.isAutoTradeEnabled()).isFalse();
     }
 }

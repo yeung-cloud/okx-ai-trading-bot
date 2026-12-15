@@ -1075,4 +1075,56 @@ class OrderConfirmServiceTest {
                     request.leverage(), BigDecimal.valueOf(100), Instant.now());
         }
     }
+
+    @Test
+    void accountLockConnectionFailureIsDefinitiveBeforeCallback() {
+        Clock clock = Clock.fixed(Instant.parse("2026-06-14T00:00:00Z"), ZoneOffset.UTC);
+        var pending = new PendingOrderService(120, clock);
+        var order = pending.createPendingOrder(MarketType.OKX_SWAP, PendingOrderServiceTest.samplePlan());
+        var service = new OrderConfirmService(pending, new ContractRiskService(),
+                testAdapter(new LeverageTimeoutGateway()), clock);
+        var lock = mock(com.example.quant.agent.platform.SingleSymbolAccountLock.class);
+        when(lock.run(any(), any())).thenThrow(new IllegalStateException("connection"));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "accountLock", lock);
+        assertThatThrownBy(() -> service.confirm(order.id(), BigDecimal.TEN, ContractRiskRequest.safeDefaults()))
+                .isInstanceOf(com.example.quant.okxtrade.OrderNotSubmittedException.class)
+                .hasMessageContaining("ACCOUNT_ENTRY_LOCK_FAILED");
+        assertThat(order.status()).isEqualTo(OrderStatus.REJECTED);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lockFailureReleasesOnlyBeforeEntryCallback(boolean entered) {
+        Clock clock = Clock.fixed(Instant.parse("2026-06-14T00:03:00Z"), ZoneOffset.UTC);
+        var pending = new PendingOrderService(120, clock);
+        var budget = new AutoTradeBudgetService(new AgentProperties());
+        var id = UUID.randomUUID();
+        var plan = PendingOrderServiceTest.samplePlan();
+        var reservation = budget.reserveBudget(plan.id(), id, plan.instId(), new BigDecimal("22.5"), new BigDecimal("50"));
+        var order = pending.createAutoPendingOrder(MarketType.OKX_SWAP, plan, id,
+                new BigDecimal("22.5"), reservation.reservationId(), allocation("22.5"), "AUTOlock");
+        var gateway = new CountingGateway();
+        var daily = mock(DailyRiskService.class);
+        when(daily.claimEntry(anyString(), eq(id.toString()), any(), eq(clock.instant())))
+                .thenReturn(new DailyRiskService.Decision(true, null));
+        var service = new OrderConfirmService(pending, new ContractRiskService(),
+                testAdapter(gateway), null, new AgentProperties(), null, null, null, budget, clock);
+        service.configureDailyRisk(daily);
+        var lock = mock(com.example.quant.agent.platform.SingleSymbolAccountLock.class);
+        when(lock.run(any(), any())).thenAnswer(invocation -> {
+            if (entered) invocation.getArgument(1, java.util.function.Supplier.class).get();
+            throw new IllegalStateException("lock failed");
+        });
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "accountLock", lock);
+        assertThatThrownBy(() -> service.confirmAuto(id, new BigDecimal("50")))
+                .isInstanceOf(entered ? OrderSubmitStatusUnknownException.class
+                        : com.example.quant.okxtrade.OrderNotSubmittedException.class);
+        assertThat(order.status()).isEqualTo(entered ? OrderStatus.UNKNOWN_SUBMIT_STATUS : OrderStatus.REJECTED);
+        assertThat(order.clientOrderId()).isEqualTo("AUTOlock");
+        assertThat(gateway.placeOrderCalls).isEqualTo(entered ? 1 : 0);
+        assertThat(budget.reservation(reservation.reservationId()).orElseThrow().status().name())
+                .isEqualTo(entered ? "RESERVED" : "RELEASED");
+        verify(daily, org.mockito.Mockito.times(entered ? 0 : 1))
+                .releaseDefinitiveFailure(anyString(), eq(id.toString()), eq(clock.instant()));
+    }
 }

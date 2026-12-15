@@ -3,6 +3,7 @@ import {
   Bookmark,
   Bot,
   CandlestickChart,
+  ChartNoAxesCombined,
   KeyRound,
   LayoutDashboard,
   ListChecks,
@@ -28,6 +29,7 @@ import { cn } from './lib/cn';
 const trade = [
   { to: '/', label: '总览', icon: LayoutDashboard, end: true },
   { to: '/agents', label: '我的 Agent', icon: Bot },
+  { to: '/fund', label: 'AI 量化基金', icon: ChartNoAxesCombined },
   { to: '/contractCandidates', label: 'OKX合约', icon: CandlestickChart },
   { to: '/positions', label: '当前持仓', icon: Wallet },
   { to: '/currentOkxOrders', label: '当前委托/保护单', icon: Timer },
@@ -143,6 +145,7 @@ function MobileNav() {
     { label: '持仓', path: '/positions', icon: Wallet },
   ];
   const moreItems = [
+    { label: 'AI 量化基金', path: '/fund', icon: ChartNoAxesCombined },
     { label: '当前委托/保护单', path: '/currentOkxOrders', icon: Timer },
     { label: '交易复盘', path: '/autoTradeRecords', icon: Activity },
     { label: '生命周期', path: '/autoTradeLifecycle', icon: Waypoints },

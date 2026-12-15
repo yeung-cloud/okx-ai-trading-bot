@@ -11,7 +11,7 @@ import java.time.Instant;
 
 @Entity
 @Table(name = "trade_fill")
-public class TradeFillEntity {
+public class TradeFillEntity extends com.example.quant.common.ExchangeScoped {
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;

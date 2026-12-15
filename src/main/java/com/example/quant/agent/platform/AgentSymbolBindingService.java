@@ -37,6 +37,13 @@ import org.springframework.transaction.annotation.Transactional;
  */
 @Service
 public class AgentSymbolBindingService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private static final Logger log = LoggerFactory.getLogger(AgentSymbolBindingService.class);
     private static final Set<String> ACTIVE_ORDER_STATUSES = Set.of(
             OrderStatus.PENDING_CONFIRM.name(),
@@ -377,6 +384,7 @@ public class AgentSymbolBindingService {
     private boolean hasOpenPositionOrActiveOrder(String userName, String symbol) {
         if (exchangePositionRepository != null) {
             boolean hasPos = exchangePositionRepository.findByUserName(userName).stream()
+                    .filter(p -> exchangeMode.equals(p.getExchangeMode()))
                     .anyMatch(p -> symbol.equalsIgnoreCase(p.getInstId())
                             && !"CLOSED".equalsIgnoreCase(p.getOwnership())
                             && p.getSize() != null && p.getSize().signum() != 0);
@@ -386,7 +394,7 @@ public class AgentSymbolBindingService {
         }
         if (pendingOrderRepository != null) {
             List<PendingOrderEntity> active = pendingOrderRepository.findByStatusIn(ACTIVE_ORDER_STATUSES);
-            return active.stream().anyMatch(o -> userName.equals(o.getUserName())
+            return active.stream().anyMatch(o -> exchangeMode.equals(o.getExchangeMode()) && userName.equals(o.getUserName())
                     && symbol.equalsIgnoreCase(o.getInstId()));
         }
         return false;

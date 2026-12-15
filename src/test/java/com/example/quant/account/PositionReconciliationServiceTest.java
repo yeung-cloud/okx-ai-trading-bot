@@ -28,13 +28,13 @@ class PositionReconciliationServiceTest {
         TradeFillEntity historicalResidual = fill("buy", "long", "717", true);
         historicalResidual.setPendingOrderId("ce4e94e5-b095-499e-9c2d-e353c21bb40f");
         TradeFillRepository fills = mock(TradeFillRepository.class);
-        when(fills.findByUserName("alice")).thenReturn(List.of(historicalResidual, currentFill));
+        when(fills.findByUserNameAndExchangeMode("alice", "UNKNOWN")).thenReturn(List.of(historicalResidual, currentFill));
         PendingOrder activeOrder = mock(PendingOrder.class);
         when(activeOrder.id()).thenReturn(UUID.fromString("078abc78-25e9-45b8-9470-0f4bd99b755f"));
         PendingOrderService pendingOrders = mock(PendingOrderService.class);
         when(pendingOrders.allOrders()).thenReturn(List.of(activeOrder));
         ExchangePositionRepository positions = mock(ExchangePositionRepository.class);
-        when(positions.findByUserNameAndInstIdAndPosSide("alice", "BTC-USDT-SWAP", "long"))
+        when(positions.findByUserNameAndInstIdAndPosSideAndExchangeMode("alice", "BTC-USDT-SWAP", "long", "UNKNOWN"))
                 .thenReturn(Optional.empty());
         when(positions.findByUserName("alice")).thenReturn(List.of());
         when(positions.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
@@ -55,9 +55,9 @@ class PositionReconciliationServiceTest {
         PositionSnapshotService snapshots = mock(PositionSnapshotService.class);
         when(snapshots.positions()).thenReturn(List.of(position("2")));
         TradeFillRepository fills = mock(TradeFillRepository.class);
-        when(fills.findByUserName("alice")).thenReturn(List.of(fill("buy", "long", "2", true)));
+        when(fills.findByUserNameAndExchangeMode("alice", "UNKNOWN")).thenReturn(List.of(fill("buy", "long", "2", true)));
         ExchangePositionRepository positions = mock(ExchangePositionRepository.class);
-        when(positions.findByUserNameAndInstIdAndPosSide("alice", "BTC-USDT-SWAP", "long"))
+        when(positions.findByUserNameAndInstIdAndPosSideAndExchangeMode("alice", "BTC-USDT-SWAP", "long", "UNKNOWN"))
                 .thenReturn(Optional.empty());
         when(positions.findByUserName("alice")).thenReturn(List.of());
         when(positions.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
@@ -78,9 +78,9 @@ class PositionReconciliationServiceTest {
         PositionSnapshotService snapshots = mock(PositionSnapshotService.class);
         when(snapshots.positions()).thenReturn(List.of(position("3")));
         TradeFillRepository fills = mock(TradeFillRepository.class);
-        when(fills.findByUserName("alice")).thenReturn(List.of(fill("buy", "long", "2", true)));
+        when(fills.findByUserNameAndExchangeMode("alice", "UNKNOWN")).thenReturn(List.of(fill("buy", "long", "2", true)));
         ExchangePositionRepository positions = mock(ExchangePositionRepository.class);
-        when(positions.findByUserNameAndInstIdAndPosSide("alice", "BTC-USDT-SWAP", "long"))
+        when(positions.findByUserNameAndInstIdAndPosSideAndExchangeMode("alice", "BTC-USDT-SWAP", "long", "UNKNOWN"))
                 .thenReturn(Optional.empty());
         when(positions.findByUserName("alice")).thenReturn(List.of());
         when(positions.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
@@ -100,9 +100,9 @@ class PositionReconciliationServiceTest {
         PositionSnapshotService snapshots = mock(PositionSnapshotService.class);
         when(snapshots.positions()).thenReturn(List.of(position("2")));
         TradeFillRepository fills = mock(TradeFillRepository.class);
-        when(fills.findByUserName("alice")).thenReturn(List.of(fill("buy", "long", "2", false)));
+        when(fills.findByUserNameAndExchangeMode("alice", "UNKNOWN")).thenReturn(List.of(fill("buy", "long", "2", false)));
         ExchangePositionRepository positions = mock(ExchangePositionRepository.class);
-        when(positions.findByUserNameAndInstIdAndPosSide("alice", "BTC-USDT-SWAP", "long"))
+        when(positions.findByUserNameAndInstIdAndPosSideAndExchangeMode("alice", "BTC-USDT-SWAP", "long", "UNKNOWN"))
                 .thenReturn(Optional.empty());
         when(positions.findByUserName("alice")).thenReturn(List.of());
         when(positions.save(any())).thenAnswer(invocation -> invocation.getArgument(0));

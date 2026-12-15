@@ -28,7 +28,7 @@ public interface ClosePositionRecordRepository extends JpaRepository<ClosePositi
     List<ClosePositionRecordEntity> findByUserNameAndPendingOrderIdOrderByCreatedAtDesc(String userName,
                                                                                         String pendingOrderId);
 
-    Optional<ClosePositionRecordEntity> findByUserNameAndCloseClOrdId(String userName, String closeClOrdId);
+    Optional<ClosePositionRecordEntity> findByUserNameAndCloseClOrdIdAndExchangeMode(String userName, String closeClOrdId, String exchangeMode);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Transactional
@@ -44,4 +44,16 @@ public interface ClosePositionRecordRepository extends JpaRepository<ClosePositi
                and record.status in ('CLOSE_FAILED_BEFORE_SEND', 'CLOSE_REJECTED')
             """)
     int claimRetry(@Param("id") Long id, @Param("updatedAt") Instant updatedAt);
+
+    @Query("""
+            select distinct r.userName from ClosePositionRecordEntity r
+            where r.exchangeMode = :mode and r.status = 'CLOSED' and r.singleSymbolAgentId is null
+              and r.pendingOrderId is not null and r.fundingFee is null and r.updatedAt >= :since
+              and (r.nextAttemptAt is null or r.nextAttemptAt <= :now)
+            """)
+    List<String> fundingDueOwners(String mode, Instant since, Instant now);
+
+    List<ClosePositionRecordEntity> findByUserNameAndExchangeModeOrderByCreatedAtDesc(
+            String userName, String exchangeMode, Pageable pageable);
+    long countByUserNameAndExchangeMode(String userName, String exchangeMode);
 }

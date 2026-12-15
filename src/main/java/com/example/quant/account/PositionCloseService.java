@@ -28,6 +28,13 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class PositionCloseService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(PositionCloseService.class);
     private static final int SAFETY_CLOSE_MAX_ATTEMPTS = 3;
     private static final long SAFETY_CLOSE_RETRY_BACKOFF_SECONDS = 5;
@@ -194,7 +201,7 @@ public class PositionCloseService {
         String closeClOrdId = safetyCloseClientOrderId(order, safetyReason);
         Instant attemptAt = Instant.now();
         ClosePositionRecordEntity existing = closePositionRecordRepository == null ? null
-                : closePositionRecordRepository.findByUserNameAndCloseClOrdId(username, closeClOrdId).orElse(null);
+                : closePositionRecordRepository.findByUserNameAndCloseClOrdIdAndExchangeMode(username, closeClOrdId, exchangeMode).orElse(null);
         if (existing != null) {
             if (List.of("CLOSE_SUBMITTING", "CLOSE_SUBMIT_UNKNOWN", "CLOSE_SUBMITTED", "CLOSED")
                     .contains(existing.getStatus())) {
@@ -299,17 +306,18 @@ public class PositionCloseService {
         int safeSize = Math.max(1, Math.min(size, 200));
         String username = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
         List<ClosePositionRecordView> rows = closePositionRecordRepository
-                .findByUserNameOrderByCreatedAtDesc(username, PageRequest.of(safePage, safeSize))
+                .findByUserNameAndExchangeModeOrderByCreatedAtDesc(username, exchangeMode, PageRequest.of(safePage, safeSize))
                 .stream()
                 .map(ClosePositionRecordView::from)
                 .toList();
-        return new PageResult<>(rows, closePositionRecordRepository.countByUserName(username), safePage, safeSize);
+        return new PageResult<>(rows, closePositionRecordRepository.countByUserNameAndExchangeMode(username, exchangeMode), safePage, safeSize);
     }
 
     private ClosePositionRecordEntity createCloseIntent(PositionSummary position, String posSide,
                                                         String marginMode, String closeClOrdId) {
         Instant now = Instant.now();
         ClosePositionRecordEntity record = new ClosePositionRecordEntity();
+        record.setExchangeMode(exchangeMode);
         record.setUserName(AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER));
         record.setInstId(position.instId());
         record.setPosSide(posSide);
@@ -325,13 +333,14 @@ public class PositionCloseService {
         return record;
     }
 
-    private static ClosePositionRecordEntity createSafetyCloseIntent(PendingOrder order,
+    private ClosePositionRecordEntity createSafetyCloseIntent(PendingOrder order,
                                                                        PositionSummary position,
                                                                        String username,
                                                                        String closeClOrdId,
                                                                        String reason) {
         Instant now = Instant.now();
         ClosePositionRecordEntity record = new ClosePositionRecordEntity();
+        record.setExchangeMode(exchangeMode);
         record.setUserName(username);
         record.setInstId(position.instId());
         record.setPosSide(position.posSide());
@@ -385,6 +394,7 @@ public class PositionCloseService {
         String username = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
         for (String status : List.of("CLOSE_SUBMITTING", "CLOSE_SUBMIT_UNKNOWN", "CLOSE_SUBMITTED")) {
             boolean duplicate = closePositionRecordRepository.findByUserNameAndStatus(username, status).stream()
+                    .filter(row -> exchangeMode.equals(row.getExchangeMode()))
                     .filter(record -> !hasText(record.getMarginMode()) || marginMode.equalsIgnoreCase(record.getMarginMode()))
                     .anyMatch(record -> PositionSideMatcher.matches(record.getInstId(), record.getPosSide(), null, position));
             if (duplicate) {

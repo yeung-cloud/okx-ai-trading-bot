@@ -14,6 +14,13 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class OkxOrderEventService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private final TradeOrderRepository repository;
     private final TradeFillLedgerService fillLedger;
 
@@ -69,13 +76,13 @@ public class OkxOrderEventService {
         String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
         String ordId = text(event, "ordId");
         if (!ordId.isBlank()) {
-            Optional<TradeOrderEntity> byOrderId = repository.findFirstByUserNameAndOkxOrdId(owner, ordId);
+            Optional<TradeOrderEntity> byOrderId = repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode(owner, ordId, exchangeMode);
             if (byOrderId.isPresent()) {
                 return byOrderId;
             }
         }
         String clOrdId = text(event, "clOrdId");
-        return clOrdId.isBlank() ? Optional.empty() : repository.findFirstByUserNameAndClOrdId(owner, clOrdId);
+        return clOrdId.isBlank() ? Optional.empty() : repository.findFirstByUserNameAndClOrdIdAndExchangeMode(owner, clOrdId, exchangeMode);
     }
 
     private void recordFill(TradeOrderEntity order, JsonNode event) {

@@ -11,7 +11,7 @@ import java.time.Instant;
 
 @Entity
 @Table(name = "close_position_record")
-public class ClosePositionRecordEntity {
+public class ClosePositionRecordEntity extends com.example.quant.common.ExchangeScoped {
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;

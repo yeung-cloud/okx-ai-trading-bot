@@ -19,11 +19,20 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class PositionReconciliationService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private final PositionSnapshotService snapshots;
     private final TradeFillRepository fills;
     private final ExchangePositionRepository positions;
     private final PendingOrderService pendingOrders;
     private TradingAgentRepository tradingAgents;
+    @Autowired
+    private com.example.quant.agent.platform.SingleSymbolTradeRecordRepository fixedTrades;
 
     @Autowired(required = false)
     void configureTradingAgents(TradingAgentRepository tradingAgents) {
@@ -49,7 +58,7 @@ public class PositionReconciliationService {
     public Result reconcile() {
         String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
         List<PositionSummary> exchange = snapshots.positions();
-        List<TradeFillEntity> localFills = fills.findByUserName(owner);
+        List<TradeFillEntity> localFills = fills.findByUserNameAndExchangeMode(owner, exchangeMode);
         Set<String> activePendingOrderIds = activePendingOrderIds();
         Set<String> activeKeys = new HashSet<>();
         int active = 0;
@@ -69,9 +78,10 @@ public class PositionReconciliationService {
             if (!managed) {
                 unmanaged++;
             }
-            ExchangePositionEntity row = positions.findByUserNameAndInstIdAndPosSide(
-                    owner, position.instId(), posSide).orElseGet(ExchangePositionEntity::new);
+            ExchangePositionEntity row = positions.findByUserNameAndInstIdAndPosSideAndExchangeMode(
+                    owner, position.instId(), posSide, exchangeMode).orElseGet(ExchangePositionEntity::new);
             row.setUserName(owner);
+            row.setExchangeMode(exchangeMode);
             row.setInstId(position.instId());
             row.setPosSide(posSide);
             row.setSize(exchangeSize);
@@ -85,6 +95,7 @@ public class PositionReconciliationService {
             positions.save(row);
         }
         for (ExchangePositionEntity row : positions.findByUserName(owner)) {
+            if (!exchangeMode.equals(row.getExchangeMode())) continue;
             if (row.getSize() != null && row.getSize().signum() != 0
                     && !activeKeys.contains(key(row.getInstId(), row.getPosSide()))) {
                 row.setSize(BigDecimal.ZERO);
@@ -103,6 +114,10 @@ public class PositionReconciliationService {
         }
         return tradingAgents.findByUserNameAndActiveSymbol(owner, instId.trim().toUpperCase())
                 .filter(a -> a.getMode() == TradingAgentMode.SINGLE_SYMBOL)
+                .filter(a -> fixedTrades == null || fixedTrades.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(
+                        a.getId(), "OPEN").filter(t -> owner.equals(t.getUserName()) && exchangeMode.equals(t.getExchangeMode())
+                        && instId.equalsIgnoreCase(t.getSymbol()) && t.getOrderId() != null
+                        && t.getOrderId().equals(a.getActiveOrderId())).isPresent())
                 .filter(a -> a.getActivePositionSide() != null && !a.getActivePositionSide().isBlank())
                 .filter(a -> "net".equalsIgnoreCase(posSide)
                         || a.getActivePositionSide().equalsIgnoreCase(posSide))
@@ -126,11 +141,12 @@ public class PositionReconciliationService {
                         && orderId.equals(a.getActiveOrderId()))
                 .orElseThrow(() -> new IllegalStateException("Single-symbol owner entry binding changed"));
         String side = normalizedSide(position.posSide());
-        var row = positions.findByUserNameAndInstIdAndPosSide(owner,position.instId(),side)
+        var row = positions.findByUserNameAndInstIdAndPosSideAndExchangeMode(owner,position.instId(),side,exchangeMode)
                 .orElseGet(ExchangePositionEntity::new);
         if (row.getOwnership() != null && !Set.of("NOT_RECONCILED","CLOSED","MANAGED").contains(row.getOwnership()))
             throw new IllegalStateException("Position has conflicting ownership");
         row.setUserName(owner);
+        row.setExchangeMode(exchangeMode);
         row.setInstId(position.instId());
         row.setPosSide(side);
         row.setSize(decimal(position.size()));
@@ -158,7 +174,7 @@ public class PositionReconciliationService {
 
     public long unmanagedCount() {
         String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
-        return positions.countByUserNameAndOwnership(owner, "UNMANAGED");
+        return positions.countByUserNameAndOwnershipAndExchangeMode(owner, "UNMANAGED", exchangeMode);
     }
 
     private Set<String> activePendingOrderIds() {

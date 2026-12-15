@@ -1,0 +1,16 @@
+{
+  "name": "relative-value-v4",
+  "researchOnly": true,
+  "variants": ["basis", "shock", "cascade"],
+  "exploration": "2021-09-01 to 2023-01-01 exclusive. Inspected gross 60-minute moves for basis, wick, candle and hourly shocks before fixing the definitions. The five-year comparison overlaps development. Earlier studies also saw later prices.",
+  "review": ["2023-01-01", "2026-12-01"],
+  "priorWindow": ["2020-09-24", "2020-10-01", "2020-12-25"],
+  "basis": "Follow a >=10 bp perpetual premium innovation against the preceding four hours when the last five minute candle return opposes the premium. Avoid stale spot and swap volume.",
+  "shock": "Fade a >=1.5% close-to-close five-minute impulse or fade a >=3% one-hour move after the last five minutes turned against it. The faster shock takes precedence.",
+  "cascade": "Follow an hourly move of at least 2% with matching >=5 bp relative premium. For a range require a move back towards the mean from the opposite twenty-bar band.",
+  "shared": "Calm must align with hourly trend; range must touch the corresponding two sigma edge and have room for twice round-trip friction back to the frozen mean. Nervous uses half risk. Keep the original risk, maximum holding and stop logic. First eligible signal per instrument per UTC eight-hour block. No unconfirmed candles.",
+  "training": {"minTrades":8, "objective":"positive net return minus minute drawdown on preceding 3-4 months, highest first, otherwise cash"},
+  "activityDiagnostic": {"fiveYearEntries":100, "activeMonths":12, "bearEntries":8},
+  "missingExit": "After encountering an unpriced ETH exit during development, reject the entire affected training window for that rule, report any invalid fixed five-year run without a return, abort if a selected rolling path has no exit evidence. No price substitution.",
+  "checks": "One continuous rolling account, full 2022 restarted, review period restarted, doubled costs including size recalculation, each fixed policy, earlier unseen diagnostic for every fixed policy. No orders or automatic adoption."
+}

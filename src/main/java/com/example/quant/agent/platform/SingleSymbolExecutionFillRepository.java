@@ -7,7 +7,7 @@ import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.transaction.annotation.Transactional;
 
-interface SingleSymbolExecutionFillRepository extends JpaRepository<SingleSymbolExecutionFill, Long> {
+public interface SingleSymbolExecutionFillRepository extends JpaRepository<SingleSymbolExecutionFill, Long> {
     List<SingleSymbolExecutionFill> findByTradeRecordIdInOrderByExecutedAtAscIdAsc(List<Long> ids);
 
     interface Due {

@@ -56,8 +56,16 @@ public class SystemControlService {
         return emergencyStop.get();
     }
 
+    public boolean emergencyStopAtSubmission() {
+        return emergencyStop.get() || (repository != null && repository.findById(CONTROL_ID)
+                .map(SystemControlEntity::isEmergencyStop).orElse(false));
+    }
+
     public boolean autoTradeEnabled() {
-        return autoTradeEnabled.get() && !emergencyStop.get();
+        if (emergencyStop.get() || !autoTradeEnabled.get()) return false;
+        return repository == null || repository.findById(CONTROL_ID)
+                .filter(row -> !row.isEmergencyStop() && row.isAutoTradeEnabled())
+                .filter(row -> autoTradeOwnerUsername.equals(row.getAutoTradeOwnerUsername())).isPresent();
     }
 
     public BigDecimal autoTradeMarginUsdt() {
@@ -111,7 +119,7 @@ public class SystemControlService {
         return status();
     }
 
-    public SystemStatus emergencyStop() {
+    public synchronized SystemStatus emergencyStop() {
         emergencyStop.set(true);
         autoTradeEnabled.set(false);
         updatedAt = Instant.now();
@@ -120,10 +128,15 @@ public class SystemControlService {
         return status();
     }
 
-    public SystemStatus resume() {
-        emergencyStop.set(false);
+    public synchronized SystemStatus resume() {
         updatedAt = Instant.now();
-        persist();
+        try {
+            persist(true, false);
+            emergencyStop.set(false);
+        } catch (RuntimeException ex) {
+            emergencyStop.set(true);
+            throw ex;
+        }
         log.info("System emergency stop cleared");
         return status();
     }
@@ -195,7 +208,7 @@ public class SystemControlService {
         autoTradeOwnerUsername = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
         autoTradeEnabled.set(true);
         updatedAt = Instant.now();
-        persist();
+        persist(false, true);
         log.warn("Auto trade runtime switch enabled by user action, fixedBudgetUsdt={}, balancePercent={}, budgetMode={}, riskMode={}, noRiskMinScore={}, minLeverage={}",
                 autoTradeMarginUsdt, autoTradeMarginPct, autoTradeBudgetMode, autoTradeRiskMode, noRiskMinScore, autoTradeMinLeverage);
         return status();
@@ -238,12 +251,38 @@ public class SystemControlService {
     }
 
     private void persist() {
+        persist(false, false);
+    }
+
+    private synchronized void persist(boolean explicitResume, boolean explicitEnable) {
         if (repository == null) {
             return;
         }
+        for (int attempt = 1; ; attempt++) {
+            try {
+                saveCurrentState(explicitResume, explicitEnable);
+                return;
+            } catch (org.springframework.dao.OptimisticLockingFailureException
+                     | org.springframework.dao.DataIntegrityViolationException conflict) {
+                // Re-read on a concurrent update or initial insert. Never replay a resume over a newer stop.
+                if (explicitResume || explicitEnable || attempt >= 3) {
+                    emergencyStop.set(true);
+                    autoTradeEnabled.set(false);
+                    throw conflict;
+                }
+            }
+        }
+    }
+
+    private void saveCurrentState(boolean explicitResume, boolean explicitEnable) {
         SystemControlEntity entity = repository.findById(CONTROL_ID).orElseGet(SystemControlEntity::new);
         entity.setId(CONTROL_ID);
-        entity.setEmergencyStop(emergencyStop.get());
+        if (entity.isEmergencyStop()) {
+            if (!explicitResume) emergencyStop.set(true);
+            autoTradeEnabled.set(false);
+        }
+        if (!explicitEnable && !entity.isAutoTradeEnabled()) autoTradeEnabled.set(false);
+        entity.setEmergencyStop(!explicitResume && emergencyStop.get());
         entity.setAutoTradeEnabled(autoTradeEnabled.get());
         entity.setAutoTradeOwnerUsername(autoTradeOwnerUsername);
         entity.setAutoTradeRiskMode(autoTradeRiskMode.name());

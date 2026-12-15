@@ -218,6 +218,28 @@ class P0RecoveryAndAgentGuardTest {
         AgentRunEntity run2 = orchestrator.executeAgentRound(agent, "scan-2", List.of(btc), Map.of(), new HashSet<>());
         assertEquals("BLOCKED", run2.getDecision());
         assertEquals("AGENT_MAX_OPEN_POSITIONS_REACHED", agent.getLastErrorCode());
+
+        // A timeout after order creation must leave the original reservation for reconciliation.
+        when(positionSnapshotService.positions()).thenReturn(List.of());
+        var plan = mock(com.example.quant.tradeplan.TradePlan.class);
+        when(plan.id()).thenReturn(UUID.randomUUID());
+        when(plan.action()).thenReturn(com.example.quant.tradeplan.TradePlanType.OPEN_LONG);
+        when(tradePlanService.createAgentContractPlan(any(), any())).thenReturn(plan);
+        var pending = mock(com.example.quant.order.PendingOrder.class);
+        when(pending.id()).thenReturn(UUID.randomUUID());
+        when(pendingOrderService.createAutoPendingOrder(any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(pending).thenThrow(new IllegalStateException("creation failed"));
+        when(orderConfirmService.confirmAgentAuto(any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("timeout"));
+        orchestrator.executeAgentRound(agent, "scan-3", List.of(btc), Map.of(), new HashSet<>());
+        verify(orderConfirmService).confirmAgentAuto(any(), any(), any(), any(), any());
+        assertEquals(0, AuthUserContext.callAs("alice", () -> budgetService.activeAgentBudget(101L))
+                .compareTo(new BigDecimal("50")));
+        // Only the new reservation can be released when the next creation fails.
+        orchestrator.executeAgentRound(agent, "scan-4", List.of(btc), Map.of(), new HashSet<>());
+        verify(pendingOrderService, times(2)).createAutoPendingOrder(any(), any(), any(), any(), any(), any(), any());
+        assertEquals(0, AuthUserContext.callAs("alice", () -> budgetService.activeAgentBudget(101L))
+                .compareTo(new BigDecimal("50")));
     }
 
     private static void injectField(Object target, String fieldName, Object value) {

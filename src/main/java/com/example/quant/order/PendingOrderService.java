@@ -26,12 +26,14 @@ public class PendingOrderService {
     private final int expireSeconds;
     private final Clock clock;
     private final TradePlanRecordService tradePlanRecordService;
+    private final String exchangeMode;
     private final PendingOrderRepository pendingOrderRepository;
 
     @Autowired
     public PendingOrderService(TradingProperties tradingProperties, TradePlanRecordService tradePlanRecordService,
                                PendingOrderRepository pendingOrderRepository) {
-        this(tradingProperties.orderExpireSeconds(), Clock.systemUTC(), tradePlanRecordService, pendingOrderRepository);
+        this(tradingProperties.orderExpireSeconds(), Clock.systemUTC(), tradePlanRecordService, pendingOrderRepository,
+                tradingProperties.mode().name());
     }
 
     public PendingOrderService(TradingProperties tradingProperties) {
@@ -56,6 +58,12 @@ public class PendingOrderService {
 
     public PendingOrderService(int expireSeconds, Clock clock, TradePlanRecordService tradePlanRecordService,
                                PendingOrderRepository pendingOrderRepository) {
+        this(expireSeconds, clock, tradePlanRecordService, pendingOrderRepository, "UNKNOWN");
+    }
+
+    private PendingOrderService(int expireSeconds, Clock clock, TradePlanRecordService tradePlanRecordService,
+                                PendingOrderRepository pendingOrderRepository, String exchangeMode) {
+        this.exchangeMode = exchangeMode;
         this.expireSeconds = expireSeconds;
         this.clock = clock;
         this.tradePlanRecordService = tradePlanRecordService;
@@ -189,6 +197,7 @@ public class PendingOrderService {
             return;
         }
         for (PendingOrderEntity entity : pendingOrderRepository.findAll()) {
+            if (!exchangeMode.equals(entity.getExchangeMode())) continue;
             PendingOrder order = entity.toDomain();
             boolean rejectedWithAcknowledgement = order.status() == OrderStatus.REJECTED
                     && order.externalOrderId() != null && !order.externalOrderId().isBlank();
@@ -217,8 +226,9 @@ public class PendingOrderService {
         if (pendingOrderRepository != null) {
             synchronized (order) {
                 try {
-                    var saved = pendingOrderRepository.saveAndFlush(PendingOrderEntity.from(order,
-                            orderOwners.getOrDefault(order.id(), currentUsername())));
+                    var row = PendingOrderEntity.from(order, orderOwners.getOrDefault(order.id(), currentUsername()));
+                    row.setExchangeMode(exchangeMode);
+                    var saved = pendingOrderRepository.saveAndFlush(row);
                     order.persistedVersion(saved.stateVersion());
                 } catch (org.springframework.dao.OptimisticLockingFailureException stale) {
                     pendingOrderRepository.findById(order.id().toString())

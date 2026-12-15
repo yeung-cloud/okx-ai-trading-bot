@@ -17,6 +17,13 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class TradeOrderRecordService {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private static final Logger log = LoggerFactory.getLogger(TradeOrderRecordService.class);
     private static final List<String> ACTIVE_ENTRY_STATUSES = List.of("SUBMITTED", "PROTECTION_SUBMITTED", "PARTIALLY_FILLED", "OPEN");
 
@@ -41,6 +48,7 @@ public class TradeOrderRecordService {
     public List<com.example.quant.account.dto.PositionSummary> activeEntryExposures() {
         String owner = currentUsername();
         return ACTIVE_ENTRY_STATUSES.stream().flatMap(status -> repository.findByStatus(status).stream())
+                .filter(row -> exchangeMode.equals(row.getExchangeMode()))
                 .filter(row -> owner.equals(row.getUserName()) && !row.isReduceOnly())
                 .filter(row -> row.getInstId() != null && !row.getInstId().isBlank())
                 .map(row -> new com.example.quant.account.dto.PositionSummary(
@@ -99,10 +107,11 @@ public class TradeOrderRecordService {
         }
     }
 
-    private static TradeOrderEntity row(PendingOrder order, OrderRecordPayload payload,
+    private TradeOrderEntity row(PendingOrder order, OrderRecordPayload payload,
                                         String status, String errorMessage) {
         Instant now = Instant.now();
         TradeOrderEntity entity = new TradeOrderEntity();
+        entity.setExchangeMode(exchangeMode);
         entity.setUserName(currentUsername());
         entity.setTradePlanId(order.tradePlanId() == null ? null : order.tradePlanId().toString());
         entity.setPendingOrderId(order.id().toString());

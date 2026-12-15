@@ -1,0 +1,15 @@
+{
+  "name": "minute-agent-v10",
+  "ordersEnabled": false,
+  "pace": 14,
+  "latePace": 5,
+  "controls": [5, 8, 10, 14],
+  "dailyGoal": [5, 10],
+  "riskPct": 0.005,
+  "normalCooldown": 10,
+  "lossCooldown": 60,
+  "reduceAfter": 2,
+  "pauseAfter": 3,
+  "revision": "Exclude entries that would trigger an immediate hourly trend exit. Revisit opportunity density after the diagnostic run. After five entries require higher quality and cap at ten per UTC day. All windows remain retrospective.",
+  "design": "Use the prior 28 days to fit a volume/quality cutoff per symbol and regime. Target opportunity density only. No fill quota. The five-year prices were reused. No model or order calls."
+}

@@ -22,7 +22,14 @@ import java.util.UUID;
 final class SingleSymbolLiveEntry {
     record Intent(String id, String symbol, String side, int leverage, BigDecimal size,
                   BigDecimal price, BigDecimal tp, BigDecimal sl, String model, String reason,
-                  SingleSymbolAiAdvisor.Signal signal, String exitPolicyJson, String exchangeMode) {
+                  SingleSymbolAiAdvisor.Signal signal, String exitPolicyJson, String exchangeMode,
+                  long bookTime, long markTime, BigDecimal makerPrice) {
+        Intent(String id, String symbol, String side, int leverage, BigDecimal size, BigDecimal price,
+               BigDecimal tp, BigDecimal sl, String model, String reason, SingleSymbolAiAdvisor.Signal signal,
+               String exitPolicyJson, String exchangeMode) {
+            this(id, symbol, side, leverage, size, price, tp, sl, model, reason, signal, exitPolicyJson,
+                    exchangeMode, 0, 0, null);
+        }
         Intent(String id, String symbol, String side, int leverage, BigDecimal size, BigDecimal price,
                BigDecimal tp, BigDecimal sl, String model, String reason, SingleSymbolAiAdvisor.Signal signal, String exitPolicyJson) {
             this(id, symbol, side, leverage, size, price, tp, sl, model, reason, signal, exitPolicyJson, null);
@@ -40,6 +47,11 @@ final class SingleSymbolLiveEntry {
     private final OkxPositionModeProvider modes;
     private final TradingAgentRepository agents;
     private final ObjectMapper mapper;
+    private BigDecimal singleLossRate = BigDecimal.ONE.movePointLeft(2);
+
+    void configureSingleLossRate(BigDecimal rate) {
+        singleLossRate = rate;
+    }
 
     SingleSymbolLiveEntry(OkxRestClient rest, OkxOrderGateway gateway, OkxPositionModeProvider modes,
                           TradingAgentRepository agents, ObjectMapper mapper) {
@@ -90,7 +102,15 @@ final class SingleSymbolLiveEntry {
             boolean leverageConfirmed = false;
             BigDecimal previousSize = null;
             for (int attempt = 0; attempt < 2; attempt++) {
-                BigDecimal available = spendableUsdt();
+                JsonNode balance = requireSuccess(rest.privateGet("/api/v5/account/balance")).path("data").path(0);
+                BigDecimal available = spendableUsdt(balance);
+                BigDecimal equity;
+                try {
+                    equity = decimal(balance, "totalEq");
+                } catch (NumberFormatException ex) {
+                    throw new EntryRiskException("ENTRY_EQUITY_UNKNOWN: 账户净值无法确认", ex);
+                }
+                if (equity.signum() <= 0) throw new EntryRiskException("ENTRY_EQUITY_UNKNOWN: 账户净值非正");
                 JsonNode limits = rest.privateGet("/api/v5/account/max-size?instId=" + OkxRestClient.encode(symbol)
                         + "&tdMode=isolated&leverage=" + leverage);
                 JsonNode row = requireSuccess(limits).path("data").path(0);
@@ -106,8 +126,9 @@ final class SingleSymbolLiveEntry {
                     if (leverage != leverageTiers.get(leverageTiers.size() - 1)) continue tiers;
                     throw conflict;
                 }
+                BigDecimal lossCap = SingleSymbolEntryRisk.lossLimitedSize(agent, equity, singleLossRate, plan, rules);
                 BigDecimal size = size(rules, budget, available, book.entry(), leverage, fee,
-                        max.min(plan.maxContracts()).min(book.contracts()));
+                        max.min(plan.maxContracts()).min(book.contracts()).min(lossCap));
                 if (previousSize != null) {
                     size = size.min(rules.floorToLot(previousSize.multiply(new BigDecimal("0.98"))))
                             .min(previousSize.subtract(rules.lotSize()));
@@ -130,8 +151,12 @@ final class SingleSymbolLiveEntry {
                         List.of("tp1R", "tp2R", "tp3R", "stage1LockR", "stage2LockR"))) {
                     riskReason = "杠杆" + leverage + "x止盈按ROE校准；" + riskReason;
                 }
+                BigDecimal makerPx = preferMaker && book.makerPrice() != null && book.makerPrice().signum() > 0
+                        ? rules.normalizePrice(book.makerPrice()) : null;
+                boolean useMaker = makerPx != null && makerPx.signum() > 0;
                 Intent intent = new Intent(id, symbol, side, leverage, size, plan.entry(), plan.firstTarget(), plan.stop(),
-                        model, riskReason, signal, plan.policy().toJson(), exchangeMode);
+                        model, riskReason, signal, plan.policy().toJson(), exchangeMode,
+                        book.timestamp(), mark.timestamp(), useMaker ? makerPx : null);
                 if (!leverageConfirmed) {
                     try {
                         confirmLeverage(symbol, side, mode, leverage);
@@ -150,9 +175,6 @@ final class SingleSymbolLiveEntry {
                     throw new IllegalStateException("开仓意图序列化失败", ex);
                 }
                 persistIntent(agent);
-                boolean useMaker = preferMaker && book.makerPrice() != null && book.makerPrice().signum() > 0;
-                BigDecimal makerPx = useMaker ? rules.normalizePrice(book.makerPrice()) : null;
-                if (useMaker && (makerPx == null || makerPx.signum() <= 0)) useMaker = false;
                 try {
                     Map<String, Object> body = new LinkedHashMap<>(Map.of("instId", symbol, "tdMode", "isolated",
                             "side", side.equals("long") ? "buy" : "sell", "ordType", useMaker ? "post_only" : "market",
@@ -242,8 +264,7 @@ final class SingleSymbolLiveEntry {
         }
     }
 
-    private BigDecimal spendableUsdt() {
-        JsonNode account = requireSuccess(rest.privateGet("/api/v5/account/balance")).path("data").path(0);
+    private static BigDecimal spendableUsdt(JsonNode account) {
         String totalAvailable = account.path("availEq").asText("");
         if (!totalAvailable.isBlank() && new BigDecimal(totalAvailable).signum() <= 0) return BigDecimal.ZERO;
         for (JsonNode currency : account.path("details")) {

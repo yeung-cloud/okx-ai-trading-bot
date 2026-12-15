@@ -13,8 +13,8 @@ import java.time.LocalDate;
 
 @Entity
 @Table(name = "daily_risk_state", uniqueConstraints =
-        @UniqueConstraint(name = "uk_daily_risk_owner_day", columnNames = {"user_name", "trade_day"}))
-public class DailyRiskStateEntity {
+        @UniqueConstraint(name = "uk_daily_risk_owner_day", columnNames = {"user_name", "exchange_mode", "trade_day"}))
+public class DailyRiskStateEntity extends com.example.quant.common.ExchangeScoped {
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;

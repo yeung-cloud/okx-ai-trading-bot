@@ -278,7 +278,8 @@ public class PendingOrder {
         applyMarginAmount(orderMarginUsdt);
         this.budgetReservationId = reservationId;
         this.budgetAllocationJson = allocationJson;
-        this.clientOrderId = clientOrderId;
+        // Preserve the stable ID assigned by PendingOrderService when no custom ID was requested.
+        if (clientOrderId != null && !clientOrderId.isBlank()) this.clientOrderId = clientOrderId;
         this.status = OrderStatus.BUDGET_RESERVED;
         changed();
     }

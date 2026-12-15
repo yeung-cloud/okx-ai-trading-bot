@@ -20,6 +20,7 @@ const ContractCandidateList = lazy(() => import('./pages/ContractCandidateList')
 const CurrentOkxOrderList = lazy(() => import('./pages/CurrentOkxOrderList').then((module) => ({ default: module.CurrentOkxOrderList })));
 const PendingOrderList = lazy(() => import('./pages/PendingOrderList').then((module) => ({ default: module.PendingOrderList })));
 const AgentsPage = lazy(() => import('./pages/AgentsPage').then((module) => ({ default: module.AgentsPage })));
+const FundPage = lazy(() => import('./pages/FundPage').then((module) => ({ default: module.FundPage })));
 const LlmSettingsPage = lazy(() => import('./pages/LlmSettingsPage').then((module) => ({ default: module.LlmSettingsPage })));
 const SecurityPage = lazy(() => import('./pages/SecurityPage').then((module) => ({ default: module.SecurityPage })));
 const SystemControlPage = lazy(() => import('./pages/SystemControlPage').then((module) => ({ default: module.SystemControlPage })));
@@ -100,6 +101,7 @@ export default function App() {
         <Resource name="closePositionRecords" list={ClosePositionRecordList} icon={appIcons.pending} options={{ label: t('平仓记录') }} />
         <CustomRoutes>
           <Route path="/agents" element={<AgentsPage />} />
+          <Route path="/fund" element={<FundPage />} />
           <Route path="/account-binding" element={<AccountBindingPage />} />
           <Route path="/llm-settings" element={<LlmSettingsPage />} />
           <Route path="/account-risk" element={<Navigate to="/" replace />} />

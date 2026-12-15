@@ -178,7 +178,7 @@ class TelegramNotificationTest {
         when(fixture.tradeOrders.findByPendingOrderIdOrderByCreatedAtAsc(PENDING_ID))
                 .thenReturn(List.of(protection("STOP_LOSS", "1872.08", "2"),
                         protection("TP1", "1928.22", "2")));
-        when(fixture.fills.findByUserName("local-admin")).thenReturn(List.of(
+        when(fixture.fills.findByUserNameAndExchangeMode("local-admin", "UNKNOWN")).thenReturn(List.of(
                 fill(PENDING_ID, "buy", "1890.41", "2", "2026-08-12T05:39:30Z")));
         when(fixture.rules.rules("ETH-USDT-SWAP")).thenReturn(new OkxInstrumentRules(
                 "ETH-USDT-SWAP", new BigDecimal("0.01"), "ETH",
@@ -210,7 +210,7 @@ class TelegramNotificationTest {
         RendererFixture fixture = rendererFixture();
         when(fixture.pendingOrders.findById(PENDING_ID)).thenReturn(Optional.of(pendingEntity()));
         when(fixture.tradeOrders.findByPendingOrderIdOrderByCreatedAtAsc(PENDING_ID)).thenReturn(List.of());
-        when(fixture.fills.findByUserName("local-admin")).thenReturn(List.of(
+        when(fixture.fills.findByUserNameAndExchangeMode("local-admin", "UNKNOWN")).thenReturn(List.of(
                 fill(PENDING_ID, "buy", "1890.41", "2", "2026-08-12T05:39:30Z"),
                 fill(PENDING_ID, "sell", "1881.20", "2", "2026-08-12T07:57:30Z")));
         ClosePositionRecordEntity close = new ClosePositionRecordEntity();

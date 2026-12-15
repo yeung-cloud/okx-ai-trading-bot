@@ -201,17 +201,18 @@ public class SystemControlController {
     }
 
     private long unknownOrderCount(String owner) {
-        return tradeOrders == null ? -1 : tradeOrders.countByUserNameAndStatusIn(owner,
-                List.of("UNKNOWN_SUBMIT_STATUS", "RECONCILING", "CLOSE_SUBMIT_UNKNOWN"));
+        return tradeOrders == null ? -1 : tradeOrders.countByUserNameAndStatusInAndExchangeMode(owner,
+                List.of("UNKNOWN_SUBMIT_STATUS", "RECONCILING", "CLOSE_SUBMIT_UNKNOWN"), tradingProperties.mode().name());
     }
 
     private long unmanagedPositionCount(String owner) {
         return exchangePositions == null ? -1
-                : exchangePositions.countByUserNameAndOwnership(owner, "UNMANAGED");
+                : exchangePositions.countByUserNameAndOwnershipAndExchangeMode(owner, "UNMANAGED", tradingProperties.mode().name());
     }
 
     private String ledgerStatus(String owner) {
-        return ledgerStates == null ? "NOT_CONFIGURED" : ledgerStates.findById(owner)
+        return ledgerStates == null ? "NOT_CONFIGURED" : ledgerStates.findById(
+                new com.example.quant.ledger.AccountLedgerSyncStateEntity.Key(owner, tradingProperties.mode().name()))
                 .map(AccountLedgerSyncStateEntity::getStatus).orElse("NOT_SYNCED");
     }
 

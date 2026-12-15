@@ -595,7 +595,7 @@ public class AutoTradeService {
                             candidateCount, candidate, selection);
                 } catch (RuntimeException ex) {
                     inFlightUntilByInstId.remove(candidate.instId());
-                    if (reservation != null) {
+                    if (reservation != null && order == null) {
                         budgetService.release(reservation.reservationId(), "PLAN_OR_CONFIRM_FAILED");
                         recordEvent(candidate, order, plan, TradeEventType.BUDGET_RELEASED,
                                 "RESERVED", "RELEASED", "PLAN_OR_CONFIRM_FAILED", ex.getMessage(), null);
@@ -633,7 +633,8 @@ public class AutoTradeService {
                 log.warn("Auto trade rejected after plan scanId={} instId={} tradePlanId={} reason={}",
                         scanId, plan.instId(), plan.id(), result.message());
                 inFlightUntilByInstId.remove(candidate.instId());
-                if (reservation != null) {
+                if (reservation != null && !result.unknown() && (order.status() == OrderStatus.REJECTED
+                        || order.status() == OrderStatus.EXPIRED || order.status() == OrderStatus.CANCELLED)) {
                     budgetService.release(reservation.reservationId(), "CONFIRM_REJECTED");
                     recordEvent(candidate, order, plan, TradeEventType.BUDGET_RELEASED,
                             "RESERVED", "RELEASED", "CONFIRM_REJECTED", result.message(), null);

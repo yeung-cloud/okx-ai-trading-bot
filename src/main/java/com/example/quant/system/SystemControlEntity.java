@@ -10,6 +10,10 @@ import java.time.Instant;
 @Entity
 @Table(name = "system_control_state")
 public class SystemControlEntity {
+    @jakarta.persistence.Version
+    @Column(name = "state_version", nullable = false)
+    private Long stateVersion;
+
     @Id
     @Column(name = "id", length = 32)
     private String id;

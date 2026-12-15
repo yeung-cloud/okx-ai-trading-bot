@@ -34,6 +34,13 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class TelegramMessageRenderer {
+    private String exchangeMode = "UNKNOWN";
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
+        exchangeMode = properties.mode().name();
+    }
+
     private static final ZoneId DISPLAY_ZONE = ZoneId.of("Asia/Shanghai");
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
             .withZone(DISPLAY_ZONE);
@@ -222,7 +229,7 @@ public class TelegramMessageRenderer {
                 : tradeOrders.findByPendingOrderIdOrderByCreatedAtAsc(event.getPendingOrderId()).stream()
                         .filter(row -> owner.equals(row.getUserName())).toList();
         List<TradeFillEntity> fillRows = fills == null ? List.of()
-                : fills.findByUserName(owner).stream()
+                : fills.findByUserNameAndExchangeMode(owner, exchangeMode).stream()
                         .filter(row -> event.getPendingOrderId() != null
                                 && event.getPendingOrderId().equals(row.getPendingOrderId()))
                         .sorted(Comparator.comparing(TradeFillEntity::getFillTime,

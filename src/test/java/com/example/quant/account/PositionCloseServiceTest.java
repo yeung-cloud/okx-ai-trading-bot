@@ -233,7 +233,7 @@ class PositionCloseServiceTest {
             saved.set(record);
             return record;
         });
-        when(repository.findByUserNameAndCloseClOrdId(any(), any()))
+        when(repository.findByUserNameAndCloseClOrdIdAndExchangeMode(any(), any(), any()))
                 .thenAnswer(invocation -> Optional.ofNullable(saved.get()));
         CloseGateway gateway = new CloseGateway();
         PositionCloseService service = new PositionCloseService(
@@ -264,7 +264,7 @@ class PositionCloseServiceTest {
             saved.set(record);
             return record;
         });
-        when(repository.findByUserNameAndCloseClOrdId(any(), any()))
+        when(repository.findByUserNameAndCloseClOrdIdAndExchangeMode(any(), any(), any()))
                 .thenAnswer(invocation -> Optional.ofNullable(saved.get()));
         TimeoutCloseGateway gateway = new TimeoutCloseGateway();
         PositionCloseService service = new PositionCloseService(
@@ -292,7 +292,7 @@ class PositionCloseServiceTest {
             saved.set(record);
             return record;
         });
-        when(repository.findByUserNameAndCloseClOrdId(any(), any()))
+        when(repository.findByUserNameAndCloseClOrdIdAndExchangeMode(any(), any(), any()))
                 .thenAnswer(invocation -> Optional.ofNullable(saved.get()));
         CloseGateway gateway = new CloseGateway() {
             @Override
@@ -429,8 +429,8 @@ class PositionCloseServiceTest {
         record.setSource("MANUAL");
         record.setCreatedAt(Instant.parse("2026-06-18T00:00:00Z"));
         record.setUpdatedAt(Instant.parse("2026-06-18T00:00:00Z"));
-        when(repository.findByUserNameOrderByCreatedAtDesc(any(), any())).thenReturn(List.of(record));
-        when(repository.countByUserName(OkxCredentialStore.SYSTEM_USER)).thenReturn(42L);
+        when(repository.findByUserNameAndExchangeModeOrderByCreatedAtDesc(any(), any(), any())).thenReturn(List.of(record));
+        when(repository.countByUserNameAndExchangeMode(OkxCredentialStore.SYSTEM_USER, "UNKNOWN")).thenReturn(42L);
         PositionCloseService service = new PositionCloseService(
                 new FixedPositionSnapshotService(),
                 new OkxTradeAdapter(new CloseGateway()),

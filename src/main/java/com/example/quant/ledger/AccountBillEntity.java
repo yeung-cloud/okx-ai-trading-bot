@@ -11,7 +11,7 @@ import java.time.Instant;
 
 @Entity
 @Table(name = "account_bill")
-public class AccountBillEntity {
+public class AccountBillEntity extends com.example.quant.common.ExchangeScoped {
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
     @Column(name = "user_name", nullable = false, length = 128)
@@ -43,6 +43,8 @@ public class AccountBillEntity {
     @Column(name = "bill_time", nullable = false)
     private Instant billTime;
 
+    public String getTradeId() { return tradeId; }
+    public String getCurrency() { return currency; }
     public String getBillId() { return billId; }
     public String getCategory() { return category; }
     public String getInstId() { return instId; }

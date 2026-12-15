@@ -9,7 +9,7 @@ import java.time.Instant;
 
 @Entity
 @Table(name = "auto_trade_budget_reservation")
-public class BudgetReservationEntity {
+public class BudgetReservationEntity extends com.example.quant.common.ExchangeScoped {
     @Id
     @Column(name = "reservation_id", length = 36)
     private String reservationId;

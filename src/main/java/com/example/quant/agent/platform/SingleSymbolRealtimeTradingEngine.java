@@ -45,11 +45,10 @@ import org.springframework.stereotype.Service;
 /**
  * 单币实时连续交易引擎：
  * <ul>
- *   <li>启动后 1 分钟准时开首单（同步预热实时 WS 行情）</li>
- *   <li>不观望、不拒单：必选做多或做空（{@code LONG}/{@code SHORT}）</li>
+ *   <li>AUTO 启动后至少预热 1 分钟，行情、方向与风险检查通过后才可开仓</li>
  *   <li>固定保证金本金模型：每次开仓保证金 {@code min(B, equity)}，盈利不复利、亏损递减、亏完自动暂停</li>
- *   <li>交易所开仓同时受固定保证金、净值与杠杆折算的张数上限约束</li>
- *   <li>止盈/止损平仓结算盈亏后，只要 {@code equity > 0} 立即继续开下一单</li>
+ *   <li>交易所开仓同时受保证金、净值、深度及含交易成本的预计止损金额约束</li>
+ *   <li>平仓结算后保留冷却时间，已有开仓意图优先对账</li>
  * </ul>
  */
 @Service
@@ -84,6 +83,12 @@ public class SingleSymbolRealtimeTradingEngine {
     private final AccountRiskGuardService accountRiskGuardService;
     private final ObjectMapper objectMapper;
     private final SingleSymbolLiveEntry liveEntry;
+
+    @Autowired
+    void configureEntryLimit(com.example.quant.config.ContractProperties contracts,
+                             com.example.quant.config.AgentProperties agents) {
+        liveEntry.configureSingleLossRate(SingleSymbolEntryRisk.lossRate(contracts, agents));
+    }
     private final Map<Long, Object> agentLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Instant> lastReversalReviewAt = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, String> systemClosedTrades = new ConcurrentHashMap<>();
@@ -200,12 +205,10 @@ public class SingleSymbolRealtimeTradingEngine {
 
     @Scheduled(fixedDelay = 2000L)
     public void tick() {
-        if (!singleSymbolProperties.enabled()) {
-            return;
-        }
         List<TradingAgentEntity> agents = agentRepository.findByModeAndActiveSymbolIsNotNull(TradingAgentMode.SINGLE_SYMBOL)
                 .stream()
-                .filter(a -> a.getStatus() == TradingAgentStatus.RUNNING || a.getActivePositionSide() != null || a.getPendingEntryJson() != null)
+                .filter(a -> (singleSymbolProperties.enabled() && a.getStatus() == TradingAgentStatus.RUNNING)
+                        || a.getActivePositionSide() != null || a.getPendingEntryJson() != null)
                 .filter(a -> a.getActiveSymbol() != null && !a.getActiveSymbol().isBlank())
                 .toList();
         for (TradingAgentEntity agent : agents) {
@@ -219,7 +222,7 @@ public class SingleSymbolRealtimeTradingEngine {
     }
 
     /**
-     * 手动立即执行一次单币实时引擎（忽略 1 分钟初始等待）。
+     * 手动执行一次单币引擎。AUTO 仍须遵守预热和冷却时间。
      */
     public AgentRunView runNowForAgent(Long agentId) {
         AgentRunEntity run = processAgent(agentId, true);
@@ -356,7 +359,11 @@ public class SingleSymbolRealtimeTradingEngine {
             agent.setLastRunAt(now);
             agent.setUpdatedAt(now);
 
-            BigDecimal equity = agent.currentEquityUsdt();
+            BigDecimal equity = exchange && tradeRecordRepository != null && okxRestClient.tradingMode() != null
+                    && okxRestClient.tradingMode().writesEnabled()
+                    ? SingleSymbolEntryRisk.exchangeEquity(agent, tradeRecordRepository, okxRestClient.tradingMode())
+                            .add(realizedPnl)
+                    : agent.currentEquityUsdt();
             String closeSummary = String.format(
                     "持仓已平仓(%s %s)，本笔已实现盈亏=%s USDT，累计盈亏=%s USDT，当前净值=%s USDT",
                     symbol, closedSide, fmt(realizedPnl), fmt(newCumPnl), fmt(equity));
@@ -412,44 +419,23 @@ public class SingleSymbolRealtimeTradingEngine {
                 || (accountRiskGuardService != null && accountRiskGuardService.isKillSwitchActive()))) return null;
 
         // 2. 启动后 1 分钟准时开首单检查
-        if (!ignoreWarmup && agent.getNextTradeAt() != null && now.isBefore(agent.getNextTradeAt())) {
+        boolean exchangeEntry = agent.getPendingEntryJson() == null && agent.getRunMode() == TradingAgentRunMode.AUTO;
+        if (exchangeEntry && (!singleSymbolProperties.enabled()
+                || !singleSymbolProperties.allowedTradingMode().writesEnabled()
+                || singleSymbolProperties.allowedTradingMode() != okxRestClient.tradingMode())) {
+            if (ignoreWarmup) throw new IllegalStateException("单币交易未启用或当前交易环境未获授权");
+            return null;
+        }
+        if (agent.getPendingEntryJson() == null && (!ignoreWarmup || exchangeEntry)
+                && agent.getNextTradeAt() != null && now.isBefore(agent.getNextTradeAt())) {
             return null;
         }
 
-        // 3. 计算本次开仓保证金 = min(固定保证金 B, 剩余净值 equity)
+        // 3. 优先对账已有意图
         SingleSymbolLiveEntry.Intent pending = liveEntry.pending(agent);
         if (pending != null && (!symbol.equals(pending.symbol()) || agent.getRunMode() == TradingAgentRunMode.PAPER)) {
             throw new IllegalStateException("待对账开仓意图与当前 Agent 模式或合约不匹配");
         }
-        BigDecimal orderMargin = agent.nextOrderMarginUsdt();
-        boolean cappedByAccountAvail = false;
-        if (pending == null && orderMargin.signum() > 0 && agent.getRunMode() != TradingAgentRunMode.PAPER
-                && accountSnapshotService != null) {
-            try {
-                var acc = accountSnapshotService.summary();
-                BigDecimal avail = acc == null ? null : acc.availableBalance();
-                if (avail != null && avail.signum() > 0 && avail.compareTo(orderMargin) < 0) {
-                    BigDecimal maxUsable = avail.multiply(new BigDecimal("0.95")).setScale(4, RoundingMode.DOWN);
-                    if (maxUsable.signum() > 0) {
-                        log.info("SingleSymbol agentId={} symbol={} capping orderMargin from {} to max available {} (account avail={})",
-                                agent.getId(), symbol, fmt(orderMargin), fmt(maxUsable), fmt(avail));
-                        orderMargin = maxUsable;
-                        cappedByAccountAvail = true;
-                    }
-                }
-            } catch (Exception ex) {
-                log.debug("SingleSymbol agentId={} account balance check skipped: {}", agent.getId(), ex.getMessage());
-            }
-        }
-        if (pending == null && orderMargin.signum() <= 0) {
-            agent.setStatus(TradingAgentStatus.PAUSED);
-            agent.setLastDecision("PAUSED_BUDGET_EXHAUSTED");
-            agent.setLastSummary("剩余保证金已耗尽(" + fmt(agent.currentEquityUsdt()) + " USDT)，自动暂停");
-            agent.setUpdatedAt(now);
-            agentRepository.save(agent);
-            return saveRun(agent, "PAUSED_BUDGET_EXHAUSTED", symbol, null, agent.getLastSummary(), List.of());
-        }
-
         // 4. 获取实时价格与行情视图（WS 优先，REST 兜底）+ 预热硬门槛（至少 5 根 1m K 线且买卖五档深度齐全）
         InMemoryMarketStateStore.SymbolMarketView view = marketStateStore.snapshot(symbol);
         BigDecimal entryPrice = pending == null ? resolveLivePrice(symbol, view) : pending.price();
@@ -457,7 +443,7 @@ public class SingleSymbolRealtimeTradingEngine {
             log.warn("SingleSymbol agentId={} symbol={} live price unavailable, retry next tick", agent.getId(), symbol);
             return null;
         }
-        if (pending == null && !ignoreWarmup && agent.getRunMode() != TradingAgentRunMode.PAPER) {
+        if (pending == null && agent.getRunMode() != TradingAgentRunMode.PAPER) {
             int candleCount = (view == null || view.candles1m() == null) ? 0 : view.candles1m().size();
             boolean hasDepth = view != null
                     && view.top5BidDepthUsdt() != null && view.top5BidDepthUsdt().signum() > 0
@@ -544,6 +530,40 @@ public class SingleSymbolRealtimeTradingEngine {
         }
         String posSide = "LONG".equals(direction) ? "long" : "short";
 
+        // 新仓按当前交易环境的已结算盈亏折算可用保证金。
+        BigDecimal entryEquity = exchangeEntry && tradeRecordRepository != null
+                ? SingleSymbolEntryRisk.exchangeEquity(agent, tradeRecordRepository, okxRestClient.tradingMode())
+                : agent.currentEquityUsdt();
+        BigDecimal orderMargin = entryEquity.signum() <= 0 ? BigDecimal.ZERO
+                : entryEquity.min(agent.getAllocatedBudgetUsdt());
+        boolean cappedByAccountAvail = false;
+        if (pending == null && orderMargin.signum() > 0 && agent.getRunMode() != TradingAgentRunMode.PAPER
+                && accountSnapshotService != null) {
+            try {
+                var acc = accountSnapshotService.summary();
+                BigDecimal avail = acc == null ? null : acc.availableBalance();
+                if (avail != null && avail.signum() > 0 && avail.compareTo(orderMargin) < 0) {
+                    BigDecimal maxUsable = avail.multiply(new BigDecimal("0.95")).setScale(4, RoundingMode.DOWN);
+                    if (maxUsable.signum() > 0) {
+                        log.info("SingleSymbol agentId={} symbol={} capping orderMargin from {} to max available {} (account avail={})",
+                                agent.getId(), symbol, fmt(orderMargin), fmt(maxUsable), fmt(avail));
+                        orderMargin = maxUsable;
+                        cappedByAccountAvail = true;
+                    }
+                }
+            } catch (Exception ex) {
+                log.debug("SingleSymbol agentId={} account balance check skipped: {}", agent.getId(), ex.getMessage());
+            }
+        }
+        if (pending == null && orderMargin.signum() <= 0) {
+            agent.setStatus(TradingAgentStatus.PAUSED);
+            agent.setLastDecision("PAUSED_BUDGET_EXHAUSTED");
+            agent.setLastSummary("剩余保证金已耗尽(" + fmt(entryEquity) + " USDT)，自动暂停");
+            agent.setUpdatedAt(now);
+            agentRepository.save(agent);
+            return saveRun(agent, "PAUSED_BUDGET_EXHAUSTED", symbol, null, agent.getLastSummary(), List.of());
+        }
+
         // 6. 读取合约规则 + 按固定梯度 [100, 75, 50, 20, 10, 5, 3] 预降级杠杆
         OkxInstrumentRules rules;
         try {
@@ -622,7 +642,7 @@ public class SingleSymbolRealtimeTradingEngine {
             try {
                 SingleSymbolLiveEntry.Fill fill;
                 if (pending == null) {
-                    try (var sizing = SingleSymbolEntryRisk.forEntry(agent, riskMultiplier)) {
+                    try (var sizing = SingleSymbolEntryRisk.forEntry(agent, riskMultiplier, entryEquity)) {
                         fill = liveEntry.open(agent, symbol, posSide, orderMargin, entryPrice, rawSl, policyForEntry,
                                 aiModel, decisionReason, signal, rules, leverageCandidates, preferMaker);
                     }
@@ -1338,6 +1358,8 @@ public class SingleSymbolRealtimeTradingEngine {
             if (closeReceipts != null) {
                 var matches = closeReceipts.findByUserNameAndInstIdAndStatusAndCreatedAtGreaterThanEqual(
                         agent.getUserName(), symbol, "CLOSED", opened.minusSeconds(1)).stream()
+                        .filter(r -> okxRestClient.tradingMode() != null && okxRestClient.tradingMode().name().equals(
+                                r.getFixedSymbolExchangeMode() == null ? r.getExchangeMode() : r.getFixedSymbolExchangeMode()))
                         .filter(r -> (r.getSingleSymbolAgentId() == null || agent.getId().equals(r.getSingleSymbolAgentId()))
                                 && (agent.getArchivedAt() == null || agent.getId().equals(r.getSingleSymbolAgentId())
                                     && r.getCreatedAt() != null && !r.getCreatedAt().isAfter(agent.getArchivedAt()))
