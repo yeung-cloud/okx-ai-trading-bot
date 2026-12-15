@@ -48,9 +48,31 @@ class P2ReplayAndPostHocTest {
         replay.start();
 
         assertEquals(2, received.size());
+        // 旧测试只核对开盘索引，开盘即派发终值也能通过。现保留索引并独立核对收盘时间。
+        assertEquals(t0.plusSeconds(60), received.get(0).eventTime());
+        assertEquals(t0.plusSeconds(60), received.get(0).receivedAt());
+        assertEquals(t0.plusSeconds(120), received.get(1).eventTime());
         assertEquals(t0, received.get(0).openTime());
         assertEquals(0, new BigDecimal("100.5").compareTo(received.get(0).close()));
         assertEquals(t0.plus(1, ChronoUnit.MINUTES), received.get(1).openTime());
+    }
+
+    @Test
+    void databaseWindowIsInclusiveOnCloseAndExcludesUnconfirmed() {
+        String symbol = "PIT-USDT-SWAP";
+        Instant open = Instant.parse("2025-01-01T12:00:00Z");
+        var partial = candle(symbol, open.plusSeconds(60), "102");
+        partial.setConfirmed(false);
+        candleService.upsertCandles(symbol, List.of(candle(symbol, open, "101"), partial,
+                candle(symbol, open.plusSeconds(120), "103")));
+        var source = ReplayMarketEventSource.fromDatabase(candleRepository,
+                Instant.parse("2025-01-01T12:01:00Z"), Instant.parse("2025-01-01T12:02:00Z"));
+        List<MarketEvent> events = new ArrayList<>();
+        source.subscribe(symbol, events::add);
+        source.start();
+        assertEquals(1, events.size());
+        assertEquals(open, ((MarketEvent.CandleEvent) events.get(0)).openTime());
+        assertEquals(open.plusSeconds(60), events.get(0).eventTime());
     }
 
     @Test
@@ -126,7 +148,7 @@ class P2ReplayAndPostHocTest {
         e.setVolume(BigDecimal.TEN);
         e.setConfirmed(true);
         e.setSource("TEST");
-        e.setCreatedAt(Instant.now());
+        e.setCreatedAt(openTime.plusSeconds(63));
         return e;
     }
 }
