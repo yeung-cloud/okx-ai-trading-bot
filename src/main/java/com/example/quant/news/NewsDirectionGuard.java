@@ -1,5 +1,6 @@
 package com.example.quant.news;
 
+import com.example.quant.pit.Visibility;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Comparator;
@@ -28,7 +29,7 @@ public class NewsDirectionGuard {
         }
 
         boolean activeAt(Instant now) {
-            return !publishedAt.isAfter(now) && publishedAt.plus(decayMinutes, ChronoUnit.MINUTES).isAfter(now);
+            return Visibility.visibleBefore(publishedAt, now) && publishedAt.plus(decayMinutes, ChronoUnit.MINUTES).isAfter(now);
         }
     }
 
@@ -44,7 +45,7 @@ public class NewsDirectionGuard {
 
     private Comparison compare(String symbol, Instant now, double btc5mRange, double btc1mRange, boolean highImpactOnly) {
         var macro = calendar.quietWindow(now);
-        List<Event> matching = store.recent().stream().filter(e -> e.covers(symbol)).toList();
+        List<Event> matching = store.recent(now).stream().filter(e -> e.covers(symbol)).toList();
         String latest = recentSummary(matching, now);
         String strictSkip = null;
         if (macro.isPresent()) {
@@ -104,13 +105,13 @@ public class NewsDirectionGuard {
     }
 
     private static boolean inRecentWindow(Event event, Instant now) {
-        return !event.publishedAt().isAfter(now)
+        return Visibility.visibleBefore(event.publishedAt(), now)
                 && !event.publishedAt().isBefore(now.minus(2, ChronoUnit.HOURS));
     }
 
     public Status status(String symbol, Instant now) {
         var macro = calendar.quietWindow(now);
-        var events = store.recent().stream().filter(e -> recentHigh(e, now))
+        var events = store.recent(now).stream().filter(e -> recentHigh(e, now))
                 .filter(e -> symbol == null || symbol.isBlank() || e.covers(symbol)).toList();
         return new Status(macro.isPresent(), macro.orElse(null), events, fetcher.sourceStatus());
     }

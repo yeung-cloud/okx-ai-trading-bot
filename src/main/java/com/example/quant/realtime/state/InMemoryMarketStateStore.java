@@ -1,5 +1,7 @@
 package com.example.quant.realtime.state;
 
+import com.example.quant.pit.PitCandleView;
+import com.example.quant.pit.Visibility;
 import com.example.quant.realtime.event.MarketEvent;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -81,6 +83,29 @@ public class InMemoryMarketStateStore {
         return state.apply(event);
     }
 
+    /** 仅收盘规则入口使用。按币种原子检查跨通道时间、接收并截取快照，拒收不触发决策。 */
+    public SymbolMarketView acceptForDecision(MarketEvent event) {
+        if (event == null || event.symbol() == null || event.symbol().isBlank() || event.eventTime() == null) {
+            return null;
+        }
+        Instant now = Visibility.availableAt(event);
+        if (event instanceof MarketEvent.CandleEvent c
+                && (!"1m".equals(c.bar()) || PitCandleView.confirmed(c)
+                        .filter(bar -> !bar.eventTime().isAfter(now)).isEmpty())) {
+            return null;
+        }
+        String key = event.symbol().trim().toUpperCase(Locale.ROOT);
+        MutableSymbolState state = states.computeIfAbsent(key, MutableSymbolState::new);
+        synchronized (state) {
+            if (now.isBefore(state.latestAvailableAt) || !state.apply(event)) return null;
+            SymbolMarketView view = state.toView();
+            return new SymbolMarketView(view.symbol(), PitCandleView.closedMinutes(view.candles1m(), now),
+                    view.latestTick(), view.latestBook(), view.lastPrice(), view.spreadBps(),
+                    view.top5BidDepthUsdt(), view.top5AskDepthUsdt(), view.buyTradeVolume60s(),
+                    view.sellTradeVolume60s(), view.lastUpdateAt());
+        }
+    }
+
     public SymbolMarketView snapshot(String symbol) {
         if (symbol == null || symbol.isBlank()) {
             return null;
@@ -113,6 +138,7 @@ public class InMemoryMarketStateStore {
         private Instant lastBookTime;
         private Instant lastTradeTime;
         private Instant lastUpdateAt;
+        private Instant latestAvailableAt = Instant.MIN;
 
         private MutableSymbolState(String symbol) {
             this.symbol = symbol;
@@ -128,6 +154,13 @@ public class InMemoryMarketStateStore {
         }
 
         synchronized boolean apply(MarketEvent event) {
+            if (!update(event)) return false;
+            Instant available = Visibility.availableAt(event);
+            if (available.isAfter(latestAvailableAt)) latestAvailableAt = available;
+            return true;
+        }
+
+        private boolean update(MarketEvent event) {
             if (event instanceof MarketEvent.MarkEvent mark) {
                 if (mark.price() == null || mark.price().signum() <= 0) return false;
                 var last = marks.peekLast();

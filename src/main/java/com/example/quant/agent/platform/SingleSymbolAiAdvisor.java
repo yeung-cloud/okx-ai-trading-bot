@@ -4,6 +4,8 @@ import com.example.quant.ai.AiAnalysisService;
 import com.example.quant.ai.UserLlmProfileService;
 import com.example.quant.crypto.OkxMarketService;
 import com.example.quant.crypto.dto.ContractCandle;
+import com.example.quant.pit.PointInTimeClock;
+import com.example.quant.pit.Visibility;
 import com.example.quant.realtime.event.MarketEvent;
 import com.example.quant.realtime.state.InMemoryMarketStateStore;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -118,6 +120,7 @@ public class SingleSymbolAiAdvisor {
     private record CachedMacroCandles(List<ContractCandle> candles1h, Instant fetchedAt) {}
     private record RecentLoss(String direction, Instant closedAt) {}
 
+    private final PointInTimeClock clock;
     private final UserLlmProfileService llmProfileService;
     private final AiAnalysisService aiAnalysisService;
     private final OkxMarketService okxMarketService;
@@ -152,9 +155,9 @@ public class SingleSymbolAiAdvisor {
     private String recentLossNote(Long agentId, Instant now) {
         if (agentId == null) return "";
         RecentLoss loss = recentLosses.get(agentId);
-        if (loss == null) return "";
+        if (loss == null || !Visibility.visibleBefore(loss.closedAt(), now)) return "";
         long mins = Duration.between(loss.closedAt(), now).toMinutes();
-        if (mins < 0 || mins > RECENT_LOSS_MEMORY.toMinutes()) {
+        if (mins > RECENT_LOSS_MEMORY.toMinutes()) {
             recentLosses.remove(agentId, loss);
             return "";
         }
@@ -168,7 +171,8 @@ public class SingleSymbolAiAdvisor {
         }
         try {
             List<SingleSymbolTradeRecordEntity> recent =
-                    tradeRecordRepository.findTop6ByAgentIdAndStatusOrderByClosedAtDesc(agentId, "CLOSED");
+                    tradeRecordRepository.findTop6ByAgentIdAndStatusAndClosedAtBeforeOrderByClosedAtDescIdDesc(
+                            agentId, "CLOSED", now);
             return buildRecentTradeReview(recent, now);
         } catch (Exception ex) {
             log.debug("Failed to load recent trade review for agentId={}: {}", agentId, ex.getMessage());
@@ -182,9 +186,10 @@ public class SingleSymbolAiAdvisor {
         }
         List<SingleSymbolTradeRecordEntity> valid = new ArrayList<>();
         for (SingleSymbolTradeRecordEntity t : recentClosed) {
-            if (t.getClosedAt() == null) continue;
+            if (t.getClosedAt() == null || !Visibility.visibleBefore(t.getClosedAt(), now)) continue;
+            // 保留原有回看窗的整小时口径，不能用截断后的小时数判断平仓先后。
             long hoursAgo = Duration.between(t.getClosedAt(), now).toHours();
-            if (hoursAgo >= 0 && hoursAgo <= RECENT_REVIEW_WINDOW.toHours()) {
+            if (hoursAgo <= RECENT_REVIEW_WINDOW.toHours()) {
                 valid.add(t);
             }
             if (valid.size() >= 6) break;
@@ -254,6 +259,12 @@ public class SingleSymbolAiAdvisor {
             @Autowired(required = false) AiAnalysisService aiAnalysisService,
             @Autowired(required = false) OkxMarketService okxMarketService
     ) {
+        this(llmProfileService, aiAnalysisService, okxMarketService, Instant::now);
+    }
+
+    public SingleSymbolAiAdvisor(UserLlmProfileService llmProfileService, AiAnalysisService aiAnalysisService,
+                                 OkxMarketService okxMarketService, PointInTimeClock clock) {
+        this.clock = clock;
         this.llmProfileService = llmProfileService;
         this.aiAnalysisService = aiAnalysisService;
         this.okxMarketService = okxMarketService;
@@ -291,7 +302,7 @@ public class SingleSymbolAiAdvisor {
         SingleSymbolRealtimeTradingEngine.DirectionDecision ruleFallback =
                 profile.decideRuleDirection(agent.getDirectionPreference(), livePrice, view);
 
-        Instant assessedAt = Instant.now();
+        Instant assessedAt = clock.now();
         DirectionalConfluenceScorer.Assessment assessment = null;
         AiTradePlan ruleSkip = null;
         if (directionEngineEnabled && directionScorer != null) {
@@ -353,7 +364,7 @@ public class SingleSymbolAiAdvisor {
 
         EntryPrompt prompt = priceActionMode
                 ? priceActionPrompt(agent, symbol, livePrice, view, policy, assessment, assessedAt)
-                : legacyPrompt(agent, symbol, livePrice, view, atr14, policy, effectiveLeverage, profile, assessment);
+                : legacyPrompt(agent, symbol, livePrice, view, atr14, policy, effectiveLeverage, profile, assessment, assessedAt);
         try {
             JsonNode json = models.attempt(symbol, runtime -> aiAnalysisService.completeJson(runtime, prompt.system(), prompt.user()));
             String rawDir = json.path("direction").asText("").trim().toUpperCase(java.util.Locale.ROOT);
@@ -432,7 +443,8 @@ public class SingleSymbolAiAdvisor {
 
     private EntryPrompt legacyPrompt(TradingAgentEntity agent, String symbol, BigDecimal livePrice,
                                     InMemoryMarketStateStore.SymbolMarketView view, BigDecimal atr14, ExitPolicy policy,
-                                    Integer effectiveLeverage, SymbolProfile profile, DirectionalConfluenceScorer.Assessment assessment) {
+                                    Integer effectiveLeverage, SymbolProfile profile, DirectionalConfluenceScorer.Assessment assessment,
+                                    Instant now) {
         String directionOptions = assessment == null ? "LONG、SHORT 或 NEUTRAL" : "LONG 或 SHORT";
         String directionRule = assessment == null ? "证据冲突时输出 NEUTRAL。"
                 : "必须比较 LONG 与 SHORT 的五维得分，结合 4H/1H 大势、BTC 锚定和近两小时新闻，明确选择 LONG 或 SHORT。"
@@ -461,16 +473,14 @@ public class SingleSymbolAiAdvisor {
                 {"direction":"LONG","confidence":数字,"setupType":"剧本名称","tpPrice":数字,"slPrice":数字,"reason":"60字以内中文分析依据"}
                 """.replace("{允许方向}", directionOptions) + "\n" + regimeGuidance + "\n币种画像策略（" + profile.label() + "）：" + profile.promptGuidance();
 
-        Instant candleTime = Instant.now();
         List<ContractCandle> macro1h = assessment != null && directionCandles != null
-                ? directionCandles.get(symbol, "1H", candleTime) : loadMacro1hCandles(symbol);
+                ? directionCandles.get(symbol, "1H", now) : loadMacro1hCandles(symbol, now);
         List<ContractCandle> rest5m = assessment != null && directionCandles != null
-                ? directionCandles.get(symbol, "5m", candleTime) : load5mCandles(symbol);
+                ? directionCandles.get(symbol, "5m", now) : load5mCandles(symbol, now);
         List<double[]> merged5m = merge5mBars(rest5m, view == null ? null : view.candles1m());
         ShortTermRegime shortTermRegime = detectShortTermRegime(livePrice, merged5m);
         int effLever = (effectiveLeverage != null && effectiveLeverage > 0) ? effectiveLeverage : agent.getMaxLeverage();
         String regimeExitHint = buildRegimeExitGuidance(shortTermRegime, profile, effLever);
-        Instant now = Instant.now();
         String userPrompt = buildMarketDigest(agent, symbol, livePrice, view, atr14, effectiveLeverage, profile, macro1h, merged5m)
                 + reviewContext(agent, now);
         if (assessment != null) userPrompt += "\n" + assessment.summary();
@@ -510,7 +520,7 @@ public class SingleSymbolAiAdvisor {
         String reviews = recentLossNote(agent.getId(), now) + loadRecentTradeReview(agent.getId(), now);
         if (memoryService != null) {
             try {
-                String context = memoryService.buildMemoryContext(agent.getId(), agent.getUserName());
+                String context = memoryService.buildMemoryContext(agent.getId(), agent.getUserName(), now);
                 if (context != null && !context.isBlank()) reviews += "\n历史交易复盘记忆（优先遵循置顶规则，避免重复踩坑）：\n" + context;
             } catch (RuntimeException ex) {
                 log.warn("Could not load entry memories agentId={}", agent.getId(), ex);
@@ -557,11 +567,10 @@ public class SingleSymbolAiAdvisor {
         return new EntryPrompt(system, user, preferMaker(regime));
     }
 
-    private List<ContractCandle> loadMacro1hCandles(String symbol) {
+    private List<ContractCandle> loadMacro1hCandles(String symbol, Instant now) {
         if (okxMarketService == null || symbol == null || symbol.isBlank()) {
             return List.of();
         }
-        Instant now = Instant.now();
         CachedMacroCandles cached = macroCache.get(symbol);
         if (cached != null && Duration.between(cached.fetchedAt(), now).compareTo(MACRO_CACHE_TTL) < 0) {
             return cached.candles1h();
@@ -578,11 +587,10 @@ public class SingleSymbolAiAdvisor {
         return cached != null ? cached.candles1h() : List.of();
     }
 
-    private List<ContractCandle> load5mCandles(String symbol) {
+    private List<ContractCandle> load5mCandles(String symbol, Instant now) {
         if (okxMarketService == null || symbol == null || symbol.isBlank()) {
             return List.of();
         }
-        Instant now = Instant.now();
         CachedMacroCandles cached = bars5mCache.get(symbol);
         if (cached != null && Duration.between(cached.fetchedAt(), now).compareTo(BARS5M_CACHE_TTL) < 0) {
             return cached.candles1h();
@@ -1244,7 +1252,8 @@ public class SingleSymbolAiAdvisor {
         if (livePrice == null || livePrice.signum() <= 0 || positionSide == null) {
             return new HoldingReviewDecision(false, "价格无效");
         }
-        List<ContractCandle> rest5m = load5mCandles(symbol);
+        Instant now = clock.now();
+        List<ContractCandle> rest5m = load5mCandles(symbol, now);
         List<MarketEvent.CandleEvent> candles1m = view == null ? List.of() : view.candles1m();
         List<double[]> merged5m = merge5mBars(rest5m, candles1m);
         if (!hasReversalTrigger(positionSide, livePrice, candles1m, merged5m)) {
@@ -1262,7 +1271,7 @@ public class SingleSymbolAiAdvisor {
         if (models.isEmpty()) {
             return new HoldingReviewDecision(false, "未配置个人模型，保持持仓");
         }
-        List<ContractCandle> macro1h = loadMacro1hCandles(symbol);
+        List<ContractCandle> macro1h = loadMacro1hCandles(symbol, now);
         SymbolProfile profile = SymbolProfile.classify(symbol, livePrice, view, atr14);
         String digest = buildMarketDigest(agent, symbol, livePrice, view, atr14, agent.getMaxLeverage(), profile, macro1h, merged5m);
         String dirLabel = "long".equalsIgnoreCase(positionSide) ? "LONG(做多)" : "SHORT(做空)";

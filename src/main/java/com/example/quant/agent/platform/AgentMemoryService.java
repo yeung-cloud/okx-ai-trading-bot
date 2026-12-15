@@ -148,10 +148,19 @@ public class AgentMemoryService {
     public String buildMemoryContext(Long agentId, String username) {
         List<AgentMemoryEntity> memories = memoryRepository
                 .findByAgentIdAndUserNameAndEnabledTrueOrderByPinnedDescUpdatedAtDescIdDesc(agentId, normalizeUsername(username));
+        return formatContext(memories, Instant.now());
+    }
+
+    @Transactional(readOnly = true)
+    public String buildMemoryContext(Long agentId, String username, Instant asOf) {
+        return formatContext(memoryRepository.visibleForReview(agentId, normalizeUsername(username), asOf), asOf);
+    }
+
+    private static String formatContext(List<AgentMemoryEntity> memories, Instant asOf) {
         if (memories.isEmpty()) {
             return "";
         }
-        Instant cutoff = Instant.now().minus(REGIME_TTL);
+        Instant cutoff = asOf.minus(REGIME_TTL);
         var recentReflections = memories.stream()
                 .filter(m -> !"MANUAL".equalsIgnoreCase(m.getSource()))
                 .filter(m -> !"MARKET_REGIME".equals(m.getMemoryType()) || !m.getCreatedAt().isBefore(cutoff))

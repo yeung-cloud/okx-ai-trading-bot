@@ -1,6 +1,7 @@
 package com.example.quant.realtime.engine;
 
 import com.example.quant.agent.platform.TradingAgentDirection;
+import com.example.quant.pit.PitCandleView;
 import com.example.quant.realtime.event.MarketEvent;
 import com.example.quant.realtime.state.InMemoryMarketStateStore;
 import java.math.BigDecimal;
@@ -42,13 +43,14 @@ public class ExperimentalMeanReversionRule implements EntryRule {
         if (!enabled) {
             return RuleEvaluation.rejected(RULE_ID, RULE_VERSION, true, "RULE_DISABLED", conds);
         }
-        if (view == null || view.candles1m() == null || view.candles1m().isEmpty()
+        List<MarketEvent.CandleEvent> bars = view == null ? List.of()
+                : PitCandleView.closedMinutes(view.candles1m(), ctx.now());
+        if (bars.isEmpty()
                 || ctx.ema20() == null || ctx.atr14() == null || ctx.atr14().signum() <= 0) {
             conds.put("indicators_ready", false);
             return RuleEvaluation.rejected(RULE_ID, RULE_VERSION, true, "INDICATORS_UNAVAILABLE", conds);
         }
         conds.put("indicators_ready", true);
-        List<MarketEvent.CandleEvent> bars = view.candles1m();
         MarketEvent.CandleEvent curr = bars.get(bars.size() - 1);
         BigDecimal range = curr.high().subtract(curr.low());
         if (range.signum() <= 0) {

@@ -1,5 +1,6 @@
 package com.example.quant.news;
 
+import com.example.quant.pit.PointInTimeClock;
 import jakarta.annotation.PreDestroy;
 import java.time.Instant;
 import java.util.Comparator;
@@ -14,12 +15,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 @Component
 @EnableConfigurationProperties(MarketNewsSettings.class)
 public class CryptoNewsFetcher {
     private static final Logger log = LoggerFactory.getLogger(CryptoNewsFetcher.class);
+    private final PointInTimeClock clock;
     private final MarketNewsSettings settings;
     private final NewsFeeds feeds;
     private final MacroCalendarProvider calendar;
@@ -33,8 +36,15 @@ public class CryptoNewsFetcher {
         return thread;
     });
 
+    @Autowired
     CryptoNewsFetcher(MarketNewsSettings settings, NewsFeeds feeds, MacroCalendarProvider calendar,
                       MarketNewsStore store, NewsSentimentClassifier classifier) {
+        this(settings, feeds, calendar, store, classifier, Instant::now);
+    }
+
+    CryptoNewsFetcher(MarketNewsSettings settings, NewsFeeds feeds, MacroCalendarProvider calendar,
+                      MarketNewsStore store, NewsSentimentClassifier classifier, PointInTimeClock clock) {
+        this.clock = clock;
         this.settings = settings;
         this.feeds = feeds;
         this.calendar = calendar;
@@ -57,7 +67,7 @@ public class CryptoNewsFetcher {
     }
 
     void refresh() {
-        Instant now = Instant.now();
+        Instant now = clock.now();
         if (settings.hasFinnhub()) {
             try {
                 calendar.refresh(now);
@@ -66,32 +76,34 @@ public class CryptoNewsFetcher {
                 lastState.put("FINNHUB_CALENDAR", "UNAVAILABLE");
             }
         }
-        ingest("OKX", feeds::okx, now);
+        ingest("OKX", feeds::okx);
         boolean rssOk = true;
         for (String feed : settings.rssFeeds()) {
-            rssOk &= ingest("RSS", () -> feeds.rss(feed), now);
+            rssOk &= ingest("RSS", () -> feeds.rss(feed));
         }
         if (!rssOk) lastState.put("RSS", "UNAVAILABLE");
-        if (settings.hasCryptoPanic()) ingest("CRYPTOPANIC", () -> feeds.cryptoPanic(settings.cryptopanicApiKey(), settings.cryptopanicPlan()), now);
-        if (settings.hasFinnhub()) ingest("FINNHUB", () -> feeds.finnhub(settings.finnhubApiKey()), now);
-        store.refresh(Instant.now());
+        if (settings.hasCryptoPanic()) ingest("CRYPTOPANIC", () -> feeds.cryptoPanic(settings.cryptopanicApiKey(), settings.cryptopanicPlan()));
+        if (settings.hasFinnhub()) ingest("FINNHUB", () -> feeds.finnhub(settings.finnhubApiKey()));
+        store.refresh(clock.now());
     }
 
-    private boolean ingest(String source, Callable<List<NewsHeadline>> request, Instant now) {
+    private boolean ingest(String source, Callable<List<NewsHeadline>> request) {
         try {
-            List<NewsHeadline> headlines = request.call().stream()
-                    .filter(h -> !h.publishedAt().isAfter(now) && h.publishedAt().isAfter(now.minusSeconds(86400)))
+            List<NewsHeadline> response = request.call();
+            Instant fetchedAt = clock.now();
+            List<NewsHeadline> headlines = response.stream()
+                    .filter(h -> !h.publishedAt().isAfter(fetchedAt) && h.publishedAt().isAfter(fetchedAt.minusSeconds(86400)))
                     .sorted(Comparator.comparing(NewsHeadline::publishedAt).reversed()).toList();
             var existing = store.existingIds(headlines);
             boolean changed = false;
             for (NewsHeadline headline : headlines) {
                 if (Thread.currentThread().isInterrupted()) return false;
                 if (existing.add(headline.externalId())) {
-                    store.insert(headline, classifier.classify(headline), now);
+                    store.insert(headline, classifier.classify(headline), fetchedAt);
                     changed = true;
                 }
             }
-            if (changed) store.refresh(Instant.now());
+            if (changed) store.refresh(clock.now());
             lastState.put(source, "OK");
             return true;
         } catch (Exception ex) {
