@@ -130,4 +130,39 @@ class NewsPointInTimeTest {
         assertEquals(List.of("late"), store.recent(T.plusSeconds(120)).stream().map(NewsDirectionGuard.Event::title).toList());
         assertEquals(2, store.recent(T.plusSeconds(120).plusNanos(1)).size());
     }
+
+    private List<String> publishedOnly() {
+        // 负对照：故意省略 fetched_at 和 classified_at 的上界。
+        return db.queryForList("select summary from market_news_event where published_at < ? order by id",
+                String.class, Timestamp.from(T));
+    }
+
+    @ParameterizedTest @CsvSource({"60,120","-60,120"})
+    void detectsLateNewsAndLabels(long fetched, long classified) {
+        add("known", -800, -700, -600);
+        add("late", -300, fetched, classified);
+        store.refresh(T);
+        var leaky = publishedOnly();
+        var originals = store.articles(T);
+        var labels = store.recent(T);
+        var decision = guard.compare("BTC", T, 0, 0);
+        var status = guard.status("BTC", T);
+        assertEquals(1, labels.size());
+        assertEquals(fetched < 0 ? 2 : 1, originals.size());
+        assertTrue(decision.longSide().summary().contains("label-known"));
+        db.update("""
+                update market_news_event set title = case when fetched_at >= ? then 'future' else title end,
+                   sentiment = 'BULLISH', impact = 4, scope = 'SYMBOL', symbols_csv = 'BTC', summary = 'poison'
+                where external_id = 'late'
+                """, Timestamp.from(T));
+        store.refresh(T.plusSeconds(180));
+        var changed = publishedOnly();
+        var error = assertThrows(org.opentest4j.AssertionFailedError.class, () -> assertIterableEquals(leaky, changed));
+        assertTrue(error.getMessage().contains("index [1]"), error::getMessage);
+        assertIterableEquals(originals, store.articles(T));
+        assertIterableEquals(labels, store.recent(T));
+        assertEquals(decision, guard.compare("BTC", T, 0, 0));
+        assertEquals(status, guard.status("BTC", T));
+        assertEquals("poison", store.recent(T.plusSeconds(180)).get(0).summary());
+    }
 }

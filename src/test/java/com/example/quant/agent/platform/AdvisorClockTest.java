@@ -9,6 +9,7 @@ import com.example.quant.pit.PointInTimeClock;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -23,6 +24,8 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.assertIterableEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @DataJpaTest(showSql = false, properties = "spring.datasource.url=jdbc:h2:mem:advisor_clock;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1")
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
@@ -160,5 +163,27 @@ class AdvisorClockTest {
         row.setUpdatedAt(updated);
         row.setPinned(true);
         memories.save(row);
+    }
+
+    private List<BigDecimal> truncatedReview() {
+        // 负对照：重现原有的先取六条、按整小时判定的复盘。
+        return trades.findTop6ByAgentIdAndStatusOrderByClosedAtDesc(1L, "CLOSED").stream()
+                .filter(row -> Duration.between(row.getClosedAt(), T).toHours() >= 0)
+                .map(SingleSymbolTradeRecordEntity::getRealizedPnlUsdt).toList();
+    }
+
+    @Test void detectsTruncatedFutureProfit() {
+        var advisor = advisor(() -> T);
+        trades.save(trade(T.minusSeconds(60), -11));
+        var future = trades.save(trade(T.plusSeconds(1800), 123));
+        var leaky = truncatedReview();
+        var before = prompt(advisor);
+        future.setRealizedPnlUsdt(BigDecimal.valueOf(777));
+        trades.flush();
+        var changed = truncatedReview();
+        var error = assertThrows(org.opentest4j.AssertionFailedError.class, () -> assertIterableEquals(leaky, changed));
+        assertThat(error.getMessage()).contains("index [0]");
+        assertThat(before).contains("-11.00U").doesNotContain("123.00U");
+        assertIterableEquals(before.lines().toList(), prompt(advisor).lines().toList());
     }
 }
