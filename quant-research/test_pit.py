@@ -62,23 +62,23 @@ class OpeningFillTests(unittest.TestCase):
         self.assertEqual(base['ledger'], self.simulate(5, gap=True, timeout_volume=0.)['ledger'])
 
 
-class SyntheticReplayTests(unittest.TestCase):
-    @staticmethod
-    def minutes(seed, price, n):
-        # Same 122-day synthetic path as the audit, no historical cache.
-        rng = np.random.default_rng(seed)
-        close = price * np.exp(np.cumsum(rng.normal(0, .0011, n)))
-        opening = np.r_[price, close[:-1]]
-        high = np.maximum(opening, close) * (1 + rng.uniform(0, .001, n))
-        low = np.minimum(opening, close) * (1 - rng.uniform(0, .001, n))
-        return np.column_stack((opening, high, low, close, rng.lognormal(3, 1, n)))
+def minutes(seed, price, n):
+    # Same 122-day synthetic path as the audit, no historical cache.
+    rng = np.random.default_rng(seed)
+    close = price * np.exp(np.cumsum(rng.normal(0, .0011, n)))
+    opening = np.r_[price, close[:-1]]
+    high = np.maximum(opening, close) * (1 + rng.uniform(0, .001, n))
+    low = np.minimum(opening, close) * (1 - rng.uniform(0, .001, n))
+    return np.column_stack((opening, high, low, close, rng.lognormal(3, 1, n)))
 
+
+class SyntheticReplayTests(unittest.TestCase):
     def test_rebuilding_signals_after_entry_volume_mutation_preserves_ledger(self):
         _, left, right = next(periods())
         days = day_ids(START, right)
         cfg = load_config(HOME / 'fund-config.json')
         rules = json.loads((HOME / 'instruments.json').read_text())
-        raw = [self.minutes(100, 23000., right * 5), self.minutes(101, 1600., right * 5)]
+        raw = [minutes(100, 23000., right * 5), minutes(101, 1600., right * 5)]
 
         def simulate():
             markets = [Market.build(s, aggregate(rows, 5), rows, rules[s], {})
