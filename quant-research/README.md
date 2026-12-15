@@ -6,7 +6,9 @@
 
 离线研究可用 `pit.PointInTimeView(as_of, candles, events)` 冻结一个决策时点。传入带时区的时间。`closed` 只含已确认且收盘时间不晚于决策的 K 线，`events` 只含严格早于决策可见的事件。两者均为只读副本。用 `pit.ReplayClock` 按时间向前推进，在下一次决策重新生成视图。
 
-在本目录运行 `python3 -B -m unittest -v test_pit` 即可用合成数据检查时间边界、只读性、未来行情扰动和开盘估算成交。主账仍按数组索引执行，策略参数和费率未调整。接口示例与范围见[防前视设计](../docs/PIT_ANTI_LOOKAHEAD.md)。
+在本目录运行 `python3 -B -m unittest -v test_pit` 即可用合成数据检查时间边界、只读性、未来行情扰动和开盘估算成交。主账仍按数组索引执行，策略参数和费率未调整。
+
+运行 `python3 -B -m unittest -v test_canary` 可复现双币首折投毒实验。测试保留切点开盘价，替换尚不可见的分钟终值与后续行情，再用 `exam.train` 和 `backtest.replay` 重建信号、选参和入场。比较包含 09:37 UTC 等非整点，跨切点持仓只比较入场时已知字段。`pit.canary.assert_same_sequence` 会报告首个差异及索引。故意读取下一根收盘或以当根总量否决开盘成交时，测试要求准确检出。接口示例与范围见[防前视设计](../docs/PIT_ANTI_LOOKAHEAD.md)。
 
 ## START HERE FIRST
 
