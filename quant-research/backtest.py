@@ -104,6 +104,7 @@ def outcome(m,i,d,entry,stop,target,tag,qty,capital,peak,day_start,cfg,rate,slip
             reason='free_fall'
         elif tag==CALM and f.trend[k]*d<0:
             reason='trend_reversal'
+        at_open = bool(reason)
         if reason:
             price=o
         else:
@@ -112,15 +113,18 @@ def outcome(m,i,d,entry,stop,target,tag,qty,capital,peak,day_start,cfg,rate,slip
             if stop_hit:
                 ambiguous=bool(target_hit)
                 price=min(o,stop) if d==1 else max(o,stop)
+                at_open = price == o
                 reason='stop'
             elif target_hit:
                 price=max(o,target) if d==1 else min(o,target)
+                at_open = price == o
                 reason='target'
             elif j+1==end*sub:
                 price=c
                 reason='window_end'
         if reason:
-            if v<=0:
+            # An opening fill cannot be vetoed by the volume of the rest of the bar.
+            if not at_open and v<=0:
                 raise ValueError(f'No volume at projected exit {m.symbol} {iso(t)}. Refusing to estimate a fill.')
             break
         mark=capital+qty*d*(c-entry)-openfee-funding
@@ -171,6 +175,9 @@ def replay(markets,cfg,days,start,left,right,candidates,scale=1,track=True,*,exp
             d=int(signals[asset][i])
             if not d or i<available[asset]:
                 continue
+            if i == 0:  # Neither liquidity nor levels may wrap around to the final bar.
+                rejects['noTradeVolume']+=1
+                break
             tag=int(m.feature.regime[i])
             slip=m.slip*scale
             quote=m.bars[i*sub,0]
@@ -189,8 +196,9 @@ def replay(markets,cfg,days,start,left,right,candidates,scale=1,track=True,*,exp
             if not qty:
                 rejects['sizeOrMargin']+=1
                 continue
-            # Execution evidence, never used to change the previous bar's signal.
-            if m.bars[i*sub,4]<=0:
+            # Liquidity proxy: previous closed execution bar (1m or 5m).
+            previous_volume = m.bars[i*sub-1,4]
+            if not math.isfinite(previous_volume) or previous_volume<=0:
                 rejects['noTradeVolume']+=1
                 break
             j,trigger,path,row=outcome(m,i,d,entry,stop,target,tag,qty,capital,peak,day_start,
