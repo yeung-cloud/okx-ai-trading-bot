@@ -391,9 +391,6 @@ public class SingleSymbolRealtimeTradingEngine {
                     agent.setNextTradeAt(now.plusSeconds(POST_TRADE_COOLDOWN_SECONDS));
                     closeSummary += "；本笔亏损，自动冷却 " + POST_TRADE_COOLDOWN_SECONDS / 60 + " 分钟后再评估开仓";
                 }
-                if (aiAdvisor != null && closedSide != null) {
-                    aiAdvisor.recordRecentLoss(agent.getId(), "long".equalsIgnoreCase(closedSide) ? "LONG" : "SHORT", now);
-                }
             } else if (profitCooldown) {
                 agent.setNextTradeAt(now.plusSeconds(POST_TRADE_COOLDOWN_SECONDS));
                 closeSummary += "；止盈冷却 " + POST_TRADE_COOLDOWN_SECONDS / 60 + " 分钟后再评估开仓";
@@ -407,6 +404,13 @@ public class SingleSymbolRealtimeTradingEngine {
                 agent.setCumulativeFeeUsdt(agent.getCumulativeFeeUsdt().add(result.incrementalFee()).setScale(4, RoundingMode.HALF_UP));
                 return result.trade();
             });
+            if (lossCooldown && aiAdvisor != null && closedSide != null && closed != null
+                    && closed.getClosedAt() != null && closed.getSettlementReceivedAt() != null) {
+                Instant received = closed.getSettlementReceivedAt();
+                Instant visibleAt = received.isAfter(closed.getClosedAt()) ? received : closed.getClosedAt();
+                String direction = "long".equalsIgnoreCase(closedSide) ? "LONG" : "SHORT";
+                afterLedgerCommit(() -> aiAdvisor.recordRecentLoss(agent.getId(), direction, visibleAt));
+            }
             reflectAfterCommit(agent, closed, agent.getLastSummary());
             if (activeTrade != null) clearExitState(activeTrade.getId());
             AgentRunEntity closeRun = saveRun(agent, closeDecision, symbol, closedSide, agent.getLastSummary(), List.of());
@@ -1197,22 +1201,24 @@ public class SingleSymbolRealtimeTradingEngine {
         return committed.result();
     }
 
+    private static void afterLedgerCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            // The ledger may have joined a caller's still-open transaction.
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() { action.run(); }
+            });
+        } else {
+            action.run();
+        }
+    }
+
     private void reflectAfterCommit(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade, String reason) {
         if (autoReflection == null || trade == null) return;
         try {
             String mode = agent.getRunMode() == TradingAgentRunMode.PAPER ? "PAPER" : trade.getExchangeMode();
             if (mode == null || mode.isBlank()) mode = okxRestClient.tradingMode().name();
             String tradeMode = mode;
-            if (TransactionSynchronizationManager.isSynchronizationActive()) {
-                // The ledger may have joined a caller's still-open transaction.
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override public void afterCommit() {
-                        autoReflection.submit(agent, trade, reason, tradeMode);
-                    }
-                });
-            } else {
-                autoReflection.submit(agent, trade, reason, tradeMode);
-            }
+            afterLedgerCommit(() -> autoReflection.submit(agent, trade, reason, tradeMode));
         } catch (RuntimeException ex) {
             log.warn("Could not schedule close reflection tradeId={}", trade.getId(), ex);
         }
@@ -1245,6 +1251,8 @@ public class SingleSymbolRealtimeTradingEngine {
         rec.setRealizedPnlUsdt(realizedPnl == null ? BigDecimal.ZERO : realizedPnl.setScale(4, RoundingMode.HALF_UP));
         rec.setFeeUsdt(finalTotalFee);
         rec.setClosedAt(settlement.closedAt());
+        // Round up to TIMESTAMP(6) so database precision cannot make receipt visible early.
+        rec.recordSettlementReceipt(Instant.now().plusNanos(999).truncatedTo(java.time.temporal.ChronoUnit.MICROS));
         rec.setFundingFeeUsdt(settlement.fundingFeeUsdt());
         if (exitAudit != null && rec.getExitPolicyJson() != null) {
             exitAudit.settle(rec);

@@ -41,6 +41,10 @@ class AdvisorClockTest {
     private final UserLlmProfileService profiles = mock(UserLlmProfileService.class);
 
     private SingleSymbolTradeRecordEntity trade(Instant closedAt, int pnl) {
+        return trade(closedAt, pnl, closedAt);
+    }
+
+    private SingleSymbolTradeRecordEntity trade(Instant closedAt, int pnl, Instant receivedAt) {
         var row = new SingleSymbolTradeRecordEntity();
         row.setAgentId(1L);
         row.setUserName("fixture");
@@ -52,6 +56,7 @@ class AdvisorClockTest {
         row.setContractSize(BigDecimal.ONE);
         row.setOpenedAt(T.minusSeconds(3600));
         row.setClosedAt(closedAt);
+        if (receivedAt != null) row.recordSettlementReceipt(receivedAt);
         row.setRealizedPnlUsdt(BigDecimal.valueOf(pnl));
         return row;
     }
@@ -117,6 +122,26 @@ class AdvisorClockTest {
         assertThat(original).contains("近6笔", "-6.00U").doesNotContain("-7.00U");
         for (int i = 0; i < 6; i++) trades.save(trade(T.plusSeconds(1800 + i), 777));
         assertThat(prompt(advisor)).isEqualTo(original);
+    }
+
+    @Test void delayedSettlementsCannotDisplaceKnownTradesOrChangeScoresAndMemories() {
+        var advisor = advisor(() -> T);
+        advisor.memoryService = new AgentMemoryService(memories, null, null, null, null);
+        var scorer = scorer();
+        for (int i = 1; i <= 6; i++) trades.save(trade(T.minusSeconds(100 + i), -i));
+        var before = prompt(advisor);
+        var scores = scorer.evaluate(agent, SYMBOL, BigDecimal.TEN, null, "LONG", T);
+        for (int i = 1; i <= 6; i++) {
+            var row = trades.save(trade(T.minusSeconds(i), 777, i == 1 ? null : T.plusSeconds(i - 2)));
+            memory("晚到结算" + i, T.minusSeconds(1), row.getId());
+        }
+        trades.flush();
+        assertThat(prompt(advisor)).isEqualTo(before);
+        assertThat(scorer.evaluate(agent, SYMBOL, BigDecimal.TEN, null, "LONG", T)).isEqualTo(scores);
+        assertThat(memories.visibleForReview(1L, "fixture", T)).isEmpty();
+        assertThat(memories.visibleForReview(1L, "fixture", T.plusSeconds(1))).hasSize(1);
+        assertThat(scorer.evaluate(agent, SYMBOL, BigDecimal.TEN, null, "LONG", T.plusSeconds(1))
+                .longSide().regime()).isGreaterThan(scores.longSide().regime());
     }
 
     @Test void recentStopMustAlreadyHaveClosed() {

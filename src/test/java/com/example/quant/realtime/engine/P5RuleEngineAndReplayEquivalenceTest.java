@@ -13,10 +13,14 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class P5RuleEngineAndReplayEquivalenceTest {
@@ -109,6 +113,149 @@ class P5RuleEngineAndReplayEquivalenceTest {
     }
 
     @Test
+    void earlyCandleCannotChangeDecisionPriceOnMarkOrBook() {
+        for (boolean confirmed : List.of(true, false)) {
+            var store = new InMemoryMarketStateStore();
+            var bars = buildBreakoutSeries(false);
+            bars.forEach(store::accept);
+            var last = bars.get(12);
+            Instant t = last.eventTime();
+            store.accept(new MarketEvent.CandleEvent(last.symbol(), "1m", t, last.open(), new BigDecimal("120"),
+                    last.low(), new BigDecimal("120"), last.volume(), confirmed, t.plusSeconds(1), t.plusSeconds(1)));
+            var mark = new MarketEvent.MarkEvent(last.symbol(), last.close(), t.plusSeconds(2), t.plusSeconds(2));
+            assertEquals(last.close(), store.acceptForDecision(mark).lastPrice());
+            assertEquals(last.close(), store.acceptForDecision(book(last.symbol(), t.plusSeconds(3), "100.91")).lastPrice());
+            assertEquals(new BigDecimal("120"), store.snapshot(last.symbol()).lastPrice());
+        }
+    }
+
+    @Test
+    void tradeWindowAdvancesOnReceiptAndWithoutNewTrades() {
+        var store = new InMemoryMarketStateStore();
+        Instant t = Instant.parse("2026-11-30T02:00:00Z");
+        String s = "BTC-USDT-SWAP";
+        var late = store.acceptForDecision(new MarketEvent.TradeEvent(s, "1", "sell", BigDecimal.TEN,
+                BigDecimal.ONE, t, t.plusSeconds(90)));
+        assertEquals(BigDecimal.ZERO, late.sellTradeVolume60s());
+        assertEquals(new BigDecimal("0.5000"), late.tradeBuyImbalance());
+        var fresh = new MarketEvent.TradeEvent(s, "2", "buy", BigDecimal.TEN, BigDecimal.ONE,
+                t.plusSeconds(100), t.plusSeconds(100));
+        store.accept(fresh);
+        assertEquals(BigDecimal.ONE, store.acceptForDecision(fresh).buyTradeVolume60s());
+        assertEquals(BigDecimal.ONE, store.acceptForDecision(book(s, t.plusSeconds(160), "100.91")).buyTradeVolume60s());
+        assertEquals(BigDecimal.ZERO, store.acceptForDecision(book(s, t.plusSeconds(161), "100.91")).buyTradeVolume60s());
+    }
+
+    private static MarketEvent.BookEvent book(String symbol, Instant t, String ask) {
+        return new MarketEvent.BookEvent(symbol,
+                List.of(new MarketEvent.BookLevel(new BigDecimal("100.89"), BigDecimal.ONE)),
+                List.of(new MarketEvent.BookLevel(new BigDecimal(ask), BigDecimal.ONE)), null, t, t);
+    }
+
+    @Test
+    void tradeVolumeIncludesBusyMinutesAndExpiresExactlyAtTheBoundary() {
+        Instant t = Instant.parse("2026-11-30T02:00:00Z");
+        String symbol = "BTC-USDT-SWAP";
+        var store = new InMemoryMarketStateStore(() -> t.plusSeconds(60));
+        for (int i = 0; i <= 500; i++) {
+            Instant at = t.plusMillis(i);
+            store.accept(new MarketEvent.TradeEvent(symbol, String.valueOf(i), i == 0 ? "buy" : "sell",
+                    BigDecimal.TEN, i == 0 ? BigDecimal.valueOf(1000) : BigDecimal.ONE, at, at));
+        }
+        assertEquals(new BigDecimal("0.6667"), store.snapshot(symbol).tradeBuyImbalance());
+        var view = store.acceptForDecision(book(symbol, t.plusSeconds(60), "100.91"));
+        assertEquals(new BigDecimal("0.6667"), view.tradeBuyImbalance());
+        var next = store.acceptForDecision(book(symbol, t.plusSeconds(60).plusNanos(1), "100.91"));
+        assertEquals(BigDecimal.ZERO, next.buyTradeVolume60s());
+        assertEquals(BigDecimal.valueOf(500), next.sellTradeVolume60s());
+    }
+
+    @Test
+    void intrabarHandoffCannotCancelPendingBookAtSameTime() {
+        Instant t = Instant.parse("2026-11-30T02:00:00Z");
+        String symbol = "BTC-USDT-SWAP";
+        var store = new InMemoryMarketStateStore(() -> t);
+        var book = book(symbol, t, "100.91");
+        var partial = new MarketEvent.CandleEvent(symbol, "1m", t, BigDecimal.ONE, BigDecimal.ONE,
+                BigDecimal.ONE, BigDecimal.ONE, BigDecimal.TEN, false, t, t);
+        assertTrue(store.accept(book));
+        assertTrue(store.accept(partial));
+        assertNull(store.acceptForDecision(partial));
+        var view = store.acceptForDecision(book);
+        org.junit.jupiter.api.Assertions.assertNotNull(view);
+        assertEquals(book, view.latestBook());
+        assertNull(view.lastPrice());
+        assertNull(store.acceptForDecision(book));
+    }
+
+    @Test
+    void delayedHandoffCannotReapplyEarlierEventAtSameTimestamp() {
+        Instant t = Instant.parse("2026-11-30T02:00:00Z");
+        String symbol = "BTC-USDT-SWAP";
+        var store = new InMemoryMarketStateStore(() -> t);
+        var first = new MarketEvent.TradeEvent(symbol, "a", "buy", BigDecimal.ONE, BigDecimal.ONE, t, t);
+        var second = new MarketEvent.TradeEvent(symbol, "b", "sell", BigDecimal.TEN, BigDecimal.ONE, t, t);
+        assertTrue(store.accept(first));
+        assertTrue(store.accept(second));
+        assertEquals(BigDecimal.TEN, store.acceptForDecision(second).lastPrice());
+        assertNull(store.acceptForDecision(first));
+        assertNull(store.acceptForDecision(second));
+        assertEquals(BigDecimal.ONE, store.snapshot(symbol).buyTradeVolume60s());
+        assertEquals(BigDecimal.TEN, store.snapshot(symbol).lastPrice());
+        var narrow = book(symbol, t, "100.91");
+        var wide = book(symbol, t, "103");
+        store.accept(narrow);
+        store.accept(wide);
+        assertEquals(wide, store.acceptForDecision(wide).latestBook());
+        assertNull(store.acceptForDecision(narrow));
+        assertEquals(wide, store.snapshot(symbol).latestBook());
+    }
+
+    @Test
+    void delayedSameTimeSnapshotCannotUndoNewerSpreadRejection() throws Exception {
+        var bars = buildBreakoutSeries(false);
+        var last = bars.get(12);
+        var old = book(last.symbol(), last.eventTime(), "100.91");
+        var ready = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var store = new InMemoryMarketStateStore() {
+            @Override public SymbolMarketView acceptForDecision(MarketEvent event) {
+                var view = super.acceptForDecision(event);
+                if (event == old) {
+                    ready.countDown();
+                    try {
+                        assertTrue(resume.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(ex);
+                    }
+                }
+                return view;
+            }
+        };
+        bars.forEach(store::accept);
+        var submitted = new AtomicInteger();
+        var engine = new SingleSymbolRuleEngine(store, null, List.of(new ExperimentalMomentumBreakoutRule(true)),
+                (cfg, signal, view, atr) -> {
+                    submitted.incrementAndGet();
+                    return SingleSymbolRuleEngine.ExecutionOutcome.ok();
+                }, new SimpleMeterRegistry());
+        engine.registerAgent(new SingleSymbolRuleEngine.AgentConfig(1L, "test", last.symbol(),
+                TradingAgentDirection.BOTH, 60, 5, BigDecimal.TEN, false));
+        var worker = CompletableFuture.runAsync(() -> engine.onMarketEvent(old));
+        try {
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            engine.onMarketEvent(book(last.symbol(), last.eventTime(), "103"));
+        } finally {
+            resume.countDown();
+        }
+        worker.get(5, TimeUnit.SECONDS);
+        assertEquals(0, submitted.get());
+        engine.onMarketEvent(book(last.symbol(), last.eventTime(), "100.91"));
+        assertEquals(1, submitted.get());
+    }
+
+    @Test
     void momentumAndIndicatorsIgnoreUnconfirmedValuesOnDirectCalls() {
         var store = new InMemoryMarketStateStore();
         var bars = buildBreakoutSeries(false);
@@ -128,9 +275,9 @@ class P5RuleEngineAndReplayEquivalenceTest {
 
     @Test
     void meanReversionRequiresConfirmedWickEvenWhenCalledDirectly() {
-        var store = new InMemoryMarketStateStore();
         var last = buildBreakoutSeries(false).get(12);
         Instant now = last.eventTime();
+        var store = new InMemoryMarketStateStore(() -> now);
         store.accept(new MarketEvent.TradeEvent(last.symbol(), "trade", "sell", last.close(), BigDecimal.ONE, now, now));
         var context = new EntryRule.RuleContext(1L, TradingAgentDirection.BOTH, now,
                 BigDecimal.ONE, new BigDecimal("100"), Duration.ofSeconds(5));

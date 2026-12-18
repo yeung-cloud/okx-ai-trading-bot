@@ -29,7 +29,7 @@ public class ContractNewsAnalysisService {
     public ContractNewsRiskAnalysis analyze(String instId) {
         try {
             String baseCurrency = baseCurrency(instId);
-            List<NewsItem> items = newsSearchService.search(
+            List<NewsItem> items = newsSearchService.searchForRisk(
                     MarketType.OKX_SWAP,
                     instId,
                     baseCurrency,
@@ -37,7 +37,8 @@ public class ContractNewsAnalysisService {
                     10,
                     24
             );
-            if (items == null || items.isEmpty()) {
+            if (items == null) return ContractNewsRiskAnalysis.unknown("公告查询无响应", agentProperties.newsRisk().missingDataScore());
+            if (items.isEmpty()) {
                 return new ContractNewsRiskAnalysis(
                         NO_MATCH_SAFETY_SCORE,
                         "LOW",

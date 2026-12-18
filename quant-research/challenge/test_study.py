@@ -1,7 +1,11 @@
 """Only cached public data. No connection to an exchange or a model."""
+import hashlib
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
+import check
 import study
 from study import (BASE, CFG, RULES, HOME, Market, day_ids, iso, START, STEP, ROOT,
                    combine, generate, np, stamp, utc)
@@ -9,6 +13,18 @@ from rules import first_per_interval
 
 
 class Frequency(unittest.TestCase):
+    def test_custom_output_next_to_legacy_freeze_uses_matching_digest(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'pit-v1').mkdir()
+            (root / 'frozen.json').write_bytes(b'legacy')
+            (root / 'pit-v1/frozen.json').write_bytes(b'current')
+            for expected in (b'legacy', b'current'):
+                digest = hashlib.sha256(expected).hexdigest()
+                self.assertEqual(check.frozen_bytes(root / 'custom', root, digest), expected)
+            with self.assertRaisesRegex(ValueError, 'freeze checksum'):
+                check.frozen_bytes(root / 'custom', root, '0'*64)
+
     def test_first_only_and_separate_intervals(self):
         side=np.zeros(96*2,int)
         side[[3,8,96,111]]=[1,-1,-1,1]

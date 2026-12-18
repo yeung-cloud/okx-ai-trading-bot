@@ -58,14 +58,21 @@ def cap(rule, base, ceiling):
     return min(fixed if fixed is not None else math.inf, base * min(pct or ceiling, ceiling) / 100)
 
 
+def frozen_bytes(folder, root, expected_digest):
+    """Custom output may be next to a different generation of the frozen walk."""
+    for parent in dict.fromkeys((folder.parent, root / "pit-v1", root)):
+        path = parent / "frozen.json"
+        if path.is_file():
+            raw = path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() == expected_digest:
+                return raw
+    raise ValueError("freeze checksum")
+
+
 def selection(folder, report):
     """Check the frozen walk and the first-fold-only outside diagnostic."""
-    path = folder.parent / "frozen.json"
-    if not path.exists():
-        path = HERE.parents[1] / ".data/fund/challenge/frozen.json"
-    raw = path.read_bytes()
-    require(hashlib.sha256(raw).hexdigest() == report["frozenSha256"], "freeze checksum")
-    frozen = json.loads(raw)
+    root = HERE.parents[1] / ".data/fund/challenge"
+    frozen = json.loads(frozen_bytes(folder, root, report["frozenSha256"]))
     require(frozen["config"] == report["config"] and frozen["protocol"]["ordersEnabled"] is False,
             "configuration changed")
     require(frozen["protocol"] == json.loads((HERE / "protocol.json").read_text()), "protocol changed")

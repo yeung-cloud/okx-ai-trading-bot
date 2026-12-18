@@ -90,6 +90,9 @@ public class SingleSymbolTradeRecordEntity {
     @Column(name = "closed_at")
     private Instant closedAt;
 
+    @Column(name = "settlement_received_at")
+    private Instant settlementReceivedAt;
+
     @jakarta.persistence.Transient
     private java.util.List<SingleSymbolExitAudit.Execution> exitExecutions = java.util.List.of();
     public java.util.List<SingleSymbolExitAudit.Execution> getExitExecutions() { return exitExecutions; }
@@ -233,4 +236,9 @@ public class SingleSymbolTradeRecordEntity {
     public void setOpenedAt(Instant openedAt) { this.openedAt = openedAt; }
     public Instant getClosedAt() { return closedAt; }
     public void setClosedAt(Instant closedAt) { this.closedAt = closedAt; }
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public Instant getSettlementReceivedAt() { return settlementReceivedAt; }
+    void recordSettlementReceipt(Instant receivedAt) {
+        if (settlementReceivedAt == null) settlementReceivedAt = receivedAt;
+    }
 }

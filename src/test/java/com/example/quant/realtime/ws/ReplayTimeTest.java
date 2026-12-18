@@ -69,6 +69,16 @@ class ReplayTimeTest {
     }
 
     @Test
+    void csvRejectsMissingVolumeAndAmbiguousConfirmation(@TempDir Path dir) throws Exception {
+        var path = dir.resolve("invalid.csv");
+        for (String tail : List.of("confirmed", "volume,confirmed,confirm", "volume,volume,confirmed")) {
+            Files.writeString(path, "symbol,openTime,open,high,low,close," + tail
+                    + "\nBTC-USDT-SWAP,2025-01-01T12:00:00Z,100,102,99,101,0\n");
+            assertThrows(java.io.IOException.class, () -> ReplayMarketEventSource.fromCsv(path), tail);
+        }
+    }
+
+    @Test
     void futureCsvCloseCannotChangePrefix(@TempDir Path dir) throws Exception {
         var path = dir.resolve("history.csv");
         String rows = """

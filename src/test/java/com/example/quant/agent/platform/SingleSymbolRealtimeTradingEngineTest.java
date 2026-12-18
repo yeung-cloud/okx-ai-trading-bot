@@ -536,6 +536,7 @@ class SingleSymbolRealtimeTradingEngineTest {
             r.setProtectionStage(0);
             r.setOpenedAt(reviewNow.minusSeconds((i + 1) * 3600L));
             r.setClosedAt(reviewNow.minusSeconds(i * 3600L + 600L));
+            r.recordSettlementReceipt(r.getClosedAt());
             closed.add(r);
         }
         String reviewText = SingleSymbolAiAdvisor.buildRecentTradeReview(closed, reviewNow);

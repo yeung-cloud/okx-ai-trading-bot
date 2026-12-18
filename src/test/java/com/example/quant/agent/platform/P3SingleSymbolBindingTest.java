@@ -97,6 +97,7 @@ class P3SingleSymbolBindingTest {
 
         ExchangePositionEntity pos = new ExchangePositionEntity();
         pos.setUserName("p3exit");
+        pos.setExchangeMode("DISABLED");
         pos.setInstId("SOL-USDT-SWAP");
         pos.setPosSide("long");
         pos.setSize(BigDecimal.ONE);

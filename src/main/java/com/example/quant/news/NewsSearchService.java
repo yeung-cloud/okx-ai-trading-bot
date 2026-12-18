@@ -16,4 +16,9 @@ public class NewsSearchService {
     public List<NewsItem> search(MarketType marketType, String symbol, String name, List<String> keywords, int maxResults, int lookbackHours) {
         return adapter.search(marketType, symbol, name, keywords, maxResults, lookbackHours);
     }
+
+    public List<NewsItem> searchForRisk(MarketType marketType, String symbol, String name,
+                                        List<String> keywords, int maxResults, int lookbackHours) {
+        return adapter.searchForRisk(marketType, symbol, name, keywords, maxResults, lookbackHours);
+    }
 }

@@ -168,6 +168,7 @@ class AgentMemoryServiceTest {
         row.setEntryPrice(new BigDecimal("101"));
         row.setOpenedAt(Instant.parse("2026-10-01T10:00:00Z"));
         row.setClosedAt(row.getOpenedAt().plusSeconds(600));
+        row.recordSettlementReceipt(row.getClosedAt().plusSeconds(1));
         row.setRealizedPnlUsdt(BigDecimal.ONE);
         trades.saveAndFlush(row);
         var reflection = new AutoCloseReflectionService(trades, service, profiles, ai, new AgentProperties());

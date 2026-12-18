@@ -20,7 +20,7 @@ public interface AgentMemoryRepository extends JpaRepository<AgentMemoryEntity, 
               and (m.sourceTradeId is null or exists (
                   select t.id from SingleSymbolTradeRecordEntity t
                   where t.id = m.sourceTradeId and t.agentId = m.agentId and t.userName = m.userName
-                    and t.status = 'CLOSED' and t.closedAt < :asOf))
+                    and t.status = 'CLOSED' and t.closedAt < :asOf and t.settlementReceivedAt < :asOf))
             order by m.pinned desc, m.updatedAt desc, m.id desc
             """)
     List<AgentMemoryEntity> visibleForReview(Long agentId, String owner, java.time.Instant asOf);

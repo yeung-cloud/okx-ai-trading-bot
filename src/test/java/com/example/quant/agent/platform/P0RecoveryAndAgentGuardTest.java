@@ -221,9 +221,12 @@ class P0RecoveryAndAgentGuardTest {
 
         // A timeout after order creation must leave the original reservation for reconciliation.
         when(positionSnapshotService.positions()).thenReturn(List.of());
-        var plan = mock(com.example.quant.tradeplan.TradePlan.class);
-        when(plan.id()).thenReturn(UUID.randomUUID());
-        when(plan.action()).thenReturn(com.example.quant.tradeplan.TradePlanType.OPEN_LONG);
+        var plan = new com.example.quant.tradeplan.TradePlan(UUID.randomUUID(), btc.instId(),
+                com.example.quant.tradeplan.TradePlanType.OPEN_LONG, "MARKET", DirectionBias.BULLISH,
+                BigDecimal.ONE, btc.entryPrice(), btc.stopLossPrice(), btc.takeProfitPrice(), 5,
+                BigDecimal.ONE, BigDecimal.valueOf(50), BigDecimal.ONE, btc.riskRewardRatio(),
+                80, BigDecimal.ZERO, BigDecimal.ONE, btc.volume24h(), "isolated", List.of(), List.of(),
+                "", false, Instant.now().plusSeconds(120));
         when(tradePlanService.createAgentContractPlan(any(), any())).thenReturn(plan);
         var pending = mock(com.example.quant.order.PendingOrder.class);
         when(pending.id()).thenReturn(UUID.randomUUID());

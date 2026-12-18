@@ -229,8 +229,8 @@ class DirectionalConfluenceScorerTest {
     @Test void twoRecentLossesRemoveOnlyThatDirectionsEntireRegimeScore() {
         var loss = new SingleSymbolTradeRecordEntity();
         loss.setRealizedPnlUsdt(BigDecimal.ONE.negate());
-        when(trades.findTop2ByAgentIdAndStatusAndDirectionAndClosedAtGreaterThanEqualAndClosedAtBeforeOrderByClosedAtDescIdDesc(
-                6L, "CLOSED", "LONG", now.minusSeconds(7200), now)).thenReturn(List.of(loss, loss), List.of(loss));
+        when(trades.visibleSettlements(6L, "LONG", now.minusSeconds(7200), now,
+                org.springframework.data.domain.PageRequest.of(0, 2))).thenReturn(List.of(loss, loss), List.of(loss));
         var afterTwo = evaluate("LONG", false);
         assertThat(afterTwo.longSide().regime()).isZero();
         assertThat(afterTwo.shortSide().regime()).isEqualTo(10);

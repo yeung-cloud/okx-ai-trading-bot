@@ -65,6 +65,30 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
         return select(snapshot, marketType, symbol, aliases, maxResults, lookbackHours, clock.now());
     }
 
+    @Override
+    public List<NewsItem> searchForRisk(MarketType marketType, String symbol, String name,
+                                        List<String> keywords, int maxResults, int lookbackHours) {
+        List<String> aliases = aliases(symbol, name, keywords);
+        if (marketType == null || symbol == null || symbol.isBlank() || aliases.isEmpty()) {
+            throw new IllegalArgumentException("无法匹配公告标的");
+        }
+        CacheSnapshot snapshot = loadAnnouncements();
+        Instant now = clock.now();
+        if (!Visibility.visibleBefore(snapshot.fetchedAt(), now)) {
+            throw new IllegalStateException("公告快照尚不可用");
+        }
+        var known = select(snapshot, marketType, symbol, aliases, maxResults, lookbackHours, now);
+        // A known delisting always wins. Unparseable or pending matches cannot certify a clean search.
+        if (known.isEmpty() && snapshot.items().stream()
+                .filter(a -> a.publishedAt() == null || !a.publishedAt().isBefore(now)
+                        || (a.title().isBlank() && (lookbackHours <= 0
+                            || !a.publishedAt().isBefore(now.minus(Duration.ofHours(lookbackHours))))))
+                .anyMatch(a -> matches(a, aliases))) {
+            throw new IllegalStateException("匹配的下架公告信息尚未确认");
+        }
+        return known;
+    }
+
     /** 只读现有快照，历史查询不触发网络请求。 */
     public List<NewsItem> searchAsOf(MarketType marketType, String symbol, String name,
                                      List<String> keywords, int maxResults, int lookbackHours, Instant asOf) {
@@ -79,6 +103,7 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
         Instant cutoff = lookbackHours > 0 ? asOf.minus(Duration.ofHours(lookbackHours)) : Instant.MIN;
         int limit = Math.max(1, Math.min(50, maxResults));
         List<NewsItem> matches = announcements.stream()
+                .filter(item -> !item.title().isBlank() && item.publishedAt() != null)
                 .filter(item -> Visibility.visibleBefore(item.publishedAt(), asOf) && !item.publishedAt().isBefore(cutoff))
                 .filter(item -> matches(item, aliases))
                 .sorted(Comparator.comparing(OfficialAnnouncement::publishedAt).reversed())
@@ -136,12 +161,9 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
         for (JsonNode page : root.path("data")) {
             for (JsonNode detail : page.path("details")) {
                 String title = text(detail, "title");
-                if (title.isBlank()) {
-                    continue;
-                }
                 String url = text(detail, "url");
+                if (title.isBlank() && url.isBlank()) continue;
                 Instant publishedAt = epochMillis(detail.path("pTime").asText(""));
-                if (publishedAt == null) continue;
                 String key = title + "|" + publishedAt + "|" + url;
                 unique.putIfAbsent(key, new OfficialAnnouncement(
                         text(detail, "annType"), title, url, publishedAt));
@@ -199,7 +221,7 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
     }
 
     private static Instant epochMillis(String value) {
-        if (value == null || value.isBlank()) {
+        if (value == null || !value.matches("[1-9][0-9]{12}")) {
             return null;
         }
         try {

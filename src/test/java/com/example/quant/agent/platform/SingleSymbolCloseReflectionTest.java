@@ -27,7 +27,7 @@ class SingleSymbolCloseReflectionTest {
     @ParameterizedTest
     @CsvSource({"PAPER,false,false,2,'',0", "DEMO,false,false,2,'',0", "LIVE,false,false,2,'',0",
             "DEMO,true,false,2,'',0", "PAPER,false,true,2,'',0", "LIVE,true,true,2,'',0",
-            "DEMO,false,false,-1,'',600", "DEMO,false,false,-1,-1,600",
+            "DEMO,false,true,-1,'',600", "DEMO,false,false,-1,'',600", "DEMO,false,false,-1,-1,600",
             "DEMO,false,false,-1,-1/-1,3600", "DEMO,false,false,-1,-1/0/-1,600"})
     void reflectionFollowsSettlementCommit(String mode, boolean archived, boolean rollback,
                                           int pnl, String priorPnls, int lossCooldownSeconds) {
@@ -45,7 +45,8 @@ class SingleSymbolCloseReflectionTest {
         engine.autoReflection = reflection;
         var tx = new TransactionTemplate(new DataSourceTransactionManager(new DriverManagerDataSource("jdbc:h2:mem:reflection_tx")));
         engine.configureProtection(null, null, tx);
-        engine.configureAiAndLedger(null, trades);
+        var advisor = mock(SingleSymbolAiAdvisor.class);
+        engine.configureAiAndLedger(advisor, trades);
         var agent = new TradingAgentEntity();
         String symbol = "BTC-USDT-SWAP";
         Instant opened = Instant.now().minusSeconds(600);
@@ -107,13 +108,17 @@ class SingleSymbolCloseReflectionTest {
             if (archived) engine.settleArchivedTrade(agent);
             else engine.processAgent(3L, false);
             assertThat(row.getStatus()).isEqualTo("CLOSED");
+            assertThat(row.getSettlementReceivedAt()).isNotNull().isAfterOrEqualTo(row.getClosedAt());
             verify(trades).save(row);
             verifyNoInteractions(reflection);
+            verify(advisor, never()).recordRecentLoss(any(), any(), any());
             if (rollback) status.setRollbackOnly();
         });
         if (rollback) verifyNoInteractions(reflection);
         else verify(reflection).submit(eq(agent), eq(row), contains("平仓"), eq(mode));
         if (lossCooldownSeconds > 0) {
+            if (rollback) verify(advisor, never()).recordRecentLoss(any(), any(), any());
+            else verify(advisor).recordRecentLoss(3L, "LONG", row.getSettlementReceivedAt());
             assertThat(agent.getNextTradeAt()).isEqualTo(agent.getLastRunAt().plusSeconds(lossCooldownSeconds));
             if (lossCooldownSeconds == 3600) assertThat(agent.getLastSummary()).contains("连续亏损 3 笔，自动冷却 60 分钟并减半仓位");
         }

@@ -77,11 +77,16 @@ public interface SingleSymbolTradeRecordRepository extends JpaRepository<SingleS
 
     List<SingleSymbolTradeRecordEntity> findTop6ByAgentIdAndStatusOrderByClosedAtDesc(Long agentId, String status);
 
-    List<SingleSymbolTradeRecordEntity> findTop6ByAgentIdAndStatusAndClosedAtBeforeOrderByClosedAtDescIdDesc(
-            Long agentId, String status, java.time.Instant asOf);
-
-    List<SingleSymbolTradeRecordEntity> findTop2ByAgentIdAndStatusAndDirectionAndClosedAtGreaterThanEqualAndClosedAtBeforeOrderByClosedAtDescIdDesc(
-            Long agentId, String status, String direction, java.time.Instant from, java.time.Instant to);
+    @org.springframework.data.jpa.repository.Query("""
+            select t from SingleSymbolTradeRecordEntity t
+            where t.agentId = :agentId and t.status = 'CLOSED'
+              and t.closedAt < :asOf and t.settlementReceivedAt < :asOf
+              and (:direction is null or t.direction = :direction)
+              and (:since is null or t.closedAt >= :since)
+            order by t.closedAt desc, t.id desc
+            """)
+    List<SingleSymbolTradeRecordEntity> visibleSettlements(Long agentId, String direction, java.time.Instant since,
+                                                         java.time.Instant asOf, Pageable pageable);
 
     @org.springframework.data.jpa.repository.Query("""
             select r from SingleSymbolTradeRecordEntity r where r.userName = :owner

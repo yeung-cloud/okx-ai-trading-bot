@@ -293,8 +293,8 @@ class OkxReconciliationConcurrencyTest {
             jdbc.update("""
                     INSERT INTO single_symbol_trade_record
                         (agent_id,user_name,symbol,direction,order_id,attached_algo_id,attachment_terminal,
-                         margin_usdt,leverage,contract_size,entry_price,status,opened_at,closed_at)
-                    VALUES (1,'admin','BTC-USDT-SWAP','LONG',?,?,true,1,1,1,1,'CLOSED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+                         margin_usdt,leverage,contract_size,entry_price,status,opened_at,closed_at,exchange_mode)
+                    VALUES (1,'admin','BTC-USDT-SWAP','LONG',?,?,true,1,1,1,1,'CLOSED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'DISABLED')
                     """, protection ? "entry" : "owned", protection ? "owned" : null);
             var result = AuthUserContext.callAs("admin", sync::syncOnce);
             assertThat(result.errorMessage()).isEqualTo("ORDER_RECONCILIATION_REQUIRED:1");
@@ -316,6 +316,7 @@ class OkxReconciliationConcurrencyTest {
 
     private TradeOrderEntity insert(String id, String status) {
         var row = new TradeOrderEntity();
+        row.setExchangeMode("DISABLED");
         row.setUserName("admin");
         row.setInstId("BTC-USDT-SWAP");
         row.setOkxOrdId(id);

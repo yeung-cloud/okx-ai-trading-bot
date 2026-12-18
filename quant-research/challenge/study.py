@@ -18,7 +18,9 @@ from regime import aggregate
 from backtest import Market, STEP, day_ids, replay
 from rules import generate, combine
 
-BASE=ROOT/'challenge'
+RAW=ROOT/'challenge'/'raw'
+# Keep the pre-PIT ledger and its original fingerprints intact.
+BASE=ROOT/'challenge'/'pit-v1'
 SCHEMA=json.loads((HERE/'protocol.json').read_text())
 RULES=tuple(SCHEMA['candidates'])
 CFG=load_config(HOME/'fund-config.json')
@@ -98,7 +100,7 @@ def additional(start,end,previous,recent):
     warmup=7*1440 if recent else 0
     origin=start-warmup*60000
     for k,sym in enumerate(SWAPS+SPOTS):
-        data,meta=read(sym,'1m',start,end,BASE/'raw')
+        data,meta=read(sym,'1m',start,end,RAW)
         records.append(meta)
         if sym in SWAPS:
             if recent:
@@ -192,7 +194,7 @@ def main():
     args=p.parse_args()
     if args.stage=='download':
         for _,a,_,b in SCHEMA['outside']:
-            if collect(utc(a),utc(b),[(s,'1m') for s in SWAPS+SPOTS],BASE/'raw'):
+            if collect(utc(a),utc(b),[(s,'1m') for s in SWAPS+SPOTS],RAW):
                 raise SystemExit('Incomplete download')
         return
     if SCHEMA['history']!=[iso(START)[:10],iso(END)[:10]] or utc(SCHEMA['rollingStart'])!=TEST:

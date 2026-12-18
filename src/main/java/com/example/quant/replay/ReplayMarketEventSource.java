@@ -63,21 +63,28 @@ public class ReplayMarketEventSource implements MarketEventSource {
         try (BufferedReader reader = Files.newBufferedReader(csvPath, StandardCharsets.UTF_8)) {
             String line = reader.readLine();
             if (line == null) return new ReplayMarketEventSource(List.of());
-            String[] header = line.split(",", -1);
+            String[] header = line.replaceFirst("^\uFEFF", "").split(",", -1);
+            List<String> required = List.of("symbol", "opentime", "open", "high", "low", "close", "volume");
+            if (header.length < required.size()) throw new IOException("Incomplete candle CSV header");
+            Set<String> columns = new java.util.HashSet<>();
             int confirmation = -1;
-            for (int i = 7; i < header.length; i++) {
-                String name = header[i].trim();
-                if ("confirmed".equalsIgnoreCase(name) || "confirm".equalsIgnoreCase(name)) {
+            for (int i = 0; i < header.length; i++) {
+                String name = header[i].trim().toLowerCase(Locale.ROOT);
+                if (name.isBlank() || !columns.add(name)
+                        || (i < required.size() && !required.get(i).equals(name))) {
+                    throw new IOException("Invalid candle CSV header at column " + (i + 1));
+                }
+                if ("confirmed".equals(name) || "confirm".equals(name)) {
+                    if (confirmation >= 0) throw new IOException("Ambiguous confirmation columns");
                     confirmation = i;
-                    break;
                 }
             }
-            if (header.length > 7 && confirmation < 0) {
+            if (header.length > required.size() && confirmation < 0) {
                 throw new IOException("Missing confirmed column in extended candle CSV");
             }
             while ((line = reader.readLine()) != null) {
                 String[] parts = line.split(",", -1);
-                if (parts.length != Math.max(7, header.length)) continue;
+                if (parts.length != header.length) continue;
                 if (confirmation >= 0) {
                     String flag = parts[confirmation].trim();
                     if (!"1".equals(flag) && !"true".equalsIgnoreCase(flag)) continue;

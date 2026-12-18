@@ -170,9 +170,8 @@ public class SingleSymbolAiAdvisor {
             return "";
         }
         try {
-            List<SingleSymbolTradeRecordEntity> recent =
-                    tradeRecordRepository.findTop6ByAgentIdAndStatusAndClosedAtBeforeOrderByClosedAtDescIdDesc(
-                            agentId, "CLOSED", now);
+            var recent = tradeRecordRepository.visibleSettlements(agentId, null, null, now,
+                    org.springframework.data.domain.PageRequest.of(0, 6));
             return buildRecentTradeReview(recent, now);
         } catch (Exception ex) {
             log.debug("Failed to load recent trade review for agentId={}: {}", agentId, ex.getMessage());
@@ -187,6 +186,7 @@ public class SingleSymbolAiAdvisor {
         List<SingleSymbolTradeRecordEntity> valid = new ArrayList<>();
         for (SingleSymbolTradeRecordEntity t : recentClosed) {
             if (t.getClosedAt() == null || !Visibility.visibleBefore(t.getClosedAt(), now)) continue;
+            if (t.getSettlementReceivedAt() == null || !Visibility.visibleBefore(t.getSettlementReceivedAt(), now)) continue;
             // 保留原有回看窗的整小时口径，不能用截断后的小时数判断平仓先后。
             long hoursAgo = Duration.between(t.getClosedAt(), now).toHours();
             if (hoursAgo <= RECENT_REVIEW_WINDOW.toHours()) {

@@ -50,11 +50,10 @@ class PreTradeRiskEngineTest {
     void setup() {
         var positions = mock(PositionSnapshotService.class);
 
-        var limits = mock(ContractProperties.class);
+        var limits = new ContractProperties(true, "OKX", 30, "SWAP", "USDT", null, null,
+                null, null, 10, "isolated", null, new BigDecimal("0.01"), new BigDecimal("0.03"), null, false);
         var properties = new SingleSymbolProperties();
         properties.setEnabled(true);
-        when(limits.maxSingleLossRate()).thenReturn(new BigDecimal("0.01"));
-        when(limits.maxDailyLossRate()).thenReturn(new BigDecimal("0.03"));
         when(accounts.verifiedEquity()).thenReturn(new BigDecimal("1000"));
         when(positions.verifiedRiskPositions()).thenReturn(List.of());
         when(ledger.summary("alice")).thenReturn(new LedgerPnlService.Summary(null, null, null, null,

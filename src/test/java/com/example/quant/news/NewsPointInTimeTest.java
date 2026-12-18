@@ -1,6 +1,8 @@
 package com.example.quant.news;
 
 import com.example.quant.crypto.OkxRestClient;
+import com.example.quant.config.AgentProperties;
+import com.example.quant.crypto.ContractNewsAnalysisService;
 import com.example.quant.market.MarketType;
 import com.example.quant.pit.ReplayClock;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -118,6 +120,32 @@ class NewsPointInTimeTest {
         assertTrue(provider.quietWindow(T).isEmpty());
         assertTrue(provider.quietWindow(T.plusSeconds(10)).isEmpty());
         assertTrue(provider.quietWindow(T.plusSeconds(11)).isPresent());
+    }
+
+    @Test void riskSearchMustDistinguishUncertainCoverageFromNoMatch() throws Exception {
+        var client = mock(OkxRestClient.class);
+        var response = new ObjectMapper().readTree("""
+                {"code":"0","data":[{"details":[
+                  {"title":"OKX to delist BTC","pTime":"invalid"},
+                  {"url":"https://www.okx.com/help/delist-doge","pTime":"invalid"},
+                  {"title":"OKX to delist ETH","pTime":"%d"},
+                  {"title":"OKX to delist SOL","pTime":"%d"}]}]}
+                """.formatted(T.minusSeconds(30).toEpochMilli(), T.plusSeconds(10).toEpochMilli()));
+        when(client.publicGet(anyString())).thenReturn(response);
+        var source = new OkxAnnouncementNewsSourceAdapter(client, clock);
+        var service = new ContractNewsAnalysisService(new NewsSearchService(source), new AgentProperties());
+        assertEquals("UNKNOWN", service.analyze("ETH-USDT-SWAP").newsRiskLevel());
+        clock.advanceTo(T.plusSeconds(1));
+        var invalid = service.analyze("BTC-USDT-SWAP");
+        assertEquals("UNKNOWN", invalid.newsRiskLevel());
+        assertFalse(invalid.decision().allowTrade());
+        assertTrue(invalid.decision().downgradeToWait());
+        assertEquals("UNKNOWN", service.analyze("SOL-USDT-SWAP").newsRiskLevel());
+        assertEquals("UNKNOWN", service.analyze("DOGE-USDT-SWAP").newsRiskLevel());
+        assertEquals("CRITICAL", service.analyze("ETH-USDT-SWAP").newsRiskLevel());
+        assertEquals("LOW", service.analyze("XRP-USDT-SWAP").newsRiskLevel());
+        assertTrue(source.searchAsOf(MarketType.OKX_SWAP, "BTC", "", List.of(), 10, 24, clock.now()).isEmpty());
+        verify(client, times(1)).publicGet(anyString());
     }
 
     @Test void rawArticleCanPrecedeItsLabelEvenInTheLiveCache() {

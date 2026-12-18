@@ -185,6 +185,7 @@ public class SingleSymbolRuleEngine {
         private final AgentConfig config;
         private State state = State.IDLE;
         private Instant lastDecision = Instant.MIN;
+        private long lastDecisionSequence;
         private Instant cooldownUntil = Instant.EPOCH;
 
         private AgentStateMachine(AgentConfig config) {
@@ -210,8 +211,9 @@ public class SingleSymbolRuleEngine {
 
         /** 单写者同步入口，避免同一 Agent 并发重入。 */
         synchronized void handle(InMemoryMarketStateStore.SymbolMarketView view, Instant now) {
-            if (now.isBefore(lastDecision)) return;
+            if (now.isBefore(lastDecision) || view.decisionSequence() <= lastDecisionSequence) return;
             lastDecision = now;
+            lastDecisionSequence = view.decisionSequence();
             long startNs = System.nanoTime();
             try {
                 if (state == State.COOLDOWN && !now.isBefore(cooldownUntil)) {
