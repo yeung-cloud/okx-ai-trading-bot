@@ -324,21 +324,31 @@ class OkxCurrentOrderSyncServiceTest {
         verify(repository).save(staleProtection);
     }
 
-    @Test
-    void followsEffectiveAlgoIntoChildOrderAndAllChildFills() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"long","net","foreign","opposite"})
+    void followsEffectiveAlgoIntoChildOrderAndAllChildFills(String scenario) {
+        String expectedPosSide = "net".equals(scenario) ? "net" : "long";
         TradeOrderEntity parent = new TradeOrderEntity();
         parent.setUserName("alice");
         parent.setOrderRole("STOP_LOSS");
         parent.setInstId("XAU-USDT-SWAP");
         parent.setSide("sell");
-        parent.setPosSide("long");
+        parent.setPosSide(expectedPosSide);
         parent.setOrdType("conditional");
         parent.setTdMode("cross");
         parent.setReduceOnly(true);
         parent.setClOrdId("SLstable");
+        parent.setPrice(new BigDecimal("4418.2"));
         parent.setOkxOrdId("algo-xau");
         parent.setStatus("PROTECTION_SUBMITTED");
-        TradeOrderEntity child = null;
+        TradeOrderEntity child = new TradeOrderEntity();
+        child.setUserName("alice");
+        child.setInstId(parent.getInstId());
+        child.setOkxOrdId("child-xau");
+        child.setPendingOrderId("foreign-pending");
+        child.setSide("sell");
+        child.setReduceOnly(true);
+        parent.setPendingOrderId("original");
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
         when(repository.findByStatus("SUBMITTED")).thenReturn(List.of());
         org.springframework.test.util.ReflectionTestUtils.setField(parent, "id", 1L);
@@ -350,7 +360,7 @@ class OkxCurrentOrderSyncServiceTest {
         when(repository.findByStatus("ALGO_EFFECTIVE")).thenReturn(List.of());
         when(repository.findByStatus("ALGO_PARTIALLY_EFFECTIVE")).thenReturn(List.of());
         when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode("alice", "child-xau", "UNKNOWN"))
-                .thenReturn(Optional.empty());
+                .thenReturn("foreign".equals(scenario) ? Optional.of(child) : Optional.empty());
         when(repository.save(any(TradeOrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
         OkxCurrentOrderService current = mock(OkxCurrentOrderService.class);
         when(current.hasCredentials()).thenReturn(true);
@@ -365,7 +375,9 @@ class OkxCurrentOrderSyncServiceTest {
                         "child-xau", "", "filled", new BigDecimal("717"), new BigDecimal("717"),
                         new BigDecimal("4416.4"), Instant.now()));
         List<OkxCurrentOrderService.Fill> fills = List.of(
-                fill("xau-1", "300"), fill("xau-2", "417"));
+                fill("xau-1", "300"), fill("xau-2", "417")).stream().map(f ->
+                new OkxCurrentOrderService.Fill(f.tradeId(), "opposite".equals(scenario) ? "buy" : "sell",
+                    expectedPosSide,f.fillPrice(),f.fillSize(),f.fee(),f.feeCurrency(),f.fillPnl(),f.executionTime())).toList();
         when(current.fills("XAU-USDT-SWAP", "child-xau")).thenReturn(fills);
         TradeFillLedgerService ledger = mock(TradeFillLedgerService.class);
         OkxCurrentOrderSyncService service = new OkxCurrentOrderSyncService(current, repository);
@@ -373,13 +385,22 @@ class OkxCurrentOrderSyncServiceTest {
 
         OkxCurrentOrderSyncService.SyncResult result = AuthUserContext.callAs("alice", service::syncOnce);
 
+        if ("foreign".equals(scenario) || "opposite".equals(scenario)) {
+            assertThat(child.getPendingOrderId()).isEqualTo("foreign-pending");
+            assertThat(parent.getPnlCompleteness()).isEqualTo("PARTIAL");
+            org.mockito.Mockito.verifyNoInteractions(ledger);
+            return;
+        }
         assertThat(result.errorMessage()).isNull();
         assertThat(parent.getPnlCompleteness()).isEqualTo("COMPLETE");
         ArgumentCaptor<TradeOrderEntity> captor = ArgumentCaptor.forClass(TradeOrderEntity.class);
         verify(repository, org.mockito.Mockito.atLeast(2)).save(captor.capture());
         TradeOrderEntity savedChild = captor.getAllValues().stream()
                 .filter(row -> "child-xau".equals(row.getOkxOrdId())).findFirst().orElseThrow();
+        assertThat(savedChild.getPosSide()).isEqualTo(expectedPosSide);
         assertThat(savedChild.getParentAlgoId()).isEqualTo("algo-xau");
+        assertThat(savedChild.getProtectionTriggerPrice()).isEqualByComparingTo("4418.2");
+        assertThat(savedChild.getPrice()).isNull();
         assertThat(savedChild.getPendingOrderId()).isEqualTo(parent.getPendingOrderId());
         assertThat(savedChild.getPnlCompleteness()).isEqualTo("COMPLETE");
         verify(ledger, org.mockito.Mockito.times(2)).record(
@@ -546,14 +567,14 @@ class OkxCurrentOrderSyncServiceTest {
             item.put("accFillSz", "4");
             item.put("avgPx", "100.25");
             item.put("uTime", "1780000001000");
-            return root;
+            return root.put("code","0");
         }
     }
 
     private static final class EffectiveAlgoOrderGateway extends EmptyCurrentOrderGateway {
         @Override
         public JsonNode queryAlgoOrder(Map<String, String> payload) {
-            ObjectNode root = new ObjectMapper().createObjectNode();
+            ObjectNode root = new ObjectMapper().createObjectNode().put("code","0");
             ObjectNode item = root.putArray("data").addObject();
             item.put("algoId", "algo-stale");
             item.put("algoClOrdId", "algostale");

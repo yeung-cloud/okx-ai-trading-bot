@@ -43,8 +43,46 @@ class AutoCloseReflectionServiceTest {
         trade.setEntryPrice(new BigDecimal("100"));
         trade.setRealizedPnlUsdt(BigDecimal.TEN);
         trade.setAnalysisReason("盘口趋势确认");
-        when(trades.recentClosedForReflection(7L, "alice", "BTC", trade.getClosedAt(), 8L, PageRequest.of(0, 10)))
+        when(trades.recentClosedForReflection(eq(7L), eq("alice"), eq("BTC"), anyString(), eq(trade.getClosedAt()), eq(8L), eq(PageRequest.of(0, 10))))
                 .thenReturn(List.of(trade));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.NullSource
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"UNKNOWN", "LIVE", "PAPER"})
+    void automaticResearchCannotAttributeAnUnprovenSettlementToDemo(String storedMode) {
+        var binding = new TradingAgentEntity();
+        binding.setId(7L);
+        binding.setUserName("alice");
+        trade.setExchangeMode(storedMode);
+        trade.setEntryPrice(BigDecimal.ONE);
+        when(trades.findById(8L)).thenReturn(Optional.of(trade));
+        try {
+            service.submit(binding, trade, "已平仓", "DEMO");
+            verify(trades,timeout(3000)).findById(8L);
+            verify(trades,after(80).never()).recentClosedForReflection(any(),any(),any(),any(),any(),any(),any());
+            verifyNoInteractions(memories, ai, profiles);
+        } finally { service.shutdown(); }
+    }
+
+    @Test void automaticSettlementUsesOnlyLocalRulesEvenWhenProfilesExist() {
+        var binding = mock(TradingAgentEntity.class);
+        when(binding.getId()).thenReturn(7L);
+        when(binding.getUserName()).thenReturn("alice");
+        when(binding.getLlmProfileId()).thenReturn(2L);
+        when(trades.findById(8L)).thenReturn(Optional.of(trade));
+        when(profiles.resolveRuntimeConfigs("alice", 2L)).thenReturn(List.of(config));
+        trade.setExchangeMode("LIVE");
+        trade.setEntryPrice(BigDecimal.ONE);
+        try {
+            service.submit(binding, trade, "已平仓", "LIVE");
+            verify(memories,timeout(3000)).recordAutoReflection(eq("alice"),eq(7L),eq(8L),eq("LIVE"),
+                    eq("AUTO_CLOSE_RULE"),eq("SYMBOL_NOTE"),eq("BTC"),contains("滑点"));
+            verifyNoInteractions(ai, profiles);
+            verify(memories,never()).buildMemoryContext(anyLong(), anyString());
+        } finally {
+            service.shutdown();
+        }
     }
 
     @Test void aiWritesScopedMemoryFromExecutionAndHistory() {
@@ -115,7 +153,7 @@ class AutoCloseReflectionServiceTest {
                 trade.setRealizedPnlUsdt(BigDecimal.ONE.negate());
                 var previous = new SingleSymbolTradeRecordEntity();
                 previous.setRealizedPnlUsdt(BigDecimal.TEN.negate());
-                when(trades.recentClosedForReflection(any(), any(), any(), any(), any(), any())).thenReturn(List.of(trade, previous));
+                when(trades.recentClosedForReflection(any(), any(), any(), any(), any(), any(), any())).thenReturn(List.of(trade, previous));
                 expected = "连续亏损2笔";
             }
             case "shortfall" -> {

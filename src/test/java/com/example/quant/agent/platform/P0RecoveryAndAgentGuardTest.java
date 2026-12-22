@@ -158,7 +158,7 @@ class P0RecoveryAndAgentGuardTest {
         when(pendingOrderService.allOrders()).thenReturn(List.of());
 
         TradingAgentOrchestrator orchestrator = new TradingAgentOrchestrator(
-                agentRepo, runRepo, agentService, llmProfileService, aiAnalysisService,
+                agentRepo, runRepo, agentService, new AgentProperties(),
                 credentialStore, contractAnalysisService, tradePlanService, pendingOrderService, mapper);
         TradingProperties tradingProperties = new TradingProperties(TradingMode.DEMO, false, 120, false);
         orchestrator.configureAutoExecution(orderConfirmService, tradingProperties, null);
@@ -219,6 +219,36 @@ class P0RecoveryAndAgentGuardTest {
         assertEquals("BLOCKED", run2.getDecision());
         assertEquals("AGENT_MAX_OPEN_POSITIONS_REACHED", agent.getLastErrorCode());
 
+        when(positionSnapshotService.positions()).thenReturn(List.of());
+        assertEquals("BLOCKED", orchestrator.executeAgentRound(agent, "no-emergency-control", List.of(btc),
+                Map.of(), new HashSet<>()).getDecision());
+        assertEquals("PLATFORM_CONTROL_UNAVAILABLE", agent.getLastErrorCode());
+        orchestrator.configureAutoExecution(orderConfirmService, tradingProperties, mock(SystemControlService.class));
+
+        for (String size : List.of("", "invalid")) {
+            var unknown = new PositionSummary("SOL-USDT-SWAP", "net", size, BigDecimal.ONE, BigDecimal.ZERO, "OKX_DEMO");
+            when(positionSnapshotService.positions()).thenReturn(List.of(unknown));
+            assertEquals("BLOCKED", orchestrator.executeAgentRound(agent, "invalid-position", List.of(btc),
+                    Map.of(), new HashSet<>()).getDecision());
+            assertEquals("POSITION_OR_ORDER_SNAPSHOT_UNAVAILABLE", agent.getLastErrorCode());
+        }
+        when(positionSnapshotService.positions()).thenReturn(null);
+        assertEquals("BLOCKED", orchestrator.executeAgentRound(agent, "no-position-snapshot", List.of(btc),
+                Map.of(), new HashSet<>()).getDecision());
+        assertEquals("POSITION_OR_ORDER_SNAPSHOT_UNAVAILABLE", agent.getLastErrorCode());
+        when(positionSnapshotService.positions()).thenReturn(List.of());
+        when(okxCurrentOrderService.currentOrders()).thenReturn(null);
+        assertEquals("BLOCKED", orchestrator.executeAgentRound(agent, "no-exchange-snapshot", List.of(btc),
+                Map.of(), new HashSet<>()).getDecision());
+        assertEquals("POSITION_OR_ORDER_SNAPSHOT_UNAVAILABLE", agent.getLastErrorCode());
+        when(okxCurrentOrderService.currentOrders()).thenReturn(List.of());
+        when(pendingOrderService.allOrders()).thenReturn(null);
+        assertEquals("BLOCKED", orchestrator.executeAgentRound(agent, "no-local-snapshot", List.of(btc),
+                Map.of(), new HashSet<>()).getDecision());
+        assertEquals("POSITION_OR_ORDER_SNAPSHOT_UNAVAILABLE", agent.getLastErrorCode());
+        when(pendingOrderService.allOrders()).thenReturn(List.of());
+        verify(tradePlanService, never()).createAgentContractPlan(any(), any());
+
         // A timeout after order creation must leave the original reservation for reconciliation.
         when(positionSnapshotService.positions()).thenReturn(List.of());
         var plan = new com.example.quant.tradeplan.TradePlan(UUID.randomUUID(), btc.instId(),
@@ -227,15 +257,59 @@ class P0RecoveryAndAgentGuardTest {
                 BigDecimal.ONE, BigDecimal.valueOf(50), BigDecimal.ONE, btc.riskRewardRatio(),
                 80, BigDecimal.ZERO, BigDecimal.ONE, btc.volume24h(), "isolated", List.of(), List.of(),
                 "", false, Instant.now().plusSeconds(120));
+        var mismatch = new com.example.quant.tradeplan.TradePlan(UUID.randomUUID(), "ETH-USDT-SWAP",
+                plan.action(), plan.orderType(), plan.directionBias(), plan.confidence(), plan.entryPrice(),
+                plan.stopLossPrice(), plan.takeProfitPrice(), plan.suggestedLeverage(), plan.suggestedSize(),
+                plan.suggestedMargin(), plan.maxLossAmount(), plan.riskRewardRatio(), plan.signalScore(),
+                plan.fundingRate(), plan.volatility(), plan.volume24h(), plan.tdMode(), plan.reasonList(),
+                plan.riskList(), plan.invalidCondition(), plan.needUserConfirm(), plan.expireTime());
+        when(tradePlanService.createAgentContractPlan(any(), any())).thenReturn(mismatch);
+        for (var mode : List.of(TradingAgentRunMode.MANUAL_CONFIRM, TradingAgentRunMode.AUTO)) {
+            agent.setRunMode(mode);
+            assertEquals("BLOCKED", orchestrator.executeAgentRound(agent, "swapped-plan", List.of(btc),
+                    Map.of(), new HashSet<>()).getDecision());
+            assertEquals("PROGRAM_PLAN_MISMATCH", agent.getLastErrorCode());
+        }
+        verify(pendingOrderService, never()).createPendingOrder(any(), any());
+        verify(pendingOrderService, never()).createAutoPendingOrder(any(), any(), any(), any(), any(), any(), any());
+        assertEquals(0, AuthUserContext.callAs("alice", () -> budgetService.activeAgentBudget(101L)).signum());
         when(tradePlanService.createAgentContractPlan(any(), any())).thenReturn(plan);
+        // A pending manual request is also an actionable order. Re-read the revision after planning.
+        agent.setRunMode(TradingAgentRunMode.MANUAL_CONFIRM);
+        orchestrator.executeAgentRound(agent,"manual-disabled-before-create",List.of(btc),Map.of(),new HashSet<>());
+        verify(pendingOrderService,never()).createPendingOrder(any(),any());
+        when(agentRepo.manualExecutionRevision(101L,"alice",TradingAgentStatus.RUNNING)).thenReturn(Optional.of(0L));
+        when(positionSnapshotService.verifiedPositions()).thenReturn(List.of(existingBtc),List.of(pos1,pos2),List.of());
+        for (String changed : List.of("peer-opened-same-symbol","peer-reached-capacity")) {
+            orchestrator.executeAgentRound(agent,changed,List.of(btc),Map.of(),new HashSet<>());
+            verify(pendingOrderService,never()).createPendingOrder(any(),any());
+        }
+        PendingOrderService isolated=new PendingOrderService(120);
+        when(pendingOrderService.createPendingOrder(any(),any())).thenAnswer(inv ->
+                isolated.createPendingOrder(MarketType.OKX_SWAP,plan));
+        assertEquals("MANUAL_ORDER_CREATED",orchestrator.executeAgentRound(agent,"still-authorized",
+                List.of(btc),Map.of(),new HashSet<>()).getDecision());
+        verify(pendingOrderService,times(1)).createPendingOrder(any(),any());
+        agent.setRunMode(TradingAgentRunMode.AUTO);
         var pending = mock(com.example.quant.order.PendingOrder.class);
         when(pending.id()).thenReturn(UUID.randomUUID());
+        // Earlier agent in the same owner queue was running while the operator reduced this budget.
+        when(agentRepo.executionRevision(101L, "alice", TradingAgentStatus.RUNNING)).thenReturn(Optional.of(1L));
+        orchestrator.executeAgentRound(agent, "changed", List.of(btc), Map.of(), new HashSet<>());
+        verify(pendingOrderService, never()).createAutoPendingOrder(any(), any(), any(), any(), any(), any(), any());
+        assertEquals(0, AuthUserContext.callAs("alice", () -> budgetService.activeAgentBudget(101L)).signum());
+        when(agentRepo.executionRevision(101L, "alice", TradingAgentStatus.RUNNING)).thenReturn(Optional.of(0L));
         when(pendingOrderService.createAutoPendingOrder(any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn(pending).thenThrow(new IllegalStateException("creation failed"));
         when(orderConfirmService.confirmAgentAuto(any(), any(), any(), any(), any()))
-                .thenThrow(new IllegalStateException("timeout"));
+                .thenAnswer(call -> {
+                    org.junit.jupiter.api.Assertions.assertTrue(AuthUserContext.requiresBoundOkxAccount());
+                    AgentEntryGuard.requireUnchanged(agentRepo);
+                    throw new IllegalStateException("timeout");
+                });
         orchestrator.executeAgentRound(agent, "scan-3", List.of(btc), Map.of(), new HashSet<>());
         verify(orderConfirmService).confirmAgentAuto(any(), any(), any(), any(), any());
+        org.mockito.Mockito.verifyNoInteractions(llmProfileService, aiAnalysisService);
         assertEquals(0, AuthUserContext.callAs("alice", () -> budgetService.activeAgentBudget(101L))
                 .compareTo(new BigDecimal("50")));
         // Only the new reservation can be released when the next creation fails.

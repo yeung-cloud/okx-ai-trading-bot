@@ -18,9 +18,11 @@ public record AlgoFillReconciliation(
         BigDecimal fee = BigDecimal.ZERO;
         BigDecimal notional = BigDecimal.ZERO;
         boolean factsComplete = true;
+        var trades = new java.util.HashSet<String>();
         if (fills != null) {
             for (OkxCurrentOrderService.Fill fill : fills) {
-                if (fill == null) {
+                if (fill == null || !trades.add(fill.tradeId())) {
+                    factsComplete = false;
                     continue;
                 }
                 BigDecimal fillSize = zero(fill.fillSize());
@@ -28,14 +30,11 @@ public record AlgoFillReconciliation(
                 pnl = pnl.add(zero(fill.fillPnl()));
                 fee = fee.add(zero(fill.fee()));
                 notional = notional.add(zero(fill.fillPrice()).multiply(fillSize));
-                factsComplete &= fill.tradeId() != null && !fill.tradeId().isBlank()
-                        && fill.fillPrice() != null && fill.fillPrice().signum() > 0
-                        && fill.fillSize() != null && fill.fillSize().signum() > 0
-                        && fill.fillPnl() != null && fill.fee() != null;
+                factsComplete &= fill.complete();
             }
         }
         BigDecimal expected = zero(expectedSize).abs();
-        LedgerCompleteness completeness = expected.signum() > 0 && size.compareTo(expected) >= 0 && factsComplete
+        LedgerCompleteness completeness = expected.signum() > 0 && size.compareTo(expected) == 0 && factsComplete
                 ? LedgerCompleteness.COMPLETE
                 : size.signum() > 0 ? LedgerCompleteness.PARTIAL : LedgerCompleteness.UNKNOWN;
         BigDecimal average = size.signum() > 0

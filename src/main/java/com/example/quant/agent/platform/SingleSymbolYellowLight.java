@@ -49,9 +49,30 @@ final class SingleSymbolYellowLight {
     Action evaluate(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade, String symbol,
                     BigDecimal live, SymbolMarketView view, Instant now, boolean isLong,
                     BigDecimal favorable, BigDecimal risk) {
+        return evaluate(agent, trade, symbol, live, view, now, isLong, favorable, risk, () -> true);
+    }
+
+    Action evaluate(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade, String symbol,
+                    BigDecimal live, SymbolMarketView view, Instant now, boolean isLong,
+                    BigDecimal favorable, BigDecimal risk, java.util.function.BooleanSupplier priceCurrent) {
         if (!enabled || now.isBefore(trade.getOpenedAt().plusSeconds(180))) return null;
-        var state = states.computeIfAbsent(trade.getId(), ignored -> new State());
-        if (state.evaluated != null && now.isBefore(state.evaluated.plusSeconds(30))) return null;
+        var previous = states.get(trade.getId());
+        if (previous != null && now.isBefore(previous.evaluated.plusSeconds(30))) return null;
+        // 打分和合约精度查询可能阻塞。只在原始报价仍有效时原子发布新止损和预警状态。
+        var candidate = new State();
+        if (previous != null) {
+            candidate.priorWarning = previous.priorWarning;
+            candidate.stop = previous.stop;
+        }
+        var action = score(agent, trade, symbol, live, view, now, isLong, favorable, risk, candidate);
+        if (!priceCurrent.getAsBoolean()) return null;
+        states.put(trade.getId(), candidate);
+        return action;
+    }
+
+    private Action score(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade, String symbol,
+                         BigDecimal live, SymbolMarketView view, Instant now, boolean isLong,
+                         BigDecimal favorable, BigDecimal risk, State state) {
         state.evaluated = now;
         boolean prior = state.priorWarning;
         state.priorWarning = false;

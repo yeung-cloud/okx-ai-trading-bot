@@ -70,6 +70,50 @@ class P1ObservabilityIntegrationTest {
     @Autowired
     private MockMvc mockMvc;
 
+    @Autowired private ScanResearchWriter archive;
+    @Autowired private org.springframework.jdbc.core.JdbcTemplate db;
+
+    @Test void backgroundScanHistoryKeepsObservationTimeAndSingleRiskCountAcrossRetries() throws Exception {
+        String scan = "async-" + UUID.randomUUID();
+        var rows = new java.util.ArrayList<>(List.of(
+                candidate("ETH-USDT-SWAP", 83, 80, 90, "AUTO_TRADE_ALLOWED", ContractSignalType.STRONG_LONG)));
+        var rejects = new java.util.LinkedHashMap<>(Map.of("risk:test", 1));
+        var report = new ScanRunReport(scan, ScanRunStatus.COMPLETED, Instant.now().minusSeconds(1),
+                Instant.now(), 1000, "done", 1, 1, 1, 1, 1, 0, 0, null);
+        var hold = new java.util.concurrent.CountDownLatch(1);
+        var completed = new java.util.concurrent.CountDownLatch(1);
+        archive.submit(scan, ScanResearchWriter.Stage.SCORE, () -> {
+            try {
+                if (!hold.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new IllegalStateException("HOLD_TIMEOUT");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
+            }
+        });
+        Instant dispatched;
+        try {
+            observabilityService.recordScanFunnelAndSnapshot(report, rows, List.of(), Map.of(), 1000, archive);
+            observabilityService.recordRiskFunnelOutcome(scan, 0, rejects, archive);
+            observabilityService.recordRiskFunnelOutcome(scan, 0, rejects, archive);
+            dispatched = Instant.now();
+            rows.clear();
+            rejects.clear();
+            archive.submit(scan + "-end", ScanResearchWriter.Stage.SCORE, completed::countDown);
+            assertTrue(scanFunnelRepository.findByScanId(scan).isEmpty());
+            Thread.sleep(30);
+        } finally {
+            hold.countDown();
+        }
+        assertTrue(completed.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        var result = scanFunnelRepository.findByScanId(scan).orElseThrow();
+        assertEquals("{\"risk:test\":1}", result.getRejectReasonCountsJson());
+        assertFalse(result.getUpdatedAt().isAfter(dispatched.plusMillis(1)));
+        var snap = snapshotRepository.findFirstByScanIdOrderByCreatedAtDesc(scan).orElseThrow();
+        assertFalse(snap.getCreatedAt().isAfter(dispatched.plusMillis(1)));
+        assertEquals(1, snapshotItemRepository.findBySnapshotIdOrderByRankNoAsc(snap.getId()).size());
+        assertEquals(3, db.queryForObject("SELECT COUNT(*) FROM quant_scan_delivery WHERE scan_id=?",Integer.class,scan));
+    }
+
     @Test
     void persistsScanFunnelFullOpportunitySnapshotIncludingOverflowAndUpdatesRiskStage() {
         String scanId = "p1-scan-" + UUID.randomUUID().toString().substring(0, 8);

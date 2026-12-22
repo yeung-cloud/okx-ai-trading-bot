@@ -334,6 +334,15 @@ class SingleSymbolLadderExecutionTest {
             if (loseAck) { loseAck = false; throw new IllegalStateException("lost ack"); }
             return ack();
         }
+        @Override public JsonNode closePosition(Map<String,String> p, TradingOperationContext context) {
+            context.requireCurrent();
+            String id = p.get("clOrdId");
+            var order = json.createObjectNode().put("instId", SYMBOL).put("clOrdId", id)
+                    .put("ordId", id + "Id").put("ordType", "market").put("side", "sell")
+                    .put("posSide", "net").put("state", "live").put("accFillSz", "0");
+            regular.put(id, order);
+            return wrap(order);
+        }
         @Override public JsonNode queryOrder(Map<String,String> p) {
             return wrap(regular.get(p.getOrDefault("clOrdId",p.get("ordId"))));
         }
@@ -363,5 +372,229 @@ class SingleSymbolLadderExecutionTest {
             var order = algos.values().stream().filter(a -> a.path("algoId").asText().equals(p.get("algoId"))).findFirst().orElseThrow();
             order.put("state","canceled"); cancelled.add(order.path("algoClOrdId").asText()); return ack();
         }
+    }
+
+
+    private TradingAgentEntity anActiveAgent() {
+        trade.setStatus("OPEN");
+        trade.setAgentId(4L);
+        trade.setExchangeMode("DEMO");
+        var agent = new TradingAgentEntity();
+        agent.setRunMode(TradingAgentRunMode.AUTO);
+        agent.setUserName(trade.getUserName());
+        agent.setId(trade.getAgentId());
+        agent.setActiveSymbol(SYMBOL);
+        agent.setActivePositionSide("long");
+        return agent;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"claimExpired", "refused", "gatewayExpired", "limiterExpired"})
+    void unexecutedDiscretionaryClaimsDoNotTriggerNextRoundMarketExitOrCancelMakers(String failure) {
+        arm();
+        var agent = anActiveAgent();
+        var settings = new com.example.quant.config.TradingProperties(
+                com.example.quant.config.TradingMode.DEMO, true, 60, false);
+        if ("gatewayExpired".equals(failure) || "limiterExpired".equals(failure)) {
+            var positions = mock(com.example.quant.account.PositionSnapshotService.class);
+            var rest = mock(com.example.quant.crypto.OkxRestClient.class);
+            var gateway = new OkxRestOrderGateway(rest, settings);
+            var original = java.time.Instant.now().minusSeconds(4);
+            var clock = new java.util.concurrent.atomic.AtomicReference<>(original.plusSeconds(4));
+            when(positions.positions()).thenAnswer(call -> {
+                if ("gatewayExpired".equals(failure)) clock.set(original.plusSeconds(6));
+                return List.of(new PositionSummary(SYMBOL, "net", "100", n("100"), null, null, null,
+                        "isolated", null, null, null, null, "OKX_DEMO", "MANAGED", "MATCHED"));
+            });
+            org.springframework.test.util.ReflectionTestUtils.setField(gateway, "exposureReductionGuard",
+                    new ExposureReductionGuard(positions, settings));
+            when(rest.privatePost(eq("/api/v5/trade/close-position"), any(), any(Runnable.class))).thenAnswer(call -> {
+                clock.set(original.plusSeconds(6));
+                call.<Runnable>getArgument(2).run();
+                throw new AssertionError("expired close reached transport");
+            });
+            var exit = new SingleSymbolSystemExit(repository, gateway, settings.mode());
+            assertThatThrownBy(() -> com.example.quant.auth.AuthUserContext.runAs("owner", () ->
+                    exit.submit(agent, trade, OkxPositionMode.NET, n("99.2"), "TIME_STOP",
+                            () -> com.example.quant.realtime.state.InMemoryMarketStateStore.freshPrice(
+                                    original, clock.get()))))
+                    .isInstanceOf(OrderNotSubmittedException.class).hasMessageContaining("STALE");
+            verify(positions).positions();
+            if ("limiterExpired".equals(failure)) {
+                verify(rest).privatePost(eq("/api/v5/trade/close-position"), any(), any(Runnable.class));
+                verifyNoMoreInteractions(rest);
+            } else {
+                verifyNoInteractions(rest);
+            }
+        } else {
+            var gateway = mock(OkxOrderGateway.class);
+            var exit = new SingleSymbolSystemExit(repository, gateway, settings.mode());
+            if ("claimExpired".equals(failure)) {
+                assertThat(exit.submit(agent, trade, OkxPositionMode.NET, n("99.2"), "TIME_STOP",
+                        () -> legs.stream().noneMatch(l -> "E".equals(l.role)))).isFalse();
+                verifyNoInteractions(gateway);
+            } else {
+                when(gateway.closePosition(any(), any())).thenReturn(exchange.wrap(Map.of("sCode", "51008")));
+                assertThatThrownBy(() -> exit.submit(agent, trade, OkxPositionMode.NET, n("99.2"), "TIME_STOP"))
+                        .isInstanceOf(OkxApiRejectedException.class);
+            }
+        }
+        var abandoned = leg("E");
+        assertThat(abandoned.terminal).isTrue();
+        assertThat(abandoned.exchangeState).isEqualTo("rejected");
+        assertThat(abandoned.confirmedFill).isZero();
+        restart();
+        for (int i = 0; i < 5; i++) tick("100", "100.5");
+        assertThat(exchange.cancelled).isEmpty();
+        assertThat(legs).filteredOn(l -> "E".equals(l.role)).containsExactly(abandoned);
+        assertThat(exchange.live("S").path("state").asText()).isEqualTo("live");
+        // A genuinely crossed hard stop must still close the current size immediately.
+        tick("100", "98.50");
+        assertThat(leg("E").clientId).startsWith("SP");
+        assertThat(leg("E").requestedSize).isEqualByComparingTo("100");
+        assertThat(leg("E").fallbackReason).isEqualTo("STOP_ALREADY_CROSSED");
+        assertThat(exchange.cancelled).isEmpty();
+    }
+
+    @Test void rejectedHardExitStillReleasesReservedMakersAndRetriesTheResidual() {
+        arm();
+        var rejected = new SingleSymbolProtectionLeg(trade.getId(), "E", 1);
+        rejected.market = true;
+        rejected.orderType = "market";
+        rejected.referencePrice = n("99");
+        rejected.terminal = true;
+        rejected.exchangeState = "rejected";
+        rejected.fallbackReason = "STOP_ALREADY_CROSSED";
+        legs.add(rejected);
+        restart();
+        for (int i = 0; i < 4; i++) tick("100", "100.5");
+        assertThat(exchange.cancelled).containsExactlyInAnyOrder(leg("P").clientId, leg("Q").clientId);
+        assertThat(leg("E").generation).isEqualTo(2);
+        assertThat(leg("E").fallbackReason).isEqualTo("TERMINAL_EXIT_RESIDUAL");
+        assertThat(leg("E").requestedSize).isEqualByComparingTo("100");
+    }
+
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"canceled", "mmp_canceled"})
+    void canceledUnfilledSystemCloseRestoresProtectionAndRequiresANewSignal(String state) {
+        arm();
+        var agent = anActiveAgent();
+        var feed = new com.example.quant.realtime.state.InMemoryMarketStateStore();
+        var engine = new SingleSymbolRealtimeTradingEngine(mock(TradingAgentRepository.class),
+                mock(AgentRunRepository.class), feed, exchange, symbol -> rules,
+                () -> OkxPositionMode.NET, null, null, null, null, null, null);
+        engine.configureSystemExit(repository, new com.example.quant.config.TradingProperties(
+                com.example.quant.config.TradingMode.DEMO, true, 60, false));
+        var now = java.time.Instant.now();
+        trade.setOpenedAt(now.minusSeconds(120 * 60L));
+        java.util.function.BiConsumer<Integer, String> evaluate = (seconds, px) -> {
+            var time = now.plusSeconds(seconds);
+            var price = n(px);
+            feed.accept(new com.example.quant.realtime.event.MarketEvent.TickEvent(
+                    SYMBOL, price, price, price, BigDecimal.ONE, time, time));
+            engine.evaluateActivePositionExit(agent, trade, SYMBOL, time);
+        };
+        evaluate.accept(0, "99.2");
+        var first = leg("E");
+        assertThat(first.clientId).startsWith("CLOSE");
+        assertThat(agent.getLastSummary()).contains("超时");
+        tick("100", "100.1");
+        assertThat(trade.getProtectionStatus()).isEqualTo("EXIT_EXECUTION_PENDING");
+        exchange.live("E").put("state", state);
+        if ("mmp_canceled".equals(state)) exchange.live("S").put("state", "canceled");
+        restart();
+        for (int i = 0; i < 4; i++) tick("100", "100.1");
+        assertThat(first.terminal).isTrue();
+        assertThat(first.confirmedFill).isZero();
+        assertThat(first.exchangeState).isEqualTo(state);
+        assertThat(legs).filteredOn(l -> "E".equals(l.role)).containsExactly(first);
+        assertThat(trade.getProtectionStatus()).isEqualTo("PROTECTION_CONFIRMED");
+        assertThat(exchange.live("S").path("state").asText()).isEqualTo("live");
+        assertThat(exchange.live("S").path("sz").asText()).isEqualTo("100");
+        assertThat(exchange.cancelled).isEmpty();
+        evaluate.accept(1, "100.1");
+        assertThat(legs).filteredOn(l -> "E".equals(l.role)).containsExactly(first);
+        evaluate.accept(2, "99.2");
+        assertThat(leg("E").clientId).startsWith("CLOSE").isNotEqualTo(first.clientId);
+        assertThat(leg("E").generation).isEqualTo(2);
+        assertThat(leg("E").fallbackReason).isEqualTo("TIME_STOP");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "canceled,10,90", "mmp_canceled,10,90", "canceled,0,100", "mmp_canceled,0,100"
+    })
+    void canceledPartialDiscretionaryAndZeroFillHardExitsStillCloseTheResidual(
+            String state, String filled, String remaining) {
+        arm();
+        if ("0".equals(filled)) {
+            tick("100", "98.50");
+            assertThat(leg("E").clientId).startsWith("SP");
+        } else {
+            var agent = anActiveAgent();
+            var exit = new SingleSymbolSystemExit(repository, exchange, com.example.quant.config.TradingMode.DEMO);
+            assertThat(exit.submit(agent, trade, OkxPositionMode.NET, n("99.2"), "TIME_STOP")).isTrue();
+            assertThat(leg("E").clientId).startsWith("CLOSE");
+        }
+        var original = leg("E");
+        exchange.fillMaker("E", filled, "99.2", "-0.1", state);
+        restart();
+        tick(remaining, "100.1");
+        assertThat(original.terminal).isTrue();
+        assertThat(original.confirmedFill).isEqualByComparingTo(filled);
+        assertThat(leg("E").clientId).startsWith("SP").isNotEqualTo(original.clientId);
+        assertThat(leg("E").requestedSize).isEqualByComparingTo(remaining);
+        assertThat(leg("E").fallbackReason).isEqualTo("TERMINAL_EXIT_RESIDUAL");
+    }
+
+
+    @Test void canceledCloseDoesNotMisattributeAnExternalSettlementToTheStrategy() {
+        arm();
+        var agent = anActiveAgent();
+        agent.setMode(TradingAgentMode.SINGLE_SYMBOL);
+        agent.setStatus(TradingAgentStatus.RUNNING);
+        agent.setActiveOrderId(trade.getOrderId());
+        agent.setActiveContractSize(n("100"));
+        trade.setFeeUsdt(n("5"));
+        var now = java.time.Instant.now();
+        trade.setOpenedAt(now.minusSeconds(120 * 60L));
+        var feed = new com.example.quant.realtime.state.InMemoryMarketStateStore();
+        var rest = mock(com.example.quant.crypto.OkxRestClient.class);
+        var agents = mock(TradingAgentRepository.class);
+        var runs = mock(AgentRunRepository.class);
+        var protection = mock(SingleSymbolProtectionService.class);
+        var engine = new SingleSymbolRealtimeTradingEngine(agents, runs, feed, exchange, symbol -> rules,
+                () -> OkxPositionMode.NET, mock(com.example.quant.account.PositionSnapshotService.class),
+                rest, null, null, json, null);
+        var mode = com.example.quant.config.TradingMode.DEMO;
+        engine.configureSystemExit(repository, new com.example.quant.config.TradingProperties(mode, true, 60, false));
+        engine.configureLedger(records);
+        engine.configureProtection(protection, null, null);
+        when(rest.tradingMode()).thenReturn(mode);
+        when(agents.findById(agent.getId())).thenReturn(Optional.of(agent));
+        when(runs.save(any())).thenAnswer(call -> call.getArgument(0));
+        when(records.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(agent.getId(), "OPEN"))
+                .thenReturn(Optional.of(trade));
+        when(protection.retire(agent, SYMBOL)).thenAnswer(call -> retire());
+        long opened = trade.getOpenedAt().toEpochMilli();
+        exchange.regular.put("entry", entry.put("ordId", "entry").put("side", "buy")
+                .put("cTime", opened).put("fillTime", opened));
+        when(rest.privateGet(startsWith("/api/v5/account/positions-history"))).thenReturn(exchange.wrap(Map.of(
+                "instId", SYMBOL, "posSide", "long", "mgnMode", "isolated", "type", "2", "closeTotalPos", "100",
+                "closeAvgPx", "100.1", "realizedPnl", "1", "fee", "-5", "cTime", opened, "uTime", now.toEpochMilli())));
+        feed.accept(new com.example.quant.realtime.event.MarketEvent.TickEvent(
+                SYMBOL, n("99.2"), n("99.2"), n("99.2"), BigDecimal.ONE, now, now));
+        engine.evaluateActivePositionExit(agent, trade, SYMBOL, now);
+        assertThat(agent.getLastSummary()).contains("超时");
+        exchange.live("E").put("state", "canceled");
+        // Flat immediately after a manual close: no interim open-position evaluation to clear the mark.
+        assertThat(engine.processAgent(agent.getId(), false)).isNull();
+        assertThat(leg("E").terminal).isTrue();
+        var closed = engine.processAgent(agent.getId(), false);
+        assertThat(closed.getDecision()).isEqualTo("PAUSED_EXTERNAL_CLOSE");
+        assertThat(agent.getStatus()).isEqualTo(TradingAgentStatus.PAUSED);
+        assertThat(agent.getLastSummary()).doesNotContain("超时").contains("手动");
+        assertThat(trade.getStatus()).isEqualTo("CLOSED");
     }
 }

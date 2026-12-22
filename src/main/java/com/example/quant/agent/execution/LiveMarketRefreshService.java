@@ -23,9 +23,19 @@ public class LiveMarketRefreshService {
     private final OrderBookLiquidityService orderBookLiquidityService;
     private final AgentProperties agentProperties;
 
+    private final java.time.Clock clock;
+
+    @org.springframework.beans.factory.annotation.Autowired
     public LiveMarketRefreshService(OkxRestClient okxRestClient, OkxMarketService okxMarketService,
                                     OrderBookLiquidityService orderBookLiquidityService,
                                     AgentProperties agentProperties) {
+        this(okxRestClient, okxMarketService, orderBookLiquidityService, agentProperties, java.time.Clock.systemUTC());
+    }
+
+    LiveMarketRefreshService(OkxRestClient okxRestClient, OkxMarketService okxMarketService,
+                             OrderBookLiquidityService orderBookLiquidityService,
+                             AgentProperties agentProperties, java.time.Clock clock) {
+        this.clock = clock;
         this.okxRestClient = okxRestClient;
         this.okxMarketService = okxMarketService;
         this.orderBookLiquidityService = orderBookLiquidityService;
@@ -33,11 +43,11 @@ public class LiveMarketRefreshService {
     }
 
     public LiveMarketRefreshResult refresh(ContractCandidate candidate) {
-        return refresh(candidate, Instant.now());
+        return refresh(candidate, clock.instant());
     }
 
     public LiveMarketRefreshResult refresh(ContractCandidate candidate, Instant jevDecisionTimestamp) {
-        Instant refreshedAt = Instant.now();
+        Instant refreshedAt = clock.instant();
         if (candidate == null || candidate.instId() == null || candidate.instId().isBlank()) {
             return LiveMarketRefreshResult.rejected(refreshedAt, "LIVE_REFRESH_CANDIDATE_INVALID");
         }
@@ -65,8 +75,12 @@ public class LiveMarketRefreshService {
             JsonNode fundingRoot = okxRestClient.publicGet("/api/v5/public/funding-rate?instId="
                     + OkxRestClient.encode(candidate.instId()), Duration.ofSeconds(4));
             JsonNode fundingData = fundingRoot.path("data");
-            BigDecimal funding = fundingData.isArray() && !fundingData.isEmpty()
-                    ? decimal(fundingData.get(0), "fundingRate") : null;
+            BigDecimal funding = null;
+            if (fundingData.isArray() && fundingData.size() == 1
+                    && candidate.instId().equals(fundingData.get(0).path("instId").asText(candidate.instId()))) {
+                try { funding = new BigDecimal(fundingData.get(0).path("fundingRate").asText("")); }
+                catch (NumberFormatException unknown) { /* not a reported zero */ }
+            }
             if (funding == null) {
                 return LiveMarketRefreshResult.rejected(refreshedAt, "LIVE_REFRESH_FUNDING_UNAVAILABLE");
             }
@@ -83,11 +97,16 @@ public class LiveMarketRefreshService {
             if (originalCandleTimestamp == null) {
                 return LiveMarketRefreshResult.rejected(refreshedAt, "LIVE_REFRESH_ORIGINAL_CANDLE_TIMESTAMP_UNAVAILABLE");
             }
-            if (latestCandleTimestamp.isAfter(originalCandleTimestamp)) {
+            if (!latestCandleTimestamp.equals(originalCandleTimestamp)) {
                 return LiveMarketRefreshResult.rejected(refreshedAt,
                         "LIVE_REFRESH_CANDLE_CHANGED_REANALYZE_REQUIRED");
             }
 
+            Instant now = clock.instant();
+            if (latestCandleTimestamp.plusSeconds(300).isAfter(now)
+                    || !latestCandleTimestamp.plusSeconds(600).isAfter(now)) {
+                return LiveMarketRefreshResult.rejected(refreshedAt, "LIVE_REFRESH_CANDLE_STALE_OR_UNCLOSED");
+            }
             List<String> reasons = new ArrayList<>();
             BigDecimal deviationPct = livePrice.subtract(candidate.entryPrice()).abs()
                     .multiply(BigDecimal.valueOf(100))

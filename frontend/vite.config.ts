@@ -14,6 +14,13 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 5173,
     proxy: {
+      ...(process.env.VITE_QUANT_PEER_BACKEND ? {
+        '/api/peer/quant': {
+          target: process.env.VITE_QUANT_PEER_BACKEND,
+          changeOrigin: true,
+          rewrite: (path: string) => path.replace(/^\/api\/peer\/quant/, '/api/quant'),
+        },
+      } : {}),
       '/api': {
         target: process.env.VITE_BACKEND_URL ?? 'http://127.0.0.1:8080',
         changeOrigin: true,

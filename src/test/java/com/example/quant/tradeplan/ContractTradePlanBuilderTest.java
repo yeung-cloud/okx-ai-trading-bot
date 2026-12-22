@@ -11,9 +11,7 @@ import com.example.quant.account.AccountSnapshotService;
 import com.example.quant.account.dto.AccountSummary;
 import com.example.quant.agent.plan.TradePlanRecordService;
 import com.example.quant.agent.selection.ContractSelectionDecision;
-import com.example.quant.ai.AiAnalysisService;
 import com.example.quant.config.AgentProperties;
-import com.example.quant.config.AiProperties;
 import com.example.quant.crypto.ContractAnalysisService;
 import com.example.quant.crypto.dto.ContractCandidate;
 import com.example.quant.crypto.dto.ContractFactorScore;
@@ -28,7 +26,6 @@ import com.example.quant.position.PositionSizingService;
 import com.example.quant.risk.RiskCheckResult;
 import com.example.quant.risk.RiskLevel;
 import com.example.quant.risk.RiskService;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -43,7 +40,6 @@ class ContractTradePlanBuilderTest {
         ContractCandidate sol = autoTradeCandidate("SOL-USDT-SWAP", 90);
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 candidateSnapshot(List.of(sol)),
-                new LimitOrderAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -65,7 +61,6 @@ class ContractTradePlanBuilderTest {
         TradePlanRecordService records = mock(TradePlanRecordService.class);
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 candidateSnapshot(List.of(sol, eth)),
-                new LimitOrderAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -86,7 +81,6 @@ class ContractTradePlanBuilderTest {
     void aiPrimarySelectionWithOppositeDirectionFailsClosedInsteadOfMirroringStopDistance() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 null,
-                new LimitOrderAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -118,10 +112,9 @@ class ContractTradePlanBuilderTest {
     }
 
     @Test
-    void aiPrimarySelectionWithSameDirectionKeepsExecutablePlanAndRecordsProvenance() {
+    void historyIsObservationOnlyWhileProgramKeepsExecutableLongAndProvenance() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 null,
-                new LimitOrderAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -141,7 +134,12 @@ class ContractTradePlanBuilderTest {
 
         TradePlan plan = builder.buildSelectedPlan(autoTradeCandidate(), selection);
 
-        assertThat(plan.action()).isEqualTo(TradePlanType.OPEN_LONG);
+        assertThat(plan.action()).isEqualTo(TradePlanType.WATCH);
+        assertThat(plan.suggestedMargin()).isZero();
+        assertThat(plan.riskList()).contains("RESEARCH_ONLY");
+        var automatic = builder.buildAutomaticPlan(autoTradeCandidate());
+        assertThat(automatic.action()).isEqualTo(TradePlanType.OPEN_LONG);
+        assertThat(automatic.reasonList()).noneMatch(r -> r.contains("AI选择") || r.contains("jevSelectedSide"));
         assertThat(plan.reasonList()).anyMatch(reason -> reason.contains("candidateOriginalSide=BULLISH"));
         assertThat(plan.reasonList()).anyMatch(reason -> reason.contains("jevSelectedSide=BULLISH"));
         assertThat(plan.reasonList()).anyMatch(reason -> reason.contains("directionReanalysisPerformed=false"));
@@ -149,9 +147,9 @@ class ContractTradePlanBuilderTest {
     }
 
     @Test
-    void aiPrimaryShortSelectionWithSameDirectionKeepsShortPlan() {
+    void ruleShortKeepsCorrectGeometryAndHistoryCannotPlaceAnOrder() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
-                null, new LimitOrderAiAnalysisService(), new FixedAccountSnapshotService(),
+                null, new FixedAccountSnapshotService(),
                 new PositionSizingService(), new LeverageDecisionService(), passingRiskService(),
                 new AgentProperties(), new NoopTradePlanRecordService());
         ContractSelectionDecision selection = new ContractSelectionDecision(
@@ -159,7 +157,10 @@ class ContractTradePlanBuilderTest {
                 ContractSelectionDecision.SelectionAction.TRADE, "BTC-USDT-SWAP", DirectionBias.BEARISH,
                 "MARKET", new BigDecimal("0.82"), List.of(), List.of("AI选择空头"), List.of(), "");
 
-        TradePlan plan = builder.buildSelectedPlan(shortCandidate(), selection);
+        TradePlan observation = builder.buildSelectedPlan(shortCandidate(), selection);
+        assertThat(observation.action()).isEqualTo(TradePlanType.WATCH);
+        assertThat(observation.suggestedMargin()).isZero();
+        TradePlan plan = builder.buildAutomaticPlan(shortCandidate());
 
         assertThat(plan.action()).isEqualTo(TradePlanType.OPEN_SHORT);
         assertThat(plan.directionBias()).isEqualTo(DirectionBias.BEARISH);
@@ -170,7 +171,7 @@ class ContractTradePlanBuilderTest {
     @Test
     void aiPrimaryLowScoreCandidateIsRejectedByFinalJavaHardGuard() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
-                null, new LimitOrderAiAnalysisService(), new FixedAccountSnapshotService(),
+                null, new FixedAccountSnapshotService(),
                 new PositionSizingService(), new LeverageDecisionService(),
                 new com.example.quant.risk.ContractRiskService(), new AgentProperties(),
                 new NoopTradePlanRecordService()
@@ -192,7 +193,7 @@ class ContractTradePlanBuilderTest {
     @Test
     void finalJavaHardGuardRejectsWideRebuiltStopAndHighNewsBeforeSizing() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
-                null, new LimitOrderAiAnalysisService(), new FixedAccountSnapshotService(),
+                null, new FixedAccountSnapshotService(),
                 new PositionSizingService(), new LeverageDecisionService(), passingRiskService(),
                 new AgentProperties(), new NoopTradePlanRecordService());
         ContractSelectionDecision selection = longSelection();
@@ -217,10 +218,28 @@ class ContractTradePlanBuilderTest {
     }
 
     @Test
+    void everyOrderPlanUsesRulePricesWithoutCallingAnyModel() {
+        var builder = new ContractTradePlanBuilder(null,
+                new FixedAccountSnapshotService(), new PositionSizingService(), new LeverageDecisionService(),
+                passingRiskService(), new AgentProperties(), new NoopTradePlanRecordService());
+        assertThat(ContractTradePlanBuilder.class.getDeclaredFields()).noneMatch(field ->
+                field.getType().getPackageName().equals("com.example.quant.ai"));
+        var candidate = autoTradeCandidate();
+        for (var plan : List.of(builder.buildAutomaticPlan(candidate), builder.buildPlan(candidate),
+                builder.buildAgentPlan(candidate, new ContractTradePlanBuilder.AgentPlanOverrides(3, 60)))) {
+            assertThat(plan.action()).isEqualTo(TradePlanType.OPEN_LONG);
+            assertThat(plan.entryPrice()).isEqualByComparingTo("100");
+            assertThat(plan.stopLossPrice()).isEqualByComparingTo("98");
+            assertThat(plan.takeProfitPrice()).isEqualByComparingTo("105");
+            assertThat(plan.suggestedLeverage()).isLessThanOrEqualTo(3);
+        }
+        assertThat(builder.buildNoRiskPlan(candidate).action()).isEqualTo(TradePlanType.WATCH);
+    }
+
+    @Test
     void ruleFallbackDoesNotCallAiAgain() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 null,
-                new FailingIfCalledAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -235,10 +254,9 @@ class ContractTradePlanBuilderTest {
     }
 
     @Test
-    void forcesMarketEntryForAutoTradeEvenWhenAiSuggestsLimit() {
+    void forcesMarketEntryForProgramAutoTrade() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 null,
-                new LimitOrderAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -254,10 +272,9 @@ class ContractTradePlanBuilderTest {
     }
 
     @Test
-    void aiCannotOverrideDeterministicDirectionPricesOrLeverage() {
+    void automaticAndManualPlansUseTheSameDirectionPricesAndLeverageCaps() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 null,
-                new ReverseOrderAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -268,6 +285,10 @@ class ContractTradePlanBuilderTest {
 
         TradePlan plan = builder.buildPlan(autoTradeCandidate());
 
+        TradePlan automatic = builder.buildAutomaticPlan(autoTradeCandidate());
+        assertThat(automatic.action()).isEqualTo(plan.action());
+        assertThat(automatic.suggestedLeverage()).isEqualTo(plan.suggestedLeverage());
+        assertThat(automatic.suggestedMargin()).isEqualByComparingTo(plan.suggestedMargin());
         assertThat(plan.action()).isEqualTo(TradePlanType.OPEN_LONG);
         assertThat(plan.directionBias()).isEqualTo(DirectionBias.BULLISH);
         assertThat(plan.entryPrice()).isEqualByComparingTo("100");
@@ -280,7 +301,6 @@ class ContractTradePlanBuilderTest {
     void invalidLongPriceGeometryProducesWatchInsteadOfMinimumRiskReward() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 null,
-                new LimitOrderAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -299,7 +319,7 @@ class ContractTradePlanBuilderTest {
     @Test
     void ruleRiskRejectionCannotContinueAsExecutablePlan() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
-                null, new LimitOrderAiAnalysisService(), new FixedAccountSnapshotService(),
+                null, new FixedAccountSnapshotService(),
                 new PositionSizingService(), new LeverageDecisionService(),
                 request -> RiskCheckResult.rejected("TEST_RISK_BLOCK", "hard risk rejected"),
                 new AgentProperties(), new NoopTradePlanRecordService()
@@ -314,7 +334,7 @@ class ContractTradePlanBuilderTest {
     @Test
     void unavailableAccountCannotUseFallbackEquityForExecutablePlan() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
-                null, new LimitOrderAiAnalysisService(), new UnavailableAccountSnapshotService(),
+                null, new UnavailableAccountSnapshotService(),
                 new PositionSizingService(), new LeverageDecisionService(), passingRiskService(),
                 new AgentProperties(), new NoopTradePlanRecordService()
         );
@@ -326,9 +346,27 @@ class ContractTradePlanBuilderTest {
     }
 
     @Test
+    void personalAgentCannotDeferAnExpiredStructureToTheBookCheck() {
+        var candidate = autoTradeCandidate();
+        var builder = new ContractTradePlanBuilder(null, new FixedAccountSnapshotService(),
+                new PositionSizingService(), new LeverageDecisionService(), passingRiskService(),
+                new AgentProperties(), new NoopTradePlanRecordService());
+        var refresh = mock(com.example.quant.agent.execution.LiveMarketRefreshService.class);
+        var execution = mock(PlanExecutionRisk.class);
+        builder.configureExecutionPreview(refresh, execution);
+        org.mockito.Mockito.when(refresh.refresh(candidate)).thenReturn(
+                com.example.quant.agent.execution.LiveMarketRefreshResult.rejected(Instant.now(), "LIVE_REFRESH_CANDLE_CHANGED"));
+        var plan = builder.buildAgentPlan(candidate, new ContractTradePlanBuilder.AgentPlanOverrides(3, 60));
+        verify(refresh).refresh(candidate);
+        org.mockito.Mockito.verifyNoInteractions(execution);
+        assertThat(plan.action()).isEqualTo(TradePlanType.WATCH);
+        assertThat(plan.riskList()).anyMatch(v -> v.contains("LIVE_REFRESH_CANDLE_CHANGED"));
+    }
+
+    @Test
     void staleRestCandidateCannotBecomeExecutablePlan() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
-                null, new LimitOrderAiAnalysisService(), new FixedAccountSnapshotService(),
+                null, new FixedAccountSnapshotService(),
                 new PositionSizingService(), new LeverageDecisionService(), new com.example.quant.risk.ContractRiskService(),
                 new AgentProperties(), new NoopTradePlanRecordService()
         );
@@ -340,9 +378,9 @@ class ContractTradePlanBuilderTest {
     }
 
     @Test
-    void aiPrimaryMarketSelectionDefersFreshnessToFinalOrderBookCheck() {
+    void historicalSelectionCannotBypassFreshnessOrTradeEligibility() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
-                null, new LimitOrderAiAnalysisService(), new FixedAccountSnapshotService(),
+                null, new FixedAccountSnapshotService(),
                 new PositionSizingService(), new LeverageDecisionService(), new com.example.quant.risk.ContractRiskService(),
                 new AgentProperties(), new NoopTradePlanRecordService()
         );
@@ -362,15 +400,18 @@ class ContractTradePlanBuilderTest {
         TradePlan plan = builder.buildSelectedPlan(
                 candidateWithCreatedAt(nonAutoTradeCandidate(), Instant.now().minusSeconds(30)), selection);
 
-        assertThat(plan.action()).isEqualTo(TradePlanType.OPEN_LONG);
-        assertThat(plan.orderType()).isEqualTo("MARKET");
+        assertThat(plan.action()).isEqualTo(TradePlanType.WATCH);
+        assertThat(plan.orderType()).isEqualTo("NO_ENTRY");
+        assertThat(plan.suggestedMargin()).isZero();
+        assertThat(plan.riskList()).contains("RESEARCH_ONLY");
+        assertThat(builder.buildAutomaticPlan(candidateWithCreatedAt(nonAutoTradeCandidate(),
+                Instant.now().minusSeconds(30))).action()).isEqualTo(TradePlanType.WATCH);
     }
 
     @Test
     void returnsWatchPlanWhenSmartEntryRequiresPullback() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 null,
-                new LimitOrderAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -392,7 +433,6 @@ class ContractTradePlanBuilderTest {
         CapturingTradePlanRecordService records = new CapturingTradePlanRecordService();
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 null,
-                new LimitOrderAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -420,7 +460,6 @@ class ContractTradePlanBuilderTest {
     void unknownNewsRiskIsRejectedByFinalJavaGate() {
         ContractTradePlanBuilder builder = new ContractTradePlanBuilder(
                 null,
-                new LimitOrderAiAnalysisService(),
                 new FixedAccountSnapshotService(),
                 new PositionSizingService(),
                 new LeverageDecisionService(),
@@ -517,7 +556,13 @@ class ContractTradePlanBuilderTest {
                 BigDecimal.valueOf(102), BigDecimal.valueOf(95), 3, new BigDecimal("2.5"),
                 BigDecimal.valueOf(2), BigDecimal.valueOf(200_000), BigDecimal.valueOf(200_000), BigDecimal.ONE,
                 DirectionBias.BEARISH, DirectionBias.BEARISH, RiskLevel.LOW, List.of("20m空头结构清晰"), List.of(),
-                Instant.now());
+                Instant.now(), ContractSignalType.TREND_SHORT, "AUTO_TRADE_ALLOWED", "MARKET",
+                BigDecimal.valueOf(-5), new BigDecimal("1.5"), BigDecimal.valueOf(2), BigDecimal.valueOf(92),
+                new ContractScoreBreakdown(92, 90, 90, 90, 90, 90, 90),
+                new ContractKlineAnalysis("DOWN", "DOWN", "DOWN", "BEARISH", "STRENGTHENING",
+                        BigDecimal.valueOf(38), BigDecimal.valueOf(24), "LOWER_HIGH_LOWER_LOW", "READY",
+                        BigDecimal.valueOf(1.5), new BigDecimal("1.5"), BigDecimal.ONE, true),
+                ContractNewsRiskAnalysis.low());
     }
 
     private static ContractCandidate autoTradeCandidate(ContractSignalType signalType,
@@ -710,76 +755,6 @@ class ContractTradePlanBuilderTest {
         );
     }
 
-    private static class LimitOrderAiAnalysisService extends AiAnalysisService {
-        private final ObjectMapper objectMapper = new ObjectMapper();
-
-        LimitOrderAiAnalysisService() {
-            super(new AiProperties(false, null, null, null, null, 0, 0, null, null, null), new ObjectMapper());
-        }
-
-        @Override
-        public JsonNode completeJson(String systemPrompt, String userPrompt) {
-            try {
-                return objectMapper.readTree("""
-                        {
-                          "action": "OPEN_LONG",
-                          "orderType": "LIMIT",
-                          "entryPrice": 100,
-                          "stopLossPrice": 98,
-                          "takeProfitPrice": 105,
-                          "leverage": 3,
-                          "confidence": 0.85,
-                          "reasonList": ["AI建议限价入场"],
-                          "riskList": ["限价可能部分成交"],
-                          "invalidCondition": "20m结构失效"
-                        }
-                        """);
-            } catch (Exception ex) {
-                throw new IllegalStateException(ex);
-            }
-        }
-    }
-
-    private static class ReverseOrderAiAnalysisService extends AiAnalysisService {
-        private final ObjectMapper objectMapper = new ObjectMapper();
-
-        ReverseOrderAiAnalysisService() {
-            super(new AiProperties(false, null, null, null, null, 0, 0, null, null, null), new ObjectMapper());
-        }
-
-        @Override
-        public JsonNode completeJson(String systemPrompt, String userPrompt) {
-            try {
-                return objectMapper.readTree("""
-                        {
-                          "action": "OPEN_SHORT",
-                          "orderType": "LIMIT",
-                          "entryPrice": 150,
-                          "stopLossPrice": 160,
-                          "takeProfitPrice": 10,
-                          "leverage": 100,
-                          "confidence": 0.99,
-                          "reasonList": ["AI反向建议"],
-                          "riskList": ["测试反向覆盖"]
-                        }
-                        """);
-            } catch (Exception ex) {
-                throw new IllegalStateException(ex);
-            }
-        }
-    }
-
-    private static class FailingIfCalledAiAnalysisService extends AiAnalysisService {
-        FailingIfCalledAiAnalysisService() {
-            super(new AiProperties(false, null, null, null, null, 0, 0, null, null, null), new ObjectMapper());
-        }
-
-        @Override
-        public JsonNode completeJson(String systemPrompt, String userPrompt) {
-            throw new AssertionError("rule fallback must not call AI");
-        }
-    }
-
     private static class FixedAccountSnapshotService extends AccountSnapshotService {
         FixedAccountSnapshotService() {
             super(null);
@@ -824,7 +799,8 @@ class ContractTradePlanBuilderTest {
 
     private static ContractAnalysisService candidateSnapshot(List<ContractCandidate> candidates) {
         ContractAnalysisService service = mock(ContractAnalysisService.class);
-        org.mockito.Mockito.when(service.candidates()).thenReturn(candidates);
+        org.mockito.Mockito.when(service.executionSnapshot()).thenReturn(
+                com.example.quant.crypto.LiveScanSnapshot.completed("scan", candidates, Map.of(), Instant.now(), Instant.now()));
         return service;
     }
 }

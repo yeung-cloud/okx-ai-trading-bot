@@ -1,6 +1,7 @@
 package com.example.quant.crypto;
 
 import com.example.quant.account.OkxAccountBindingService;
+import com.example.quant.account.OkxCredentialStore;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.config.OkxProperties;
 import com.example.quant.okxtrade.OkxApiRejectedException;
@@ -25,11 +26,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 @Component
 public class OkxRestClient {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.quant.latency.ExecutionPulse pulse;
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(8);
 
@@ -40,8 +49,39 @@ public class OkxRestClient {
     private final HttpClient httpClient;
     private TradingMode tradingMode = TradingMode.DISABLED;
     private OkxRestResilience resilience;
+    private final OkxQuotaIdentity quotaIdentity = new OkxQuotaIdentity();
     private volatile long okxTimeOffsetMillis;
     private volatile long okxTimeOffsetExpiresAtMillis;
+    private volatile long lastSignatureAt;
+    private volatile boolean clockVerified;
+    private volatile ExchangeClock marketClock;
+    record TimeRange(Instant earliest, Instant latest) {}
+    private record ExchangeClock(long server, long received, long receivedNanos, long roundTrip) {}
+
+    /** Passive bounds for deciding whether a closed-bar cache is still in the same exchange period. */
+    TimeRange marketTimeWindow() {
+        var sample = marketClock;
+        if (!clockVerified || sample == null || !publicMarketAllowed()) return null;
+        long age = System.nanoTime() - sample.receivedNanos();
+        if (age < 0 || age >= TimeUnit.SECONDS.toNanos(60)) return null;
+        long ms = TimeUnit.NANOSECONDS.toMillis(age);
+        if (Math.abs(System.currentTimeMillis() - sample.received() - ms) > 10) return null;
+        Instant earliest = Instant.ofEpochMilli(sample.server()).plusMillis(ms);
+        // Include the entire measured round trip plus a guard for timestamp granularity and drift.
+        return new TimeRange(earliest.minusMillis(25), earliest.plusMillis(sample.roundTrip() + 25));
+    }
+
+    private static boolean publicMarketAllowed() {
+        return !"DEMO".equalsIgnoreCase(System.getProperty("MARKET_DATA_MODE",
+                System.getenv().getOrDefault("MARKET_DATA_MODE", "PUBLIC")));
+    }
+    private final AtomicReference<CompletableFuture<Long>> clockRead = new AtomicReference<>();
+    private final ThreadPoolExecutor clockWorker = new ThreadPoolExecutor(0, 1, 60, TimeUnit.SECONDS,
+            new SynchronousQueue<>(), work -> {
+                var thread = new Thread(null, work, "okx-public-clock", 0, false);
+                thread.setDaemon(true);
+                return thread;
+            });
 
     @Autowired
     public OkxRestClient(OkxProperties okxProperties, OkxAccountBindingService bindingService,
@@ -150,8 +190,7 @@ public class OkxRestClient {
         if (httpClient == null || okxProperties == null) {
             return publicGetWithoutHttpClient(requestPath);
         }
-        String marketMode = System.getProperty("MARKET_DATA_MODE", System.getenv().getOrDefault("MARKET_DATA_MODE", "PUBLIC"));
-        if ("DEMO".equalsIgnoreCase(marketMode)) {
+        if (!publicMarketAllowed()) {
             throw new IllegalStateException("MARKET_DATA_MODE=DEMO is unavailable for OKX public REST market data; refusing silent PUBLIC fallback");
         }
         Duration effectiveTimeout = timeout == null || timeout.isZero() || timeout.isNegative()
@@ -188,18 +227,21 @@ public class OkxRestClient {
                 .header("OK-ACCESS-TIMESTAMP", timestamp)
                 .header("OK-ACCESS-PASSPHRASE", credentials.passphrase());
         applyTradingMode(builder);
-        return send(builder.build());
+        var result = send(builder.build());
+        if ("/api/v5/account/config".equals(requestPath))
+            quotaIdentity.observe(tradingMode,credentials.apiKey(),result);
+        return result;
     }
 
     public JsonNode privatePost(String requestPath, Map<String, String> payload) {
-        return privatePostJson(requestPath, payload);
+        return privatePost(requestPath, payload, null);
     }
 
     public JsonNode privatePost(String requestPath, Object payload) {
-        return privatePostJson(requestPath, payload);
+        return privatePost(requestPath, payload, null);
     }
 
-    private JsonNode privatePostJson(String requestPath, Object payload) {
+    public JsonNode privatePost(String requestPath, Object payload, Runnable beforeSend) {
         OkxAccountBindingService.OkxCredentials credentials;
         try {
             credentials = credentials().orElseThrow(() -> new IllegalStateException("OKX account is not bound"));
@@ -218,10 +260,39 @@ public class OkxRestClient {
                     .header("OK-ACCESS-TIMESTAMP", timestamp)
                     .header("OK-ACCESS-PASSPHRASE", credentials.passphrase());
             applyTradingMode(builder);
-            return send(builder.build());
+            // Take identity from the exact immutable body being signed, not a mutable caller map.
+            var singleOrder = "/api/v5/trade/order".equals(requestPath) ? objectMapper.readTree(body) : null;
+            boolean increase = singleOrder != null && !singleOrder.path("reduceOnly").asBoolean(false)
+                    || "/api/v5/account/set-leverage".equals(requestPath);
+            Runnable check = increase ? currentBindingCheck(credentials, beforeSend) : beforeSend;
+            return send(builder.build(), check, singleOrder);
         } catch (JsonProcessingException ex) {
             throw new IllegalStateException("OKX request failed: " + ex.getMessage(), ex);
         }
+    }
+
+    /** The owner lock pins the binding. Revalidate time-sensitive entry facts after the last credential read. */
+    @FunctionalInterface
+    public interface FinalEntryCheck extends Runnable {}
+
+    private Runnable currentBindingCheck(OkxAccountBindingService.OkxCredentials signed, Runnable check) {
+        String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
+        if (OkxCredentialStore.SYSTEM_USER.equals(owner) && !AuthUserContext.requiresBoundOkxAccount()) return check;
+        return () -> {
+            if (check != null && !(check instanceof FinalEntryCheck)) check.run();
+            // A signed request can be queued behind an exchange limiter. Never send an entry for
+            // a binding the operator has removed or replaced in the meantime.
+            try {
+                if (AuthUserContext.currentUsername().filter(owner::equals).isEmpty()
+                        || bindingService.readOnlyCredentials().filter(signed::equals).isEmpty())
+                    throw new OrderNotSubmittedException("ENTRY_BINDING_CHANGED", null);
+            } catch (OrderNotSubmittedException rejected) {
+                throw rejected;
+            } catch (RuntimeException unavailable) {
+                throw new OrderNotSubmittedException("ENTRY_BINDING_UNVERIFIED", unavailable);
+            }
+            if (check instanceof FinalEntryCheck) check.run();
+        };
     }
 
     public static String encode(String value) {
@@ -229,7 +300,10 @@ public class OkxRestClient {
     }
 
     private Optional<OkxAccountBindingService.OkxCredentials> credentials() {
-        if (AuthUserContext.requiresBoundOkxAccount()) return bindingService.readOnlyCredentials();
+        // A personal account that was just unbound must never inherit the system's exchange keys.
+        if (AuthUserContext.requiresBoundOkxAccount()
+                || AuthUserContext.currentUsername().filter(owner -> !OkxCredentialStore.SYSTEM_USER.equals(owner)).isPresent())
+            return bindingService.readOnlyCredentials();
         Optional<OkxAccountBindingService.OkxCredentials> bound = bindingService.credentials();
         if (bound.isPresent()) {
             return bound;
@@ -263,53 +337,163 @@ public class OkxRestClient {
     }
 
     private String okxTimestamp() {
-        long localNowMillis = System.currentTimeMillis();
-        long okxNowMillis = localNowMillis + okxTimeOffsetMillis(localNowMillis);
-        return DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(okxNowMillis));
+        lastSignatureAt = System.currentTimeMillis();
+        long offset = okxTimeOffsetMillis();
+        // Cold reads can take more than one round trip. Sign after they finish.
+        return DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(System.currentTimeMillis() + offset));
     }
 
-    private long okxTimeOffsetMillis(long localNowMillis) {
-        if (localNowMillis < okxTimeOffsetExpiresAtMillis) {
-            return okxTimeOffsetMillis;
-        }
-        synchronized (this) {
-            long refreshedLocalNowMillis = System.currentTimeMillis();
-            if (refreshedLocalNowMillis < okxTimeOffsetExpiresAtMillis) {
-                return okxTimeOffsetMillis;
+    private long okxTimeOffsetMillis() {
+        while (System.currentTimeMillis() >= okxTimeOffsetExpiresAtMillis) {
+            var active = clockRead.get();
+            if (active != null) {
+                long start = System.nanoTime();
+                try { return active.join(); }
+                finally { com.example.quant.latency.ExecutionSpan.stage("clock_wait", System.nanoTime() - start); }
             }
-            try {
-                JsonNode data = publicGet("/api/v5/public/time").path("data");
-                if (data.isArray() && !data.isEmpty()) {
-                    long okxServerMillis = Long.parseLong(data.get(0).path("ts").asText());
-                    long receivedLocalMillis = System.currentTimeMillis();
-                    okxTimeOffsetMillis = okxServerMillis - receivedLocalMillis;
-                    okxTimeOffsetExpiresAtMillis = receivedLocalMillis + 60_000L;
-                }
-            } catch (Exception ex) {
-                okxTimeOffsetMillis = 0L;
-                okxTimeOffsetExpiresAtMillis = refreshedLocalNowMillis + 10_000L;
+            var request = new CompletableFuture<Long>();
+            if (clockRead.compareAndSet(null, request)) {
+                updateClock(request, false);
+                return request.join();
             }
-            return okxTimeOffsetMillis;
         }
+        return okxTimeOffsetMillis;
+    }
+
+    // Only refresh an already verified, recently used sender. Never cause network traffic at startup
+    // or block the scheduling thread behind a public REST limiter.
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 5_000L)
+    void refreshClock() {
+        long now = System.currentTimeMillis();
+        long remaining = okxTimeOffsetExpiresAtMillis - now;
+        if (!clockVerified || remaining <= 0 || remaining > 15_000L || lastSignatureAt < now - 60_000L) return;
+        var request = new CompletableFuture<Long>();
+        if (!clockRead.compareAndSet(null, request)) return;
+        try {
+            clockWorker.execute(() -> updateClock(request, true));
+        } catch (RejectedExecutionException unavailable) {
+            request.completeExceptionally(unavailable);
+            clockRead.compareAndSet(request, null);
+        }
+    }
+
+    private void updateClock(CompletableFuture<Long> request, boolean proactive) {
+        long start = System.currentTimeMillis();
+        try {
+            long remaining = okxTimeOffsetExpiresAtMillis - start;
+            if (remaining > (proactive ? 15_000L : 0L)) return;
+            long timingStart = System.nanoTime();
+            JsonNode data = publicGet("/api/v5/public/time").path("data");
+            long server = data.isArray() && data.size() == 1 ? data.get(0).path("ts").asLong(0L) : 0L;
+            if (server <= 0) throw new IllegalStateException("INVALID_EXCHANGE_CLOCK");
+            long received = System.currentTimeMillis();
+            long receivedNanos = System.nanoTime();
+            long elapsed = (receivedNanos - timingStart) / 1_000_000L;
+            boolean consistent = Math.abs(received - start - elapsed) < 10;
+            marketClock = consistent ? new ExchangeClock(server, received, receivedNanos, elapsed) : null;
+            if (pulse != null && consistent) {
+                pulse.clock(server - received + elapsed / 2, (elapsed + 1) / 2 + 1, Instant.ofEpochMilli(received));
+            }
+            okxTimeOffsetMillis = server - received;
+            okxTimeOffsetExpiresAtMillis = received + 60_000L;
+            clockVerified = true;
+        } catch (RuntimeException unavailable) {
+            // A failed early refresh cannot discard a currently valid offset or extend its lifetime.
+            clockVerified = false;
+            if (System.currentTimeMillis() >= okxTimeOffsetExpiresAtMillis) {
+                okxTimeOffsetMillis = 0;
+                okxTimeOffsetExpiresAtMillis = start + 10_000L;
+            }
+            if (pulse != null) pulse.count("clock_unavailable");
+        } finally {
+            request.complete(okxTimeOffsetMillis);
+            clockRead.compareAndSet(request, null);
+        }
+    }
+
+    @jakarta.annotation.PreDestroy
+    void stopClock() {
+        clockWorker.shutdown();
     }
 
     private JsonNode send(HttpRequest request) {
+        return send(request, null, null);
+    }
+
+    private JsonNode send(HttpRequest request, Runnable beforeSend, JsonNode singleOrder) {
         OkxRestResilience activeResilience = this.resilience;
         if (activeResilience != null && request != null && request.uri() != null) {
             String path = request.uri().getPath();
             String method = request.method();
-            return activeResilience.execute(path, method, () -> sendOnce(request));
+            var attempt = new java.util.function.Supplier<JsonNode>() {
+                private long limitedAt;
+                private boolean invoked;
+
+                @Override public JsonNode get() {
+                    invoked = true;
+                    boolean retry = limitedAt != 0;
+                    if (retry) com.example.quant.latency.ExecutionSpan.stage("rate_limit_wait",System.nanoTime()-limitedAt);
+                    limitedAt = 0;
+                    try { return sendOnce(request, beforeSend, singleOrder, retry); }
+                    catch (OkxApiRejectedException.RateLimit rejected) {
+                        limitedAt = System.nanoTime();
+                        if (pulse != null) pulse.count("exchange_limited");
+                        throw rejected;
+                    }
+                }
+            };
+            try {
+                if (OkxRestResilience.scopedEndpoint(path,method)) {
+                    String quota = quotaIdentity.quota(tradingMode,request.headers().firstValue("OK-ACCESS-KEY").orElse(null));
+                    return activeResilience.executeForAccount(path,method,quota,attempt);
+                }
+                return activeResilience.execute(path,method,attempt);
+            } catch (io.github.resilience4j.ratelimiter.RequestNotPermitted denied) {
+                if ("POST".equals(method) && !attempt.invoked)
+                    throw new OrderNotSubmittedException("LOCAL_RATE_LIMIT",denied);
+                throw denied;
+            } catch (io.github.resilience4j.circuitbreaker.CallNotPermittedException denied) {
+                if ("POST".equals(method) && !attempt.invoked)
+                    throw new OrderNotSubmittedException("LOCAL_CIRCUIT_OPEN",denied);
+                throw denied;
+            }
         }
-        return sendOnce(request);
+        return sendOnce(request, beforeSend, singleOrder, false);
     }
 
-    private JsonNode sendOnce(HttpRequest request) {
+    private JsonNode sendOnce(HttpRequest request, Runnable beforeSend, JsonNode singleOrder, boolean rateRetry) {
+        // Run inside the limiter/retry supplier. A stale signal must never reach the transport.
+        if ("GET".equals(request.method())) request = OkxEntryRead.restrict(request);
+        if (beforeSend != null) beforeSend.run();
+        if (singleOrder != null || "/api/v5/trade/close-position".equals(request.uri().getPath()))
+            com.example.quant.latency.ExecutionSpan.submitted(rateRetry);
         try {
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            long started = System.nanoTime();
+            HttpResponse<String> response;
+            try {
+                response = httpClient.send(request,HttpResponse.BodyHandlers.ofString());
+            } catch (java.net.http.HttpTimeoutException timeout) {
+                if (pulse != null) pulse.count("api_timeout");
+                throw timeout;
+            } finally {
+                long finished = System.nanoTime();
+                com.example.quant.latency.ExecutionSpan.api(started, finished);
+                if (pulse != null) pulse.measure("api_request", finished - started);
+            }
+            JsonNode root = null;
+            if (singleOrder != null) {
+                try {
+                    root = objectMapper.readTree(response.body());
+                } catch (JsonProcessingException malformed) {
+                    throw new IllegalStateException("UNREADABLE_ORDER_RECEIPT HTTP " + response.statusCode());
+                }
+                com.example.quant.okxtrade.OrderEvidence.requireConsistentIdentity(root,
+                        singleOrder.path("clOrdId").asText(""), singleOrder.path("instId").asText(""));
+            }
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 throw httpFailure(response.statusCode(), response.body());
             }
-            JsonNode root = objectMapper.readTree(response.body());
+            if (root == null) root = objectMapper.readTree(response.body());
             String code = root.path("code").asText("0");
             if (!"0".equals(code)) {
                 throw OkxApiRejectedException.fromResponse(root, okxErrorDetail(root));
@@ -352,7 +536,8 @@ public class OkxRestClient {
             JsonNode root = objectMapper.readTree(body);
             String message = prefix + ": " + okxErrorDetail(root);
             var failure = OkxApiRejectedException.fromResponse(root, message);
-            if (failure instanceof OkxApiRejectedException.DuplicateClientOrderIdException) return failure;
+            if (failure instanceof OkxApiRejectedException.DuplicateClientOrderIdException
+                    || status == 429 && failure instanceof OkxApiRejectedException.RateLimit) return failure;
             return new IllegalStateException(message);
         } catch (Exception ignored) {
             return new IllegalStateException(prefix + ": " + compact(body));

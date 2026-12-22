@@ -54,7 +54,21 @@ class LiveMarketRefreshServiceTest {
         assertThat(result.candidate()).isNull();
     }
 
+    @Test
+    void olderFeedOrMissingFundingDoNotAuthorizeSamePriceEntries() {
+        var old = service(ANALYSIS_CANDLE.minusSeconds(300)).refresh(candidate());
+        assertThat(old.passed()).isFalse();
+        assertThat(old.reasons()).contains("LIVE_REFRESH_CANDLE_CHANGED_REANALYZE_REQUIRED");
+        var missing = service(ANALYSIS_CANDLE, "").refresh(candidate());
+        assertThat(missing.passed()).isFalse();
+        assertThat(missing.reasons()).contains("LIVE_REFRESH_FUNDING_UNAVAILABLE");
+    }
+
     private static LiveMarketRefreshService service(Instant latestCandle) {
+        return service(latestCandle, "0.0002");
+    }
+
+    private static LiveMarketRefreshService service(Instant latestCandle, String funding) {
         ObjectMapper mapper = new ObjectMapper();
         OkxRestClient rest = new OkxRestClient() {
             @Override
@@ -63,7 +77,7 @@ class LiveMarketRefreshServiceTest {
                     if (path.contains("market/ticker")) {
                         return mapper.readTree("{\"data\":[{\"last\":\"100.1\",\"markPx\":\"100.1\"}]}");
                     }
-                    return mapper.readTree("{\"data\":[{\"fundingRate\":\"0.0002\"}]}");
+                    return mapper.valueToTree(java.util.Map.of("data", List.of(java.util.Map.of("fundingRate", funding))));
                 } catch (Exception ex) {
                     throw new IllegalStateException(ex);
                 }
@@ -84,7 +98,8 @@ class LiveMarketRefreshServiceTest {
                         new BigDecimal("100000"), BigDecimal.ONE, true, "", Instant.now());
             }
         };
-        return new LiveMarketRefreshService(rest, market, book, new AgentProperties());
+        return new LiveMarketRefreshService(rest, market, book, new AgentProperties(),
+                java.time.Clock.fixed(ANALYSIS_CANDLE.plusSeconds(350), java.time.ZoneOffset.UTC));
     }
 
     private static ContractCandidate candidate() {

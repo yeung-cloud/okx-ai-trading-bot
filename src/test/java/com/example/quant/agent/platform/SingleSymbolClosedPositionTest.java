@@ -25,7 +25,7 @@ class SingleSymbolClosedPositionTest {
         var mapper = new ObjectMapper();
         var engine = new SingleSymbolRealtimeTradingEngine(agents, null, null, orders, null, null,
                 positions, rest, null, null, mapper, new ExitPolicyResolver());
-        engine.configureAiAndLedger(null, trades);
+        engine.configureLedger(trades);
         var agent = new TradingAgentEntity();
         agent.setId(12L);
         agent.setUserName("owner");

@@ -13,11 +13,13 @@ class LedgerPnlServiceTest {
     void calculatesNetFromFillPnlAndFillFeesPlusFundingOnly() {
         TradeFillRepository fills = mock(TradeFillRepository.class);
         TradeFillEntity fill = new TradeFillEntity();
+        fill.setUserName("alice");
         fill.setPendingOrderId("pending-1");
         fill.setInstId("BTC-USDT-SWAP");
         fill.setFillPnl(new BigDecimal("10"));
         fill.setFee(new BigDecimal("-0.20"));
-        when(fills.findByUserNameAndExchangeMode("alice", "UNKNOWN")).thenReturn(List.of(fill));
+        when(fills.findByUserNameAndExchangeMode("alice", "UNKNOWN")).thenReturn(List.of(fill, new TradeFillEntity()));
+        org.assertj.core.api.Assertions.assertThat(FillAttribution.forOwner(fills,"alice","UNKNOWN")).containsExactly(fill);
         AccountBillRepository bills = mock(AccountBillRepository.class);
         AccountBillEntity funding = bill("FUNDING", "BTC-USDT-SWAP", "-1.20", "0");
         AccountBillEntity externalFunding = bill("FUNDING", "ETH-USDT-SWAP", "-9", "0");
@@ -38,6 +40,7 @@ class LedgerPnlServiceTest {
     void excludesUntraceableFillsAndTheirInstrumentFunding() {
         TradeFillRepository fills = mock(TradeFillRepository.class);
         TradeFillEntity external = new TradeFillEntity();
+        external.setUserName("alice");
         external.setInstId("ETH-USDT-SWAP");
         external.setFillPnl(new BigDecimal("100"));
         external.setFee(new BigDecimal("-1"));

@@ -713,13 +713,17 @@ class OrderConfirmServiceTest {
                 plan.id(), id, plan.instId(), new BigDecimal("22.5"), new BigDecimal("50"));
         PendingOrder order = pendingOrders.createAutoPendingOrder(MarketType.OKX_SWAP, plan, id,
                 new BigDecimal("22.5"), reservation.reservationId(), allocation("22.5"), "AUTOacklost");
-        OkxOrderGateway gateway = mock(OkxOrderGateway.class);
+        var gateway = mock(OkxOrderGateway.class);
+        when(gateway.setEntryLeverage(any(), org.mockito.ArgumentMatchers.anyString()))
+                .thenAnswer(c -> com.example.quant.okxtrade.OkxTestReceipts.leverage(c.getArgument(0)));
         when(gateway.placeOrder(any())).thenThrow(new IllegalStateException("OKX request timed out"));
         ObjectNode empty = new ObjectMapper().createObjectNode();
         empty.putArray("data");
-        ObjectNode found = new ObjectMapper().createObjectNode();
+        ObjectNode found = new ObjectMapper().createObjectNode().put("code","0");
         found.putArray("data").addObject().put("instId", order.instId()).put("clOrdId", order.clientOrderId())
-                .put("ordId", "original-1").put("state", "live").put("accFillSz", "0");
+                .put("ordId", "original-1").put("state", "live").put("accFillSz", "0")
+                .put("side","buy").put("posSide","long").put("tdMode","cross")
+                .put("ordType","limit").put("sz","0.450").put("px","100").put("reduceOnly",false);
         when(gateway.queryOrder(Map.of("instId", order.instId(), "clOrdId", order.clientOrderId())))
                 .thenReturn(empty)
                 .thenAnswer(call -> {
@@ -762,20 +766,22 @@ class OrderConfirmServiceTest {
                 plan.id(), id, plan.instId(), new BigDecimal("22.5"), new BigDecimal("50"));
         PendingOrder order = pendingOrders.createAutoPendingOrder(MarketType.OKX_SWAP, plan, id,
                 new BigDecimal("22.5"), reservation.reservationId(), allocation("22.5"), "AUTOduplicate");
-        OkxOrderGateway gateway = mock(OkxOrderGateway.class);
+        var gateway = mock(OkxOrderGateway.class);
+        when(gateway.setEntryLeverage(any(), org.mockito.ArgumentMatchers.anyString()))
+                .thenAnswer(c -> com.example.quant.okxtrade.OkxTestReceipts.leverage(c.getArgument(0)));
         ObjectMapper json = new ObjectMapper();
         ObjectNode response = json.createObjectNode().put("code", code);
         if (!"51016".equals(code)) {
             response.putArray("data").addObject().put("sCode", "51016").put("sMsg", "Client order ID already exists");
         }
         when(gateway.placeOrder(any())).thenReturn(response);
-        ObjectNode original = json.createObjectNode();
+        ObjectNode original = json.createObjectNode().put("code","0");
         var rows = original.putArray("data");
         if (!"missing".equals(lookup)) {
             rows.addObject().put("instId", "BTC-USDT-SWAP").put("clOrdId", "AUTOduplicate")
                     .put("ordId", "original-1").put("state", "live").put("accFillSz", "0")
                     .put("side", "conflict".equals(lookup) ? "sell" : "buy").put("posSide", "long")
-                    .put("tdMode", "cross").put("ordType", "limit").put("sz", "0.450").put("px", "100.0");
+                    .put("tdMode", "cross").put("ordType", "limit").put("sz", "0.450").put("px", "100.0").put("reduceOnly",false);
         }
         when(gateway.queryOrder(Map.of("instId", order.instId(), "clOrdId", order.clientOrderId())))
                 .thenReturn(original);
@@ -927,10 +933,13 @@ class OrderConfirmServiceTest {
 
     private static class SuccessfulGateway implements OkxOrderGateway {
         @Override
+        public JsonNode setLeverage(Map<String, String> payload) {
+            return com.example.quant.okxtrade.OkxTestReceipts.leverage(payload);
+        }
+
+        @Override
         public JsonNode placeOrder(Map<String, Object> payload) {
-            ObjectNode root = new ObjectMapper().createObjectNode();
-            root.putArray("data").addObject().put("ordId", "okx-order-1");
-            return root;
+            return com.example.quant.okxtrade.OkxTestReceipts.accepted(payload, "okx-order-1");
         }
     }
 
@@ -952,7 +961,7 @@ class OrderConfirmServiceTest {
         @Override
         public JsonNode setLeverage(Map<String, String> payload) {
             this.leveragePayload = payload;
-            return null;
+            return super.setLeverage(payload);
         }
     }
 
@@ -1074,6 +1083,64 @@ class OrderConfirmServiceTest {
             return new RiskCheckResult(true, RiskLevel.LOW, null, null, java.util.List.of(), null,
                     request.leverage(), BigDecimal.valueOf(100), Instant.now());
         }
+    }
+
+    @Test void failedPreWireStateWriteCannotConsumeTheDailyCount() {
+        var clock = Clock.fixed(Instant.parse("2026-06-14T00:00:00Z"),ZoneOffset.UTC);
+        var pending = new PendingOrderService(120,clock);
+        var order = pending.createPendingOrder(MarketType.OKX_SWAP,PendingOrderServiceTest.samplePlan());
+        var gateway = new CountingGateway();
+        var service = new OrderConfirmService(pending,new ContractRiskService(),testAdapter(gateway),clock);
+        var daily = mock(DailyRiskService.class);
+        when(daily.claimEntry(anyString(),anyString(),any(),any())).thenReturn(new DailyRiskService.Decision(true,"OK"));
+        service.configureDailyRisk(daily);
+        order.onChange(() -> {
+            if (order.status()==OrderStatus.CONFIRMED) throw new IllegalStateException("INTERRUPTED_CONFIRMATION");
+        });
+        assertThatThrownBy(() -> service.confirm(order.id(),BigDecimal.TEN,ContractRiskRequest.safeDefaults()))
+                .hasMessageContaining("INTERRUPTED_CONFIRMATION");
+        assertThat(gateway.placeOrderCalls).isZero();
+        verify(daily).releaseDefinitiveFailure(anyString(),eq(order.id().toString()),eq(clock.instant()));
+    }
+
+    @Test void balanceDeltaBeforeTheOwnerLockCannotBeForgottenByTheWireCheck() {
+        var clock = Clock.fixed(Instant.parse("2026-06-14T00:00:00Z"),ZoneOffset.UTC);
+        var pending = new PendingOrderService(120,clock);
+        var order = pending.createPendingOrder(MarketType.OKX_SWAP,PendingOrderServiceTest.samplePlan());
+        var gateway = new CountingGateway();
+        var service = new OrderConfirmService(pending,new ContractRiskService(),testAdapter(gateway),clock);
+        var pulse = new com.example.quant.latency.ExecutionPulse();
+        var lock = mock(com.example.quant.agent.platform.SingleSymbolAccountLock.class);
+        when(lock.run(any(),any())).thenAnswer(i -> {
+            pulse.account((String)i.getArgument(0),null,"BALANCE",null,clock.instant());
+            return i.getArgument(1,java.util.function.Supplier.class).get();
+        });
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"accountLock",lock);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"pulse",pulse);
+        assertThatThrownBy(() -> service.confirm(order.id(),BigDecimal.TEN,ContractRiskRequest.safeDefaults()))
+                .isInstanceOf(com.example.quant.okxtrade.OrderNotSubmittedException.class)
+                .hasMessage("ENTRY_ACCOUNT_CHANGED");
+        assertThat(order.status()).isEqualTo(OrderStatus.REJECTED);
+        assertThat(gateway.placeOrderCalls).isZero();
+    }
+
+    @Test void aDifferentBindingCannotUseAReadyRiskDecisionFromThePreviousAccount() {
+        var clock = Clock.fixed(Instant.parse("2026-06-14T00:00:00Z"),ZoneOffset.UTC);
+        var pending = new PendingOrderService(120,clock);
+        var order = pending.createPendingOrder(MarketType.OKX_SWAP,PendingOrderServiceTest.samplePlan());
+        var gateway = new CountingGateway();
+        var service = new OrderConfirmService(pending,new ContractRiskService(),testAdapter(gateway),clock);
+        var lock = mock(com.example.quant.agent.platform.SingleSymbolAccountLock.class);
+        when(lock.run(any(),any())).thenAnswer(i -> i.getArgument(1,java.util.function.Supplier.class).get());
+        var bindings = mock(com.example.quant.account.JpaOkxCredentialRepository.class);
+        when(bindings.activeBindingIds(anyString())).thenReturn(java.util.List.of(4L),java.util.List.of(7L));
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"accountLock",lock);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"bindingVersions",bindings);
+        assertThatThrownBy(() -> service.confirm(order.id(),BigDecimal.TEN,ContractRiskRequest.safeDefaults()))
+                .isInstanceOf(com.example.quant.okxtrade.OrderNotSubmittedException.class)
+                .hasMessage("ENTRY_BINDING_CHANGED");
+        assertThat(order.status()).isEqualTo(OrderStatus.REJECTED);
+        assertThat(gateway.placeOrderCalls).isZero();
     }
 
     @Test

@@ -33,8 +33,11 @@ public class PositionSnapshotService {
     }
 
     public List<PositionSummary> positions() {
+        // A bound trading/recovery task must distinguish an unverified snapshot from flat.
+        // Preserve unbound, read-only dashboard behavior when no credentials are available.
+        if (AuthUserContext.requiresBoundOkxAccount()) return verifiedPositions();
         try {
-            return readPositions(false);
+            return readPositions(trading != null && trading.mode().writesEnabled());
         } catch (IllegalStateException ex) {
             if (okxRestClient.hasCredentials()) throw ex;
             return List.of();

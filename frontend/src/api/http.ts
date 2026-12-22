@@ -1,10 +1,9 @@
 import { clearAuthSession, getAuthToken } from './auth';
 
-function defaultApiBaseUrl() {
-  return '/api/quant';
-}
+import { assertSession } from './terminalSession';
+import { apiBase, expectedHeaders, rememberEnvironment } from './terminal';
 
-export const apiBaseUrl = import.meta.env.VITE_QUANT_API_URL?.trim() || defaultApiBaseUrl();
+export const apiBaseUrl = apiBase;
 
 export type JsonRecord = Record<string, unknown>;
 
@@ -15,14 +14,17 @@ export async function quantFetch<T = unknown>(
   const token = getAuthToken();
   const response = await fetch(`${apiBaseUrl}${path}`, {
     ...options,
+    redirect: 'error',
     headers: {
       Accept: 'application/json',
       ...(options.body ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...options.headers,
+      ...expectedHeaders(),
     },
   });
 
+  assertSession(token);
   if (!response.ok) {
     if (response.status === 401 && getAuthToken() === token) {
       clearAuthSession();
@@ -42,7 +44,9 @@ export async function quantFetch<T = unknown>(
     throw error;
   }
 
+  rememberEnvironment(response);
   const payload = await response.json();
+  assertSession(token);
   if (payload && typeof payload === 'object' && 'success' in payload) {
     if (payload.success === false) {
       throw new Error(String(payload.message ?? 'Request failed'));

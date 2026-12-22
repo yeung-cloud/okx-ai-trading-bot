@@ -15,6 +15,18 @@ import org.junit.jupiter.api.Test;
 class PositionSnapshotServiceTest {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={
+            "{\"code\":\"0\"}", "{\"code\":\"0\",\"data\":{}}", "{\"data\":[]}",
+            "{\"code\":\"50011\",\"data\":[]}",
+            "{\"code\":\"0\",\"data\":[{\"instId\":\"BTC-USDT-SWAP\",\"posSide\":\"long\",\"pos\":\"1\"}]}"})
+    void boundRecoveryCannotTreatAnUnconfirmedResponseAsFlat(String body) throws Exception {
+        var service = new PositionSnapshotService(new FixedOkxRestClient(objectMapper.readTree(body)));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                com.example.quant.auth.AuthUserContext.withBoundOkxAccount("wallet",service::positions))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
     @Test
     void mapsOkxPositionMarginFieldsFromLiveSnapshot() throws Exception {
         JsonNode root = objectMapper.readTree("""

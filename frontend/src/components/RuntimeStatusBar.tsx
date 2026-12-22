@@ -1,3 +1,4 @@
+import { TerminalSwitch } from './TerminalSwitch';
 import { Activity } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { quantApi } from '../api/quantApi';
@@ -37,14 +38,16 @@ export function RuntimeStatusBar() {
   useLanguage();
   const [status, setStatus] = useState<RuntimeStatus>(unavailable);
   const [open, setOpen] = useState(false);
-  const needsAttention = (status.unknownOrders ?? 0) > 0
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const needsAttention = warnings.length > 0 || (status.unknownOrders ?? 0) > 0
     || (status.unmanagedPositions ?? 0) > 0
-    || status.okxRest === 'ERROR'
+    || ['ERROR','UNBOUND','DISCONNECTED'].includes(status.okxRest)
     || failedStates.includes(status.tradingEngine)
     || status.tradingEngine === 'DEGRADED';
-  const healthy = !needsAttention && tradableEngineStates.includes(status.tradingEngine);
+  const healthy = !needsAttention && tradableEngineStates.includes(status.tradingEngine)
+    && status.okxRest === 'CONNECTED' && Boolean(status.publicWebSocket && status.privateWebSocket && status.strategyEngine);
   const engineLabel = displayValue(status.tradingEngine);
-  const summary = healthy ? t('运行正常') : needsAttention ? `${engineLabel} · ${t('运行异常')}` : engineLabel;
+  const summary = warnings.length ? warnings[0] : healthy ? t('运行正常') : needsAttention ? `${engineLabel} · ${t('运行异常')}` : engineLabel;
 
   useEffect(() => {
     let request: AbortController | undefined;
@@ -73,12 +76,7 @@ export function RuntimeStatusBar() {
         <i className={cn('size-1.5 rounded-full', needsAttention ? 'bg-warning' : healthy ? 'bg-up' : 'bg-current')} />
         {summary}
       </span>
-      <span className={cn(
-        'whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-semibold sm:bg-transparent sm:px-0 sm:py-0 sm:text-[13px] sm:font-medium',
-        status.tradingMode === 'LIVE' ? 'bg-down-soft text-down' : 'bg-sunken text-muted',
-      )}>
-        {modeLabel(status.tradingMode)}
-      </span>
+      <TerminalSwitch onWarnings={setWarnings} />
       <button
         type="button"
         className="relative grid size-8 shrink-0 place-items-center rounded-lg text-muted hover:bg-sunken hover:text-ink"
@@ -94,6 +92,7 @@ export function RuntimeStatusBar() {
           <button type="button" className="fixed inset-0 z-30 cursor-default" aria-label={t('关闭')} onClick={() => setOpen(false)} />
           <div id="runtime-status-detail" className="fixed right-3 top-14 z-40 w-[320px] max-w-[calc(100vw-24px)] rounded-xl bg-raised p-4 text-left shadow-[0_1px_1px_rgba(16,20,28,0.05),0_16px_40px_rgba(16,20,28,0.12)] sm:absolute sm:right-0 sm:top-10">
             <p className="mb-2 text-sm font-semibold">{t('运行状态')}</p>
+            {warnings.length > 0 && <p role="status" className="mb-2 text-xs text-down">{warnings.join(' · ')}</p>}
             <div className="space-y-1.5">
               <RuntimeItem label="REST" value={status.okxRest} />
               <RuntimeItem label="MARKET" value={status.publicWebSocket === 'NOT_IMPLEMENTED' ? 'REST_POLLING' : status.publicWebSocket} />
@@ -126,14 +125,8 @@ function RuntimeItem({ label, value, reason, danger = false }: { label: string; 
   );
 }
 
-function modeLabel(value: string) {
-  if (value === 'LIVE') return t('实盘交易');
-  if (value === 'DEMO') return t('模拟交易');
-  if (value === 'DISABLED') return t('交易禁用');
-  return value.split('_').join(' ');
-}
-
 function displayValue(value: string) {
+  if (typeof value !== 'string' || !value.trim()) return t('未知');
   const labels: Record<string, string> = {
     NOT_IMPLEMENTED: t('未接入'),
     REST_POLLING: t('REST 轮询'),

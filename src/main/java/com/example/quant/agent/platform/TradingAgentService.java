@@ -31,6 +31,7 @@ public class TradingAgentService {
     private final OkxCredentialStore okxCredentialStore;
     private final ObjectMapper objectMapper;
     private AgentSymbolBindingService bindingService;
+    @Autowired private com.example.quant.config.TradingProperties tradingSettings;
     private SingleSymbolTradeRecordRepository tradeRecords;
     private SingleSymbolProtectionLegRepository protectionLegs;
     private ExitPolicyResolver exitPolicies = new ExitPolicyResolver();
@@ -40,7 +41,7 @@ public class TradingAgentService {
         this.exitPolicies = exitPolicies;
     }
 
-    @Autowired(required = false)
+    @Autowired
     void configurePositionRepositories(SingleSymbolTradeRecordRepository tradeRecords,
                                        SingleSymbolProtectionLegRepository protectionLegs) {
         this.tradeRecords = tradeRecords;
@@ -160,10 +161,6 @@ public class TradingAgentService {
                 new BigDecimal("0.5"), PLATFORM_HARD_MAX_DAILY_LOSS_PCT
         );
 
-        if (request.llmProfileId() != null && llmProfileService.resolveRuntimeConfig(owner, request.llmProfileId()).isEmpty()) {
-            throw new IllegalArgumentException("所选大模型 API 配置不存在");
-        }
-
         Instant now = Instant.now();
         TradingAgentEntity entity;
         if (request.id() != null) {
@@ -173,7 +170,6 @@ public class TradingAgentService {
                     throw new IllegalArgumentException("持仓或开仓委托处理中，暂不能更改绑定合约和运行模式");
                 }
             }
-            entity.setVersionNo(entity.getVersionNo() + 1);
         } else {
             if (agentRepository.countByUserName(owner) >= MAX_AGENTS_PER_USER) {
                 throw new IllegalArgumentException("每个账号最多创建 " + MAX_AGENTS_PER_USER + " 个交易 Agent");
@@ -185,6 +181,12 @@ public class TradingAgentService {
             entity.setCreatedAt(now);
         }
 
+        // 只有主动新建或更换研究绑定时才校验归属。已保存的历史绑定不参与启停或交易决策。
+        if (request.llmProfileId() != null && !request.llmProfileId().equals(entity.getLlmProfileId())
+                && !llmProfileService.ownsProfile(owner, request.llmProfileId())) {
+            throw new IllegalArgumentException("所选大模型 API 配置不存在");
+        }
+        if (request.id() != null) entity.setVersionNo(entity.getVersionNo() + 1);
         entity.setName(name);
         entity.setTemplateCode(effectiveTemplateCode);
         entity.setRunMode(runMode);
@@ -258,17 +260,17 @@ public class TradingAgentService {
         String owner = normalizeUsername(username);
         TradingAgentEntity entity = requireOwned(owner, id);
         boolean isSingleSymbol = entity.getMode() == TradingAgentMode.SINGLE_SYMBOL;
-        if (!isSingleSymbol && llmProfileService.resolveRuntimeConfig(owner, entity.getLlmProfileId()).isEmpty()) {
-            throw new IllegalArgumentException("请先在「大模型 API」页面配置并启用你自己的 API Key，再启动 Agent");
-        }
         if (entity.getRunMode() != TradingAgentRunMode.PAPER && okxCredentialStore.findActive(owner).isEmpty()) {
             throw new IllegalArgumentException("非 PAPER 模拟模式需先在「账号绑定」页面绑定你自己的 OKX 密钥");
         }
-        if (isSingleSymbol && entity.currentEquityUsdt().signum() <= 0) {
-            throw new IllegalArgumentException("当前剩余保证金已耗尽，请调整保证金后再启动");
-        }
         Instant now = Instant.now();
         if (isSingleSymbol) {
+            // 累计值用于历史展示。启动门槛与新开仓读取同一用户、Agent 和当前环境的结算账本。
+            BigDecimal equity = SingleSymbolEntryRisk.venueEquity(entity, tradeRecords,
+                    tradingSettings == null ? null : tradingSettings.mode());
+            if (equity.signum() <= 0) {
+                throw new IllegalArgumentException("当前剩余保证金已耗尽，请调整保证金后再启动");
+            }
             if (entity.isExitOnly()) throw new IllegalArgumentException("当前 Agent 正在处理退出，请等待平仓及委托对账");
             if (entity.getActiveSymbol() == null || entity.getActiveSymbol().isBlank()) {
                 String symbol = entity.getSymbol();

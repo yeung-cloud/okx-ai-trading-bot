@@ -38,6 +38,14 @@ class SingleSymbolYellowLightTest {
         agent.setUserName("owner");
         agent.setActivePositionSide("long");
         trade.setId(7L);
+        agent.setActiveSymbol(symbol);
+        trade.setSymbol(symbol);
+        trade.setDirection("LONG");
+        trade.setStatus("OPEN");
+        trade.setAgentId(agent.getId());
+        trade.setUserName(agent.getUserName());
+        engine.configureSystemExit(mock(SingleSymbolProtectionLegRepository.class),
+                new com.example.quant.config.TradingProperties(com.example.quant.config.TradingMode.DEMO, true, 60, false));
         trade.setEntryPrice(new BigDecimal("100"));
         trade.setInitialRisk(BigDecimal.ONE);
         trade.setInitialStopPrice(new BigDecimal("99"));
@@ -145,6 +153,13 @@ class SingleSymbolYellowLightTest {
     }
 
     @Test void lossTightensOnlyWithBufferAndClosesOnConfirmedLeadAtTwenty() {
+        var receipt = new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode().put("code", "0");
+        var item = receipt.putArray("data").addObject().put("instId", symbol).put("posSide", "long");
+        when(gateway.closePosition(any(), any())).thenAnswer(call -> {
+            java.util.Map<String,String> request = call.getArgument(0);
+            item.put("clOrdId", request.get("clOrdId"));
+            return receipt;
+        });
         tick(180, "99.46", 25);
         verifyNoInteractions(protection, gateway);
         tick(210, "99.47", 20);
@@ -156,6 +171,23 @@ class SingleSymbolYellowLightTest {
         tick(270, "99.44", 20);
         verify(gateway).closePosition(any(), any());
         assertThat(agent.getLastSummary()).contains("黄灯预警主动减损平仓");
+    }
+
+    @Test void lateTickAndFutureCandleCannotChangeTheYellowLightDecision() {
+        var now = opened.plusSeconds(180);
+        var price = new BigDecimal("101");
+        store.accept(new MarketEvent.TickEvent(symbol, price, price, price, BigDecimal.ONE, now, now));
+        var later = now.plusSeconds(90);
+        var poison = new BigDecimal("80");
+        store.accept(new MarketEvent.CandleEvent(symbol, "1m", now, price, price, poison, poison,
+                BigDecimal.TEN, true, now.plusSeconds(60), later));
+        store.accept(new MarketEvent.TickEvent(symbol, poison, poison, poison, BigDecimal.ONE, now, later));
+        lead = 30;
+        engine.evaluateActivePositionExit(agent, trade, symbol, now);
+        verify(scorer).evaluate(eq(agent), eq(symbol), eq(price),
+                argThat(view -> view.candles1m().isEmpty() && price.equals(view.lastPrice())), eq("LONG"), eq(now));
+        assertThat(yellow.stop(7L)).isGreaterThan(trade.getEntryPrice());
+        verifyNoInteractions(gateway);
     }
 
     @Test void paperProtectsLocallySettlesOnStopAndClearsAllTradeState() {
@@ -171,7 +203,7 @@ class SingleSymbolYellowLightTest {
         when(agents.findById(77L)).thenReturn(java.util.Optional.of(agent));
         when(records.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(77L, "OPEN")).thenReturn(java.util.Optional.of(trade));
         when(runs.save(any())).thenAnswer(call -> call.getArgument(0));
-        engine.configureAiAndLedger(null, records);
+        engine.configureLedger(records);
         tick(180, "101", 15);
         tick(210, "101", 15);
         assertThat(trade.getSlPrice()).isEqualByComparingTo("100.60");
@@ -210,7 +242,7 @@ class SingleSymbolYellowLightTest {
 
     @Test void paperStrongWarningPersistsTrailingStopAndDisabledSwitchSkipsScoring() {
         agent.setRunMode(TradingAgentRunMode.PAPER);
-        engine.configureAiAndLedger(null, records);
+        engine.configureLedger(records);
         engine.yellowLight = new SingleSymbolYellowLight(scorer, instruments, false);
         tick(180, "101", 25);
         verifyNoInteractions(scorer);
@@ -219,5 +251,80 @@ class SingleSymbolYellowLightTest {
         assertThat(trade.getSlPrice()).isEqualByComparingTo("100.79");
         verify(records).saveAndFlush(trade);
         verifyNoInteractions(gateway, protection);
+    }
+
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"reconcile", "score", "rules", "claim"})
+    void aDelayedRemoteReadCannotApplyAnExpiredPrice(String delayAt) {
+        var start = Instant.now();
+        var clock = new java.util.concurrent.atomic.AtomicReference<>(start);
+        var feed = new InMemoryMarketStateStore(clock::get);
+        var positionService = mock(com.example.quant.account.PositionSnapshotService.class);
+        var rest = mock(com.example.quant.crypto.OkxRestClient.class);
+        var legs = mock(SingleSymbolProtectionLegRepository.class);
+        var local = new SingleSymbolRealtimeTradingEngine(agents, runs, feed, gateway, instruments,
+                () -> OkxPositionMode.LONG_SHORT, positionService, rest, null, null, null, null);
+        local.configureLedger(records);
+        local.configureProtection(protection, null, null);
+        local.configureSystemExit(legs, new com.example.quant.config.TradingProperties(
+                com.example.quant.config.TradingMode.DEMO, true, 60, false));
+        agent.setMode(TradingAgentMode.SINGLE_SYMBOL);
+        agent.setStatus(TradingAgentStatus.RUNNING);
+        trade.setOpenedAt(start.minusSeconds(120 * 60));
+        trade.setEntryPrice(BigDecimal.valueOf(2000));
+        trade.setInitialRisk(BigDecimal.valueOf(14));
+        trade.setSlPrice(BigDecimal.valueOf(1986));
+        trade.setInitialStopPrice(trade.getSlPrice());
+        when(agents.findById(77L)).thenReturn(java.util.Optional.of(agent));
+        when(records.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(77L, "OPEN"))
+                .thenReturn(java.util.Optional.of(trade));
+        when(positionService.verifiedPositions()).thenReturn(java.util.List.of(
+                new com.example.quant.account.dto.PositionSummary(symbol, "long", "1", trade.getEntryPrice(),
+                        BigDecimal.ZERO, BigDecimal.ONE, BigDecimal.ONE, "isolated", BigDecimal.TEN,
+                        null, null, null, "DEMO")));
+        var observed = start.minusSeconds(4);
+        var old = BigDecimal.valueOf("rules".equals(delayAt) ? 2020 : 1992);
+        feed.accept(new MarketEvent.TickEvent(symbol, old, old, old, BigDecimal.ONE, observed, observed));
+        Runnable waitForRead = () -> {
+            var next = start.plusSeconds(1);
+            var updated = BigDecimal.valueOf(2005);
+            feed.accept(new MarketEvent.TickEvent(symbol, updated, updated, updated, BigDecimal.ONE, next, next));
+            clock.set(start.plusSeconds(2));
+        };
+        if ("reconcile".equals(delayAt)) {
+            doAnswer(call -> { waitForRead.run(); return null; }).when(protection).reconcile(agent, symbol);
+        } else if ("score".equals(delayAt) || "rules".equals(delayAt)) {
+            local.yellowLight = yellow;
+            lead = 30;
+            if ("score".equals(delayAt)) {
+                doAnswer(call -> {
+                    waitForRead.run();
+                    var news = new com.example.quant.news.NewsGateResult("NEUTRAL", 0, "", false);
+                    return new DirectionalConfluenceScorer.Assessment("LONG", null,
+                            new DirectionalConfluenceScorer.SideScore(news, 40, 0, 0, 0),
+                            new DirectionalConfluenceScorer.SideScore(news, 40, 30, 0, 0), null, null);
+                }).when(scorer).evaluate(eq(agent), eq(symbol), any(), any(), anyString(), any());
+            } else {
+                doAnswer(call -> {
+                    waitForRead.run();
+                    return new OkxInstrumentRules(symbol, BigDecimal.ONE, "ETH", BigDecimal.ONE,
+                            BigDecimal.ONE, new BigDecimal(".01"));
+                }).when(instruments).rules(symbol);
+            }
+        } else {
+            when(legs.saveAndFlush(any())).thenAnswer(call -> {
+                waitForRead.run();
+                return call.getArgument(0);
+            });
+        }
+        local.processAgent(77L, false);
+        assertThat(clock.get()).isEqualTo(start.plusSeconds(2));
+        verify(protection).reconcile(agent, symbol);
+        verifyNoInteractions(gateway);
+        assertThat(yellow.stop(7L)).isNull();
+        if ("claim".equals(delayAt)) {
+            verify(legs, times(2)).saveAndFlush(argThat(leg -> leg.terminal && "rejected".equals(leg.exchangeState)));
+        }
     }
 }

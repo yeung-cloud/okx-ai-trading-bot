@@ -119,6 +119,13 @@ public class QuantObservabilityService {
             Map<String, V2SelectionScoreResult> v2Scores,
             long durationMs
     ) {
+        recordScanFunnelAndSnapshot(report, published, overflow, v2Scores, durationMs, null);
+    }
+
+    public void recordScanFunnelAndSnapshot(
+            ScanRunReport report, List<ContractCandidate> published, List<ContractCandidate> overflow,
+            Map<String, V2SelectionScoreResult> v2Scores, long durationMs, ScanResearchWriter archive
+    ) {
         if (report == null || report.scanId() == null || report.scanId().isBlank()) {
             return;
         }
@@ -139,7 +146,10 @@ public class QuantObservabilityService {
         scanDurationTimer.record(Math.max(0L, durationMs), TimeUnit.MILLISECONDS);
         recordRejectionMetrics(rejects);
 
-        try {
+        List<ContractCandidate> rows = freezeCandidates(published);
+        List<ContractCandidate> reserve = freezeCandidates(overflow);
+        Map<String, V2SelectionScoreResult> scores = v2Scores == null ? Map.of() : Map.copyOf(v2Scores);
+        archive(archive, report.scanId(), ScanResearchWriter.Stage.FUNNEL, () -> {
             ScanFunnelEntity funnel = scanFunnelRepository.findByScanId(report.scanId())
                     .orElseGet(ScanFunnelEntity::new);
             if (funnel.getCreatedAt() == null) {
@@ -157,14 +167,30 @@ public class QuantObservabilityService {
             funnel.setRejectReasonCountsJson(toJson(rejects));
             funnel.setUpdatedAt(now);
             scanFunnelRepository.save(funnel);
-        } catch (RuntimeException ex) {
-            log.warn("Failed to persist scan_funnel scanId={}: {}", report.scanId(), ex.getMessage());
-        }
+            persistOpportunitySnapshot(report, rows, reserve, scores, now);
+        });
+    }
 
-        persistOpportunitySnapshot(report, published, overflow, v2Scores, now);
+    private static List<ContractCandidate> freezeCandidates(List<ContractCandidate> source) {
+        return source == null ? List.of() : source.stream().filter(java.util.Objects::nonNull).toList();
+    }
+
+    private static void archive(ScanResearchWriter writer, String scanId, ScanResearchWriter.Stage stage, Runnable task) {
+        try {
+            if (writer == null) task.run();
+            else writer.submit(scanId, stage, task);
+        } catch (RuntimeException unavailable) {
+            log.warn("Scan archive unavailable scanId={} stage={} failure={}", scanId, stage,
+                    unavailable.getClass().getSimpleName());
+        }
     }
 
     public void recordRiskFunnelOutcome(String scanId, int riskPassedCount, Map<String, Integer> riskRejectCounts) {
+        recordRiskFunnelOutcome(scanId, riskPassedCount, riskRejectCounts, null);
+    }
+
+    public void recordRiskFunnelOutcome(String scanId, int riskPassedCount, Map<String, Integer> riskRejectCounts,
+                                        ScanResearchWriter archive) {
         if (scanId == null || scanId.isBlank()) {
             return;
         }
@@ -172,23 +198,22 @@ public class QuantObservabilityService {
         if (riskRejectCounts != null && !riskRejectCounts.isEmpty()) {
             recordRejectionMetrics(riskRejectCounts);
         }
-        try {
-            scanFunnelRepository.findByScanId(scanId).ifPresent(funnel -> {
-                funnel.setRiskPassedCount(Math.max(0, riskPassedCount));
-                if (riskRejectCounts != null && !riskRejectCounts.isEmpty()) {
-                    Map<String, Integer> merged = parseIntMap(funnel.getRejectReasonCountsJson());
-                    riskRejectCounts.forEach((k, v) -> merged.merge(k, v, Integer::sum));
-                    funnel.setRejectReasonCountsJson(toJson(ScanStatisticsCalculator.sortByCountDesc(merged)));
-                }
-                funnel.setUpdatedAt(Instant.now());
-                scanFunnelRepository.save(funnel);
-                log.info("scan_funnel_4stage scanId={} universe={} hardFilterPassed={} scored={} riskPassed={}",
-                        scanId, funnel.getUniverseCount(), funnel.getHardFilterPassed(),
-                        funnel.getScoredCount(), funnel.getRiskPassedCount());
-            });
-        } catch (RuntimeException ex) {
-            log.warn("Failed to update scan_funnel risk outcome scanId={}: {}", scanId, ex.getMessage());
-        }
+        Map<String, Integer> rejects = riskRejectCounts == null ? Map.of() : Map.copyOf(riskRejectCounts);
+        Instant observedAt = Instant.now();
+        archive(archive, scanId, ScanResearchWriter.Stage.RISK_SUMMARY, () -> {
+            ScanFunnelEntity funnel = scanFunnelRepository.findByScanId(scanId).orElseThrow();
+            funnel.setRiskPassedCount(Math.max(0, riskPassedCount));
+            if (!rejects.isEmpty()) {
+                Map<String, Integer> merged = parseIntMap(funnel.getRejectReasonCountsJson());
+                rejects.forEach((k, v) -> merged.merge(k, v, Integer::sum));
+                funnel.setRejectReasonCountsJson(toJson(ScanStatisticsCalculator.sortByCountDesc(merged)));
+            }
+            funnel.setUpdatedAt(observedAt);
+            scanFunnelRepository.save(funnel);
+            log.info("scan_funnel_4stage scanId={} universe={} hardFilterPassed={} scored={} riskPassed={}",
+                    scanId, funnel.getUniverseCount(), funnel.getHardFilterPassed(),
+                    funnel.getScoredCount(), funnel.getRiskPassedCount());
+        });
     }
 
     public void recordOrderSubmission(
@@ -315,32 +340,28 @@ public class QuantObservabilityService {
         if (totalScored == 0) {
             return;
         }
-        try {
-            OpportunitySnapshotEntity snapshot = new OpportunitySnapshotEntity();
-            snapshot.setScanId(report.scanId());
-            snapshot.setMarketRisk(safePublished.isEmpty() || safePublished.get(0).marketRiskLevel() == null
-                    ? null : safePublished.get(0).marketRiskLevel().name());
-            snapshot.setTotalScored(totalScored);
-            snapshot.setPublishedCount(safePublished.size());
-            int captureLimit = Math.min(totalScored, snapshotMaxItems);
-            snapshot.setCapturedCount(captureLimit);
-            snapshot.setCreatedAt(now);
-            OpportunitySnapshotEntity saved = snapshotRepository.save(snapshot);
+        OpportunitySnapshotEntity snapshot = new OpportunitySnapshotEntity();
+        snapshot.setScanId(report.scanId());
+        snapshot.setMarketRisk(safePublished.isEmpty() || safePublished.get(0).marketRiskLevel() == null
+                ? null : safePublished.get(0).marketRiskLevel().name());
+        snapshot.setTotalScored(totalScored);
+        snapshot.setPublishedCount(safePublished.size());
+        int captureLimit = Math.min(totalScored, snapshotMaxItems);
+        snapshot.setCapturedCount(captureLimit);
+        snapshot.setCreatedAt(now);
+        OpportunitySnapshotEntity saved = snapshotRepository.save(snapshot);
 
-            List<OpportunitySnapshotItemEntity> items = new ArrayList<>(captureLimit);
-            int rank = 1;
-            for (ContractCandidate c : safePublished) {
-                if (rank > captureLimit) break;
-                items.add(toSnapshotItem(saved.getId(), report.scanId(), c, v2Scores, rank++, true, now));
-            }
-            for (ContractCandidate c : safeOverflow) {
-                if (rank > captureLimit) break;
-                items.add(toSnapshotItem(saved.getId(), report.scanId(), c, v2Scores, rank++, false, now));
-            }
-            snapshotItemRepository.saveAll(items);
-        } catch (RuntimeException ex) {
-            log.warn("Failed to persist opportunity_snapshot scanId={}: {}", report.scanId(), ex.getMessage());
+        List<OpportunitySnapshotItemEntity> items = new ArrayList<>(captureLimit);
+        int rank = 1;
+        for (ContractCandidate c : safePublished) {
+            if (rank > captureLimit) break;
+            items.add(toSnapshotItem(saved.getId(), report.scanId(), c, v2Scores, rank++, true, now));
         }
+        for (ContractCandidate c : safeOverflow) {
+            if (rank > captureLimit) break;
+            items.add(toSnapshotItem(saved.getId(), report.scanId(), c, v2Scores, rank++, false, now));
+        }
+        snapshotItemRepository.saveAll(items);
     }
 
     private OpportunitySnapshotItemEntity toSnapshotItem(

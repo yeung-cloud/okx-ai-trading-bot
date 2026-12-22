@@ -23,6 +23,7 @@ import org.springframework.stereotype.Service;
 public class PendingOrderService {
     private final Map<UUID, PendingOrder> orders = new ConcurrentHashMap<>();
     private final Map<UUID, String> orderOwners = new ConcurrentHashMap<>();
+    private final Map<UUID,String> confirmations = new ConcurrentHashMap<>();
     private final int expireSeconds;
     private final Clock clock;
     private final TradePlanRecordService tradePlanRecordService;
@@ -181,6 +182,42 @@ public class PendingOrderService {
                 .toList();
     }
 
+    /** Current committed active orders, including those of other instances. Never count this intent twice. */
+    public java.util.Set<String> activeSymbols(java.util.Set<OrderStatus> active,String exclude) {
+        String owner=currentUsername();
+        var result=new java.util.HashSet<String>();
+        if (pendingOrderRepository==null) {
+            for (var order : allOrders())
+                if (active.contains(order.status()) && !order.id().toString().equals(exclude)) result.add(order.instId());
+        } else {
+            for (var row : pendingOrderRepository.symbolsForAdmission(owner,exchangeMode,
+                    active.stream().map(Enum::name).toList())) {
+                if (!owner.equals(row[0]) || !exchangeMode.equals(row[1]) || row[2]==null || row[2].equals(exclude)) continue;
+                if (!(row[3] instanceof String symbol) || symbol.isBlank()) throw new IllegalStateException("ENTRY_MISSING_SYMBOL");
+                result.add(symbol);
+            }
+        }
+        return java.util.Set.copyOf(result);
+    }
+
+    public boolean isConfirming(String owner, UUID id) {
+        if (owner == null || id == null || !owner.equals(orderOwners.get(id))) return false;
+        if (owner.equals(confirmations.get(id))) return true;
+        var pending = orders.get(id);
+        if (pending == null) return false;
+        Instant until = pending.confirmationUntil();
+        return until != null && clock.instant().isBefore(until);
+    }
+
+    interface Confirmation extends AutoCloseable { @Override void close(); }
+
+    Confirmation beginConfirmation(PendingOrder order) {
+        String owner = currentUsername();
+        if (!owner.equals(orderOwners.get(order.id())) || confirmations.putIfAbsent(order.id(),owner) != null)
+            throw new IllegalStateException("ORDER_CONFIRMATION_CONFLICT");
+        return () -> confirmations.remove(order.id(),owner);
+    }
+
     public void cancel(UUID id) {
         PendingOrder order = get(id);
         synchronized (order) {
@@ -190,6 +227,75 @@ public class PendingOrderService {
             }
             order.markCancelled("用户取消");
         }
+    }
+
+    /** Under the same owner lock as submission. Never downgrade local state on an old read. */
+    public void refreshForRecovery() {
+        if (pendingOrderRepository == null) return;
+        String owner = currentUsername();
+        var known = new java.util.HashSet<String>();
+        for (var current : allOrders()) {
+            if (current.persistedVersion() != null && (!isTerminal(current.status()) || recoverableTimedOutEntry(current)))
+                known.add(current.id().toString());
+        }
+        for (var row : pendingOrderRepository.recoveryScope(owner,exchangeMode)) {
+            if (!owner.equals(row.getUserName()) || !exchangeMode.equals(row.getExchangeMode())) continue;
+            refresh(row, owner);
+            known.remove(row.getId());
+        }
+        if (!known.isEmpty()) {
+            for (var row : pendingOrderRepository.persistedForOwner(owner,exchangeMode,known)) {
+                if (!owner.equals(row.getUserName()) || !exchangeMode.equals(row.getExchangeMode())) continue;
+                refresh(row, owner);
+                known.remove(row.getId());
+            }
+            if (!known.isEmpty()) throw new IllegalStateException("RECOVERY_ORDER_INCOMPLETE");
+        }
+    }
+
+    private void refresh(PendingOrderEntity row,String owner) {
+        var id = UUID.fromString(row.getId());
+        if (row.stateVersion() == null) throw new IllegalStateException("RECOVERY_ORDER_UNVERSIONED");
+        var prior = orderOwners.putIfAbsent(id,owner);
+        if (prior != null && !prior.equals(owner)) throw new IllegalStateException("RECOVERY_OWNER_CONFLICT");
+        orders.compute(id,(key,current) -> {
+            if (current != null && (current.persistedVersion() == null || current.persistedVersion() >= row.stateVersion()))
+                return current;
+            return attach(row.toDomain());
+        });
+    }
+
+    /** Release a daily claim only if a failed state write has not been superseded by a peer send. */
+    boolean beforeSubmission(PendingOrder order) {
+        if (pendingOrderRepository == null) return true;
+        String owner = currentUsername();
+        var id = order.id().toString();
+        var persisted = pendingOrderRepository.persistedForOwner(owner,exchangeMode,List.of(id));
+        if (persisted.size()!=1) return false;
+        var row = persisted.get(0);
+        if (!owner.equals(row.getUserName()) || !exchangeMode.equals(row.getExchangeMode()) || !id.equals(row.getId()))
+            return false;
+        var snapshot=row.toDomain();
+        return snapshot.submittedAt()==null && snapshot.externalOrderId()==null
+                && switch (snapshot.status()) {
+                    case CONFIRMING, CONFIRMED -> java.util.Objects.equals(order.persistedVersion(),row.stateVersion());
+                    case EXPIRED, REJECTED, CANCELLED -> true;
+                    default -> false;
+                };
+    }
+
+    void requireCurrentSubmission(PendingOrder order) {
+        if (pendingOrderRepository == null) return;
+        var id = order.id().toString();
+        String owner = currentUsername();
+        var persisted = pendingOrderRepository.persistedForOwner(owner,exchangeMode,List.of(id));
+        if (persisted.size() != 1) throw new IllegalStateException("ENTRY_ORDER_STATE_UNAVAILABLE");
+        var row = persisted.get(0);
+        if (orders.get(order.id()) != order || order.status() != OrderStatus.SUBMITTING
+                || !owner.equals(row.getUserName()) || !exchangeMode.equals(row.getExchangeMode())
+                || !id.equals(row.getId()) || !OrderStatus.SUBMITTING.name().equals(row.getStatus())
+                || row.stateVersion() == null || !row.stateVersion().equals(order.persistedVersion()))
+            throw new IllegalStateException("ENTRY_ORDER_STATE_CHANGED");
     }
 
     private void restorePendingOrders() {
@@ -211,7 +317,7 @@ public class PendingOrderService {
                 // The old rejection path released budget and daily-risk claims.
                 // Retain ACK and block new entries until that accounting is reconciled.
                 order.markUnknownSubmitStatus("LEGACY_ACK_ACCOUNTING_RECONCILIATION_REQUIRED");
-            } else if (order.status() == OrderStatus.SUBMITTING) {
+            } else if (order.status() == OrderStatus.SUBMITTING && order.confirmationUntil() == null) {
                 order.markUnknownSubmitStatus("APPLICATION_RESTARTED_DURING_ENTRY_SUBMIT");
             }
         }
@@ -226,7 +332,16 @@ public class PendingOrderService {
         if (pendingOrderRepository != null) {
             synchronized (order) {
                 try {
-                    var row = PendingOrderEntity.from(order, orderOwners.getOrDefault(order.id(), currentUsername()));
+                    String owner = orderOwners.getOrDefault(order.id(), currentUsername());
+                    // The optimistic state version selects one confirmer. A peer must not reset this
+                    // state while final checks run, nor race a submit ACK during process startup.
+                    // This lease cannot extend the order TTL or authorize a send.
+                    order.confirmationUntil(!owner.equals(confirmations.get(order.id())) ? null : switch (order.status()) {
+                        case CONFIRMED, CONFIRMING -> order.expireAt();
+                        case SUBMITTING -> clock.instant().plusSeconds(15);
+                        default -> null;
+                    });
+                    var row = PendingOrderEntity.from(order,owner);
                     row.setExchangeMode(exchangeMode);
                     var saved = pendingOrderRepository.saveAndFlush(row);
                     order.persistedVersion(saved.stateVersion());

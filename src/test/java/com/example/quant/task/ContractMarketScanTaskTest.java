@@ -50,6 +50,58 @@ import org.junit.jupiter.api.Test;
 class ContractMarketScanTaskTest {
 
     @Test
+    void closeWakeRequiresTheCandidatesOwnClosedBarAndNoGapDuringEvaluation() {
+        var analysis = mock(ContractAnalysisService.class);
+        var auto = mock(AutoTradeService.class);
+        var task = new ContractMarketScanTask(analysis, auto, new AgentProperties());
+        var close = Instant.parse("2026-12-21T12:15:00Z");
+        var fresh = candidate(close.minusSeconds(300), "ETH");
+        var valid = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var wake = new ClosedCandleScanDispatch.Wake(close, close.plusSeconds(5), valid::get);
+        when(analysis.scanAfterClose(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(completedScan(List.of(candidate(close.minusSeconds(600)))))
+                .thenReturn(completedScan(List.of(candidate(close))))
+                .thenAnswer(call -> {valid.set(false); return completedScan(List.of(fresh));})
+                .thenReturn(completedScan(List.of(fresh)));
+        task.afterClose(wake);
+        task.afterClose(wake);
+        task.afterClose(wake);
+        org.mockito.Mockito.verifyNoInteractions(auto);
+        valid.set(true);
+        task.afterClose(wake);
+        verify(auto).evaluateAndExecute(List.of(fresh));
+    }
+
+    @Test
+    void aTimerBlockedByAnExtraCloseWakeIsReevaluatedAfterItFinishes() throws Exception {
+        var analysis = mock(ContractAnalysisService.class);
+        var auto = mock(AutoTradeService.class);
+        var task = new ContractMarketScanTask(analysis, auto, new AgentProperties());
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var close = Instant.parse("2026-12-21T12:15:00Z");
+        var wake = new ClosedCandleScanDispatch.Wake(close, close.plusSeconds(5), () -> true);
+        when(analysis.scanAfterClose(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(call -> {entered.countDown(); release.await(3, TimeUnit.SECONDS);
+                    return completedScan(List.of()); });
+        var fresh = candidate(close.minusSeconds(300));
+        when(analysis.refreshScan(org.mockito.ArgumentMatchers.any())).thenReturn(completedScan(List.of(fresh)));
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var done = worker.submit(() -> task.afterClose(wake));
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            task.runHourly();
+            verify(analysis, never()).refreshScan(org.mockito.ArgumentMatchers.any());
+            release.countDown();
+            done.get(3, TimeUnit.SECONDS);
+            verify(auto).evaluateAndExecute(List.of(fresh));
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
     void passesTheCompletedScanV2ScoreSnapshotIntoAutoTrade() {
         ContractAnalysisService analysisService = mock(ContractAnalysisService.class);
         AutoTradeService autoTradeService = mock(AutoTradeService.class);
@@ -86,6 +138,9 @@ class ContractMarketScanTaskTest {
 
         assertThat(result.status()).isEqualTo("SKIPPED");
         assertThat(result.message()).contains("POSITION_CAPACITY_FULL");
+        verify(analysisService).observeOnly(org.mockito.ArgumentMatchers.argThat(id ->
+                !id.isBlank() && result.message().contains("scanId=" + id)));
+        org.mockito.Mockito.verifyNoInteractions(autoTradeService);
         verify(analysisService, never()).refreshScan(org.mockito.ArgumentMatchers.any());
     }
 
@@ -103,6 +158,7 @@ class ContractMarketScanTaskTest {
 
         assertThat(result.status()).isEqualTo("SKIPPED");
         assertThat(result.message()).contains("CONTRACT_MODULE_DISABLED");
+        verify(analysisService, never()).observeOnly(org.mockito.ArgumentMatchers.any());
         verify(analysisService, org.mockito.Mockito.never()).refreshScan(org.mockito.ArgumentMatchers.any());
     }
 
@@ -141,6 +197,23 @@ class ContractMarketScanTaskTest {
                 org.mockito.ArgumentMatchers.isNull(),
                 org.mockito.ArgumentMatchers.eq("no_signal"),
                 org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void scanStartedBeforeTheOperatorChangedCannotReserveAnotherAccountsSignal() {
+        var analysis = mock(ContractAnalysisService.class);
+        var trading = mock(AutoTradeService.class);
+        var decisions = mock(StrategyDecisionService.class);
+        var controls = new SystemControlService(new com.example.quant.config.TradingProperties(
+                com.example.quant.config.TradingMode.DEMO, true, 60, false));
+        com.example.quant.auth.AuthUserContext.runAs("alice", () -> controls.enableAutoTrade(BigDecimal.TEN));
+        when(analysis.refreshScan(org.mockito.ArgumentMatchers.any())).thenAnswer(ignored -> {
+            com.example.quant.auth.AuthUserContext.runAs("bob", () -> controls.enableAutoTrade(BigDecimal.TEN));
+            return completedScan(List.of(candidate(Instant.parse("2026-11-20T06:00:00Z"))));
+        });
+        var result = new ContractMarketScanTask(analysis,trading,new AgentProperties(),decisions,controls).runOnce();
+        org.mockito.Mockito.verifyNoInteractions(trading,decisions);
+        org.assertj.core.api.Assertions.assertThat(result.message()).contains("AUTO_TRADE_AUTHORIZATION_CHANGED");
     }
 
     @Test

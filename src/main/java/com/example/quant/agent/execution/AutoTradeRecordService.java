@@ -129,6 +129,7 @@ public class AutoTradeRecordService {
     private static void applySelection(AutoTradeRecordEntity entity, AutoTradeResult result,
                                        ContractSelectionDecision selection) {
         if (selection == null) {
+            entity.setDecisionSource("RULE");
             return;
         }
         entity.setDecisionSource(selection.source().name());

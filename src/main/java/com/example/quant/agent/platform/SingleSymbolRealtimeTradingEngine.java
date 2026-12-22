@@ -1,6 +1,13 @@
 package com.example.quant.agent.platform;
+import com.example.quant.agent.journal.DecisionTrace;
+import com.example.quant.agent.journal.DecisionJournal;
+
 
 import com.example.quant.account.AccountSnapshotService;
+import com.example.quant.account.JpaOkxCredentialRepository;
+import com.example.quant.agent.platform.SingleSymbolEventDispatch.Work;
+import com.example.quant.latency.ExecutionPulse;
+import com.example.quant.latency.ExecutionSpan;
 import com.example.quant.account.PositionSnapshotService;
 import com.example.quant.account.ClosePositionRecordRepository;
 import com.example.quant.account.ClosePositionRecordEntity;
@@ -13,11 +20,11 @@ import com.example.quant.okxtrade.OkxInstrumentRulesProvider;
 import com.example.quant.okxtrade.OkxOrderGateway;
 import com.example.quant.okxtrade.OkxPositionMode;
 import com.example.quant.okxtrade.OkxPositionModeProvider;
-import com.example.quant.okxtrade.TradingOperationContext;
-import com.example.quant.okxtrade.TradingOperationType;
 import com.example.quant.realtime.event.MarketEvent;
 import com.example.quant.realtime.exit.SingleSymbolExitPlanner;
+import com.example.quant.pit.PointInTimeClock;
 import com.example.quant.realtime.state.InMemoryMarketStateStore;
+import com.example.quant.realtime.state.InMemoryMarketStateStore.PriceObservation;
 import com.example.quant.risk.AccountRiskGuardService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -83,25 +90,55 @@ public class SingleSymbolRealtimeTradingEngine {
     private final AccountRiskGuardService accountRiskGuardService;
     private final ObjectMapper objectMapper;
     private final SingleSymbolLiveEntry liveEntry;
+    private BigDecimal singleLossRate = BigDecimal.ONE.movePointLeft(2);
+    private BigDecimal maxSignalDeviationPct = new com.example.quant.config.AgentProperties.PreConfirmRefresh().maxPriceDeviationPct();
 
     @Autowired
     void configureEntryLimit(com.example.quant.config.ContractProperties contracts,
                              com.example.quant.config.AgentProperties agents) {
-        liveEntry.configureSingleLossRate(SingleSymbolEntryRisk.lossRate(contracts, agents));
+        singleLossRate = SingleSymbolEntryRisk.lossRate(contracts, agents);
+        liveEntry.configureSingleLossRate(singleLossRate);
+        var refresh = agents.preConfirmRefresh();
+        if (refresh != null) maxSignalDeviationPct = refresh.enabled() ? refresh.maxPriceDeviationPct() : null;
     }
     private final Map<Long, Object> agentLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Instant> lastReversalReviewAt = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, String> systemClosedTrades = new ConcurrentHashMap<>();
-    private SingleSymbolAiAdvisor aiAdvisor;
+    private final ExitPolicyResolver exitPolicies;
+    private SingleSymbolProgramDecision program = new SingleSymbolProgramDecision(null, null, false, false, false, false);
     private SingleSymbolTradeRecordRepository tradeRecordRepository;
     private AccountSnapshotService accountSnapshotService;
     @Autowired private ClosePositionRecordRepository closeReceipts;
     @Autowired(required = false) AutoCloseReflectionService autoReflection;
     @Autowired(required = false) private DirectionCandles directionCandles;
+    @Autowired(required = false) private DirectionPreparation directionPreparation;
     @Autowired private SingleSymbolExitAudit exitAudit;
+    @Autowired private DecisionJournal journal;
     @Autowired SingleSymbolYellowLight yellowLight;
     private SingleSymbolProtectionService protection;
+    private SingleSymbolSystemExit systemExit;
+
+    @Autowired
+    void configureSystemExit(SingleSymbolProtectionLegRepository legs, com.example.quant.config.TradingProperties settings) {
+        this.systemExit = new SingleSymbolSystemExit(legs, okxOrderGateway, settings.mode());
+    }
+
     private SingleSymbolAccountLock accountLock;
+    private ExecutionPulse pulse;
+    private SingleSymbolEventDispatch dispatch;
+
+    @Autowired
+    void configureDispatch(ExecutionPulse pulse, JpaOkxCredentialRepository bindings) {
+        this.pulse = pulse;
+        this.dispatch = new SingleSymbolEventDispatch(pulse, bindings,
+                task -> processAgent(task.route().id(), false, task));
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdownDispatch() {
+        if (dispatch != null) dispatch.close();
+    }
+
     private org.springframework.transaction.support.TransactionTemplate ledgerTransaction;
 
     @Autowired
@@ -117,13 +154,14 @@ public class SingleSymbolRealtimeTradingEngine {
         this.accountSnapshotService = accountSnapshotService;
     }
 
-    @Autowired(required = false)
-    void configureAiAndLedger(
-            SingleSymbolAiAdvisor aiAdvisor,
-            SingleSymbolTradeRecordRepository tradeRecordRepository
-    ) {
-        this.aiAdvisor = aiAdvisor;
+    @Autowired
+    void configureLedger(SingleSymbolTradeRecordRepository tradeRecordRepository) {
         this.tradeRecordRepository = tradeRecordRepository;
+    }
+
+    @Autowired
+    void configureProgram(SingleSymbolProgramDecision program) {
+        this.program = program;
     }
 
     @Autowired
@@ -151,7 +189,9 @@ public class SingleSymbolRealtimeTradingEngine {
         this.singleSymbolProperties = singleSymbolProperties == null ? new SingleSymbolProperties() : singleSymbolProperties;
         this.accountRiskGuardService = accountRiskGuardService;
         this.objectMapper = objectMapper;
-        this.liveEntry = new SingleSymbolLiveEntry(okxRestClient, okxOrderGateway, positionModeProvider, agentRepository, objectMapper, exitPolicies);
+        this.exitPolicies = exitPolicies == null ? new ExitPolicyResolver(this.singleSymbolProperties, null) : exitPolicies;
+        this.liveEntry = new SingleSymbolLiveEntry(okxRestClient, okxOrderGateway, positionModeProvider, agentRepository,
+                objectMapper, this.exitPolicies);
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -211,6 +251,13 @@ public class SingleSymbolRealtimeTradingEngine {
                         || a.getActivePositionSide() != null || a.getPendingEntryJson() != null)
                 .filter(a -> a.getActiveSymbol() != null && !a.getActiveSymbol().isBlank())
                 .toList();
+        if (dispatch != null) {
+            dispatch.refresh(agents, marketStateStore.now());
+            if (singleSymbolProperties.enabled() && directionPreparation != null) {
+                directionPreparation.schedule(dispatch.preparationRoutes());
+            }
+            return;
+        }
         for (TradingAgentEntity agent : agents) {
             try {
                 processAgent(agent.getId(), false);
@@ -242,25 +289,154 @@ public class SingleSymbolRealtimeTradingEngine {
     }
 
     AgentRunEntity processAgent(Long agentId, boolean ignoreWarmup) {
+        return processAgent(agentId, ignoreWarmup, null);
+    }
+
+    private AgentRunEntity processAgent(Long agentId, boolean ignoreWarmup, Work task) {
         Object lock = agentLocks.computeIfAbsent(agentId, k -> new Object());
         synchronized (lock) {
             TradingAgentEntity initial = agentRepository.findById(agentId).orElse(null);
-            if (initial == null) return null;
-            if (accountLock == null || initial.getRunMode() == TradingAgentRunMode.PAPER) {
-                return processCurrent(initial, ignoreWarmup);
+            if (initial == null || task != null && !task.route().matches(initial)) {
+                if (task != null && task.confirming()) ExecutionSpan.finish("REJECTED", "ENTRY_AUTHORIZATION_CHANGED");
+                return null;
             }
-            return accountLock.run(initial.getUserName(), () -> agentRepository.findById(agentId)
-                    .map(agent -> processCurrent(agent, ignoreWarmup)).orElse(null));
+            if (accountLock == null || initial.getRunMode() == TradingAgentRunMode.PAPER) {
+                return processCurrent(initial, ignoreWarmup, task);
+            }
+            boolean[] acquired = {false};
+            AgentRunEntity run;
+            // Set the scheduling hint before pool admission. Always re-read the owner and actual
+            // exposure under the account lock. A priority slot can never authorize a new entry.
+            try (var priority = com.example.quant.crypto.OkxRequestPriority.protection(SingleSymbolEventDispatch.held(initial))) {
+                run = accountLock.run(initial.getUserName(), () -> {
+                    acquired[0] = true;
+                    var current = agentRepository.findById(agentId).orElse(null);
+                    if (current == null || !initial.getUserName().equals(current.getUserName())) {
+                        if (task != null && task.confirming()) ExecutionSpan.finish("REJECTED", "ENTRY_AUTHORIZATION_CHANGED");
+                        return null;
+                    }
+                    return processCurrent(current, ignoreWarmup, task);
+                });
+            }
+            if (!acquired[0] && task != null) dispatch.retry(task);
+            return run;
         }
     }
 
-    private AgentRunEntity processCurrent(TradingAgentEntity agent, boolean ignoreWarmup) {
+    private AgentRunEntity processCurrent(TradingAgentEntity agent, boolean ignoreWarmup, Work task) {
+        boolean confirming = task != null && task.confirming();
+        if (confirming && (!task.route().matches(agent) || SingleSymbolEventDispatch.held(agent))) {
+            ExecutionSpan.finish("REJECTED", "ENTRY_AUTHORIZATION_CHANGED");
+            return null;
+        }
         if (agent.getArchivedAt() != null || agent.getMode() != TradingAgentMode.SINGLE_SYMBOL
                 || agent.getActiveSymbol() == null || agent.getActiveSymbol().isBlank()) return null;
-        if (agent.getRunMode() == TradingAgentRunMode.AUTO) {
-            return AuthUserContext.withBoundOkxAccount(agent.getUserName(), () -> processAgentAsUser(agent, ignoreWarmup));
+        boolean held = SingleSymbolEventDispatch.held(agent);
+        if (task != null) {
+            if (!task.route().matches(agent) || task.protection() && !held) return null;
+            if (held) {
+                pulse.count(agent.getPendingEntryJson() != null ? "single_pending_reconcile" : "single_position_protect");
+                if (!task.protection()) pulse.count("single_entry_became_protection");
+            }
+            if (!held && (!singleSymbolProperties.enabled() || !entryCurrent(task, task.route().symbol())
+                    || !dispatch.authorized(task, agent))) {
+                pulse.count("single_entry_obsolete");
+                if (!confirming && task.expired(marketStateStore.now())) {
+                    recordExpiredEvent();
+                } else if (confirming) {
+                    String reason = !sameMarket(task.route().symbol(), task.marketVersion()) ? "MARKET_UNTRUSTED"
+                            : !task.current(marketStateStore.now()) ? "SIGNAL_EXPIRED" : "ENTRY_AUTHORIZATION_CHANGED";
+                    ExecutionSpan.finish("REJECTED", reason);
+                }
+                return null;
+            }
         }
-        return AuthUserContext.callAs(agent.getUserName(), () -> processAgentAsUser(agent, ignoreWarmup));
+        if (!held && directionCandles != null && dispatch != null && agent.getRunMode() == TradingAgentRunMode.AUTO) {
+            directionCandles.binding(agent.getUserName(), task == null
+                    ? dispatch.binding(agent.getUserName()) : task.route().binding());
+        }
+        boolean protectionOnly = task != null && (task.protection() || held);
+        try (var priority = com.example.quant.crypto.OkxRequestPriority.protection(held);
+             var span = ExecutionSpan.enter(task == null ? pulse : null, agent.getUserName(), agent.getId(), agent.getActiveSymbol(), "MANUAL");
+             var round = DecisionTrace.begin(confirming ? task.scan() : "rt-" + java.util.UUID.randomUUID(), agent.getId())) {
+            if (agent.getRunMode() == TradingAgentRunMode.PAPER) ExecutionSpan.paper();
+            Supplier<AgentRunEntity> run = () -> processAgentAsUser(agent, ignoreWarmup, task, protectionOnly);
+            return agent.getRunMode() == TradingAgentRunMode.AUTO
+                    ? AuthUserContext.withBoundOkxAccount(agent.getUserName(), run)
+                    : AuthUserContext.callAs(agent.getUserName(), run);
+        } finally {
+            if (dispatch != null) {
+                if (SingleSymbolEventDispatch.held(agent)) dispatch.heldNow(agent);
+                if (agent.getPendingEntryJson() == null) dispatch.makerResolved(agent.getId());
+                else scheduleMaker(agent, task);
+            }
+        }
+    }
+
+    private void scheduleMaker(TradingAgentEntity agent, Work task) {
+        if (agent.getPendingEntryJson() == null) return;
+        try {
+            var intent = liveEntry.pending(agent);
+            if (intent.makerPrice() != null && intent.makerPrice().signum() > 0)
+                dispatch.maker(agent, intent.id(), SingleSymbolLiveEntry.nextMakerCheckAtMillis(intent), task);
+            else dispatch.makerResolved(agent.getId());
+        } catch (RuntimeException unreadable) {
+            pulse.count("single_maker_unreadable");
+        }
+    }
+
+    private InMemoryMarketStateStore.SymbolMarketView entrySnapshot(String symbol, Instant asOf) {
+        return ExecutionSpan.measured("features", () -> marketStateStore.decisionSnapshot(symbol, asOf));
+    }
+
+    private boolean validWindow(SingleSymbolEntryRisk.SignalWindow window, Instant now, String symbol, long marketVersion) {
+        if (window == null || window.fresh(now)) return true;
+        ExecutionSpan.finish("REJECTED", !sameMarket(symbol, marketVersion) ? "MARKET_UNTRUSTED" : "SIGNAL_EXPIRED");
+        return false;
+    }
+
+    private boolean sameMarket(String symbol, long version) {
+        return pulse == null || pulse.trusted(symbol) && version == pulse.marketVersion(symbol);
+    }
+
+    private void recordExpiredEvent() {
+        // No strategy decision exists. Do not report a missed valid opportunity or a risk rejection.
+        pulse.count("single_event_expired");
+        ExecutionSpan.finish("EXPIRED", "EVENT_EXPIRED");
+    }
+
+    private Instant signalDeadline(Work task, SingleSymbolEntryRisk.SignalWindow window) {
+        var deadline = window.evaluatedAt().plusSeconds(Math.max(1, window.ttlSeconds()));
+        if (task != null) {
+            var eventEnd = task.expiresAt(marketStateStore.now());
+            if (eventEnd.isBefore(deadline)) deadline = eventEnd;
+        }
+        var quoteEnd = window.priceAt().plusSeconds(5);
+        if (quoteEnd.isBefore(deadline)) deadline = quoteEnd;
+        if (window.bookAt() != null && window.bookAt().plusSeconds(10).isBefore(deadline))
+            deadline = window.bookAt().plusSeconds(10);
+        if (window.minuteCloseAt() != null && window.minuteCloseAt().plusSeconds(60).isBefore(deadline))
+            deadline = window.minuteCloseAt().plusSeconds(60);
+        return deadline;
+    }
+
+    private boolean entryCurrent(Work task, String symbol) {
+        return (dispatch == null || dispatch.accepting())
+                && (task == null ? pulse == null || pulse.trusted(symbol)
+                        : task.current(marketStateStore.now()) && sameMarket(symbol, task.marketVersion()));
+    }
+
+    private boolean signalCurrent(Work task, String symbol, BigDecimal reference, Instant priceAt, long marketVersion) {
+        if (!entryCurrent(task, symbol) || task == null && !sameMarket(symbol, marketVersion)) return false;
+        if (task == null || maxSignalDeviationPct == null) return true;
+        var event = task.trigger().event();
+        BigDecimal original = event instanceof MarketEvent.TickEvent || event instanceof MarketEvent.TradeEvent
+                ? SingleSymbolEventDispatch.price(event) : null;
+        if (original != null && original.subtract(reference).abs()
+                .compareTo(original.multiply(maxSignalDeviationPct).movePointLeft(2)) > 0) return false;
+        var latest = marketStateStore.latestQuoteAt(symbol, marketStateStore.now());
+        return latest == null || latest.observedAt().isBefore(priceAt) || latest.price().subtract(reference).abs()
+                .compareTo(reference.multiply(maxSignalDeviationPct).movePointLeft(2)) <= 0;
     }
 
     /** Deletion may refresh a known order but must never place, amend or cancel an order. */
@@ -291,7 +467,7 @@ public class SingleSymbolRealtimeTradingEngine {
         if (trade == null || !agent.getUserName().equals(trade.getUserName())
                 || !agent.getActiveOrderId().equals(trade.getOrderId())
                 || !agent.getActivePositionSide().equalsIgnoreCase(trade.getDirection())) return;
-        var settlement = resolveClosedPositionSettlement(agent, trade.getSymbol());
+        var settlement = resolveClosedPositionSettlement(agent, trade.getSymbol(), null);
         if (settlement == null || settlement.closedAt().isAfter(agent.getArchivedAt())) return;
         var closed = persistLedger(agent, () -> {
             var result = closeLatestTradeRecord(agent.getId(), settlement);
@@ -312,10 +488,35 @@ public class SingleSymbolRealtimeTradingEngine {
         systemClosedTrades.remove(tradeId);
     }
 
-    private AgentRunEntity processAgentAsUser(TradingAgentEntity agent, boolean ignoreWarmup) {
-        Instant now = Instant.now();
+    private String systemExitReason(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade) {
+        if (trade == null || trade.getId() == null) return null;
+        var id = trade.getId();
+        var reason = systemClosedTrades.get(id);
+        if (reason != null && agent.getRunMode() != TradingAgentRunMode.PAPER && systemExit != null
+                && systemExit.latestCloseUnexecuted(id)) {
+            // A zero-fill cancellation must neither suppress a new signal nor claim an external close.
+            systemClosedTrades.remove(id, reason);
+            return null;
+        }
+        return reason;
+    }
+
+    private AgentRunEntity processAgentAsUser(TradingAgentEntity agent, boolean ignoreWarmup,
+                                               Work task, boolean protectionOnly) {
+        Instant now = marketStateStore.now();
         String symbol = agent.getActiveSymbol().trim().toUpperCase(Locale.ROOT);
 
+        long marketVersion = task != null ? task.marketVersion() : pulse == null ? 0 : pulse.marketVersion(symbol);
+        var makerCheck = SingleSymbolEventDispatch.MakerCheck.DUE;
+        if (task != null && agent.getPendingEntryJson() != null) {
+            try {
+                var intent = liveEntry.pending(agent);
+                if (intent.makerPrice() != null && intent.makerPrice().signum() > 0)
+                    makerCheck = dispatch.makerCheck(task, intent.id());
+            } catch (RuntimeException invalid) {
+                // The regular reconciliation path owns malformed intents. Never suppress existing protection.
+            }
+        }
         // 1. 若当前记录有持仓，先检查是否已被止盈/止损平仓；若仍在持仓，执行逐级移动止损
         if (agent.getActivePositionSide() != null && !agent.getActivePositionSide().isBlank()) {
             SingleSymbolTradeRecordEntity activeTrade = tradeRecordRepository != null
@@ -323,19 +524,37 @@ public class SingleSymbolRealtimeTradingEngine {
             if (activeTrade != null && activeTrade.getExitPolicyJson() != null) {
                 FixedSymbolExchangeScope.requireMatch(activeTrade.getExitPolicyJson(), activeTrade.getExchangeMode(), okxRestClient.tradingMode());
             }
-            boolean entryFinal = refreshPartialEntry(agent, symbol);
-            if (isPositionStillOpen(agent, symbol, activeTrade)) {
+            boolean entryFinal = makerCheck != SingleSymbolEventDispatch.MakerCheck.WAIT
+                    && refreshPartialEntry(agent, symbol, makerCheck == SingleSymbolEventDispatch.MakerCheck.OBSERVE);
+            var touch = queuedPaperQuote(agent, activeTrade, task, symbol, now);
+            boolean touched = touch != null && !isPositionStillOpen(agent, symbol, activeTrade, touch);
+            var paperMarket = touched ? touch : agent.getRunMode() == TradingAgentRunMode.PAPER
+                    ? positionMarket(symbol, marketStateStore.now(), marketStateStore::now) : null;
+            // Use the observed touch for simulated settlement, never backdate the processing clock or cooldown.
+            if (!touched && paperMarket != null) now = paperMarket.asOf();
+            if (!touched && isPositionStillOpen(agent, symbol, activeTrade, paperMarket)) {
                 if (agent.getRunMode() != TradingAgentRunMode.PAPER && protection != null) {
-                    protection.reconcile(agent, symbol);
+                    if (protectPartialEntry(agent, symbol)) return null;
+                    // Re-read the status and stage after protection may have claimed an exit.
+                    if (activeTrade != null) {
+                        Long tradeId = activeTrade.getId();
+                        activeTrade = tradeRecordRepository.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(agent.getId(), "OPEN")
+                                .filter(t -> tradeId.equals(t.getId())).orElse(null);
+                    }
                 }
                 if (activeTrade != null
                         && agent.getPendingEntryJson() == null && agent.getStatus() == TradingAgentStatus.RUNNING) {
-                    evaluateActivePositionExit(agent, activeTrade, symbol, now);
+                    evaluateActivePositionExit(agent, activeTrade, symbol,
+                            paperMarket == null ? positionMarket(symbol, marketStateStore.now(), marketStateStore::now) : paperMarket);
                 }
                 if (agent.getRunMode() != TradingAgentRunMode.PAPER || activeTrade == null
                         || !systemClosedTrades.containsKey(activeTrade.getId())) return null;
             }
-            if (!entryFinal) return null;
+            if (!entryFinal) {
+                if (agent.getRunMode() != TradingAgentRunMode.PAPER && protection != null)
+                    cancelExitingMaker(agent, symbol, true);
+                return null;
+            }
             // Once a position is confirmed flat, retire its owned exchange orders even
             // when OKX has not published the final P&L / positions-history row yet.
             boolean exchange = agent.getRunMode() != TradingAgentRunMode.PAPER && protection != null;
@@ -344,11 +563,11 @@ public class SingleSymbolRealtimeTradingEngine {
                 exit = protection.retire(agent, symbol);
                 if (exit == SingleSymbolProtectionService.ExitResult.WAITING) return null;
             }
-            SingleSymbolClosedPosition settlement = resolveClosedPositionSettlement(agent, symbol);
+            SingleSymbolClosedPosition settlement = resolveClosedPositionSettlement(agent, symbol, paperMarket);
             if (settlement == null) return null;
             if (exchange && exit == null) exit = protection.retire(agent, symbol);
             if (exit == SingleSymbolProtectionService.ExitResult.WAITING) return null;
-            String systemExitReason = activeTrade != null ? systemClosedTrades.get(activeTrade.getId()) : null;
+            String systemExitReason = systemExitReason(agent, activeTrade);
             boolean externalClose = systemExitReason == null
                     && exit == SingleSymbolProtectionService.ExitResult.EXTERNAL_OR_UNATTRIBUTED;
             BigDecimal realizedPnl = settlement.realizedPnl();
@@ -359,10 +578,10 @@ public class SingleSymbolRealtimeTradingEngine {
             agent.setLastRunAt(now);
             agent.setUpdatedAt(now);
 
-            BigDecimal equity = exchange && tradeRecordRepository != null && okxRestClient.tradingMode() != null
-                    && okxRestClient.tradingMode().writesEnabled()
-                    ? SingleSymbolEntryRisk.exchangeEquity(agent, tradeRecordRepository, okxRestClient.tradingMode())
-                            .add(realizedPnl)
+            boolean paperSettlement = agent.getRunMode() == TradingAgentRunMode.PAPER;
+            BigDecimal equity = tradeRecordRepository != null && (paperSettlement || exchange)
+                    ? SingleSymbolEntryRisk.venueEquity(agent, tradeRecordRepository,
+                            paperSettlement ? null : okxRestClient.tradingMode()).add(realizedPnl)
                     : agent.currentEquityUsdt();
             String closeSummary = String.format(
                     "持仓已平仓(%s %s)，本笔已实现盈亏=%s USDT，累计盈亏=%s USDT，当前净值=%s USDT",
@@ -384,7 +603,7 @@ public class SingleSymbolRealtimeTradingEngine {
                     && (agent.getRunMode() != TradingAgentRunMode.PAPER || systemExitReason != null);
             if (lossCooldown) {
                 // The current loss is still OPEN in the ledger until settlement below.
-                if (recentClosedLosses(agent.getId()) >= 2) {
+                if (recentClosedLosses(agent, now) >= 2) {
                     agent.setNextTradeAt(now.plusSeconds(LOSS_STREAK_COOLDOWN_SECONDS));
                     closeSummary += "；连续亏损 3 笔，自动冷却 60 分钟并减半仓位";
                 } else {
@@ -404,116 +623,138 @@ public class SingleSymbolRealtimeTradingEngine {
                 agent.setCumulativeFeeUsdt(agent.getCumulativeFeeUsdt().add(result.incrementalFee()).setScale(4, RoundingMode.HALF_UP));
                 return result.trade();
             });
-            if (lossCooldown && aiAdvisor != null && closedSide != null && closed != null
-                    && closed.getClosedAt() != null && closed.getSettlementReceivedAt() != null) {
-                Instant received = closed.getSettlementReceivedAt();
-                Instant visibleAt = received.isAfter(closed.getClosedAt()) ? received : closed.getClosedAt();
-                String direction = "long".equalsIgnoreCase(closedSide) ? "LONG" : "SHORT";
-                afterLedgerCommit(() -> aiAdvisor.recordRecentLoss(agent.getId(), direction, visibleAt));
-            }
             reflectAfterCommit(agent, closed, agent.getLastSummary());
             if (activeTrade != null) clearExitState(activeTrade.getId());
             AgentRunEntity closeRun = saveRun(agent, closeDecision, symbol, closedSide, agent.getLastSummary(), List.of());
-            if (exhausted || externalClose || lossCooldown || profitCooldown) return closeRun;
+            if (protectionOnly || exhausted || externalClose || lossCooldown || profitCooldown) return closeRun;
             log.info("SingleSymbol agentId={} closed position, continuing immediately: {}", agent.getId(), closeSummary);
         }
 
-        if (agent.getPendingEntryJson() == null && (agent.getStatus() != TradingAgentStatus.RUNNING
+        if (agent.getPendingEntryJson() == null && (protectionOnly || !entryCurrent(task, symbol)
+                || agent.getStatus() != TradingAgentStatus.RUNNING
                 || agent.isExitOnly() || agent.getRunMode() == TradingAgentRunMode.MANUAL_CONFIRM
-                || (accountRiskGuardService != null && accountRiskGuardService.isKillSwitchActive()))) return null;
+                || (accountRiskGuardService != null && accountRiskGuardService.isKillSwitchActive()))) {
+            if (task != null && task.confirming()) ExecutionSpan.finish("REJECTED", "ENTRY_AUTHORIZATION_CHANGED");
+            return null;
+        }
 
         // 2. 启动后 1 分钟准时开首单检查
         boolean exchangeEntry = agent.getPendingEntryJson() == null && agent.getRunMode() == TradingAgentRunMode.AUTO;
         if (exchangeEntry && (!singleSymbolProperties.enabled()
                 || !singleSymbolProperties.allowedTradingMode().writesEnabled()
                 || singleSymbolProperties.allowedTradingMode() != okxRestClient.tradingMode())) {
+            if (task != null && task.confirming()) ExecutionSpan.finish("REJECTED", "TRADING_MODE_DISABLED");
             if (ignoreWarmup) throw new IllegalStateException("单币交易未启用或当前交易环境未获授权");
             return null;
         }
         if (agent.getPendingEntryJson() == null && (!ignoreWarmup || exchangeEntry)
                 && agent.getNextTradeAt() != null && now.isBefore(agent.getNextTradeAt())) {
+            if (task != null && task.confirming()) ExecutionSpan.finish("REJECTED", "ENTRY_COOLDOWN");
             return null;
         }
+        if (task != null && task.confirming()) return task.confirm(agent);
 
+        if (makerCheck == SingleSymbolEventDispatch.MakerCheck.WAIT) return null;
         // 3. 优先对账已有意图
         SingleSymbolLiveEntry.Intent pending = liveEntry.pending(agent);
+        if (pending != null) DecisionTrace.link(pending.id());
         if (pending != null && (!symbol.equals(pending.symbol()) || agent.getRunMode() == TradingAgentRunMode.PAPER)) {
             throw new IllegalStateException("待对账开仓意图与当前 Agent 模式或合约不匹配");
         }
         // 4. 获取实时价格与行情视图（WS 优先，REST 兜底）+ 预热硬门槛（至少 5 根 1m K 线且买卖五档深度齐全）
-        InMemoryMarketStateStore.SymbolMarketView view = marketStateStore.snapshot(symbol);
-        BigDecimal entryPrice = pending == null ? resolveLivePrice(symbol, view) : pending.price();
+        if (pending == null) now = marketStateStore.now();
+        var view = pending == null ? entrySnapshot(symbol, now) : null;
+        var quote = entryQuote(view, now);
+        if (pending == null && quote == null && okxRestClient != null) {
+            // REST 结果到达后再冻结时点，避免把后来收到的价格套进更早的行情快照。
+            var rest = resolveLivePrice(symbol);
+            now = marketStateStore.now();
+            view = entrySnapshot(symbol, now);
+            quote = newerQuote(entryQuote(view, now), rest, now);
+        }
+        BigDecimal entryPrice = pending != null ? pending.price() : quote == null ? null : quote.price();
         if (entryPrice == null || entryPrice.signum() <= 0) {
             log.warn("SingleSymbol agentId={} symbol={} live price unavailable, retry next tick", agent.getId(), symbol);
             return null;
         }
-        if (pending == null && agent.getRunMode() != TradingAgentRunMode.PAPER) {
-            int candleCount = (view == null || view.candles1m() == null) ? 0 : view.candles1m().size();
-            boolean hasDepth = view != null
+        view = SingleSymbolMarketRules.entryView(view, entryPrice);
+        int candleCount = view == null || view.candles1m() == null ? 0 : view.candles1m().size();
+        Instant lastClose = candleCount == 0 ? null : view.candles1m().get(candleCount - 1).openTime().plusSeconds(60);
+        Instant depthAt = view == null || view.latestBook() == null ? null : view.latestBook().eventTime();
+        var originalQuote = quote;
+        var window = pending == null ? new SingleSymbolEntryRisk.SignalWindow(now, quote.observedAt(), depthAt,
+                lastClose, agent.getSignalTtlSeconds(), maxSignalDeviationPct, marketStateStore::now,
+                () -> signalCurrent(task, symbol, originalQuote.price(), originalQuote.observedAt(), marketVersion)) : null;
+        if (exchangeEntry) {
+            boolean hasDepth = SingleSymbolEntryRisk.SignalWindow.freshBook(depthAt, now)
                     && view.top5BidDepthUsdt() != null && view.top5BidDepthUsdt().signum() > 0
                     && view.top5AskDepthUsdt() != null && view.top5AskDepthUsdt().signum() > 0;
-            if (candleCount < 5 || !hasDepth) {
+            if (candleCount < 5 || !SingleSymbolEntryRisk.SignalWindow.freshMinute(lastClose, now) || !hasDepth) {
                 log.info("SingleSymbol agentId={} symbol={} warmup gate waiting (candles1m={}, hasDepth={})",
                         agent.getId(), symbol, candleCount, hasDepth);
+                String detail = String.format("行情预热中（当前 1m K线=%d/5，盘口深度=%s），暂不开仓",
+                        candleCount, hasDepth ? "就绪" : "等待中");
+                if (task != null && "WARMUP_WAITING".equals(agent.getLastDecision())
+                        && detail.equals(agent.getLastSummary())) return null;
                 agent.setLastDecision("WARMUP_WAITING");
-                agent.setLastSummary(String.format("行情预热中（当前 1m K线=%d/5，盘口深度=%s），暂不开仓",
-                        candleCount, hasDepth ? "就绪" : "等待中"));
+                agent.setLastSummary(detail);
                 agent.setUpdatedAt(now);
-                agentRepository.save(agent);
+                var saved = agentRepository.save(agent);
+                if (task != null) dispatch.waitingForMarket(task, saved);
                 return null;
             }
         }
 
+        if (pending == null && task != null && task.expired(marketStateStore.now())) {
+            recordExpiredEvent();
+            return null;
+        }
+        if (!validWindow(window, now, symbol, marketVersion)) return null;
+
         // 5. 生成方向与本笔退出方案。待对账订单沿用已冻结的计划。
+        long featuresStarted = System.nanoTime();
         BigDecimal atr14 = view == null ? null : computeAtr14(view.candles1m());
+        if (pending == null) ExecutionSpan.stage("features", System.nanoTime() - featuresStarted);
         String direction;
-        String aiModel;
         String decisionReason;
         SingleSymbolAiAdvisor.Signal signal;
-        JsonNode exitProposal = null;
-        ExitPolicy policyForEntry = pending == null && agent.getRunMode() == TradingAgentRunMode.AUTO
-                ? liveEntry.policyFor(agent, symbol) : null;
-        BigDecimal rawTp;
-        BigDecimal rawSl;
+        boolean paper = agent.getRunMode() == TradingAgentRunMode.PAPER;
+        // 旧模拟盘显式的百分比止盈止损仍有效。配置分档策略后，模拟盘复用交易所的定价规则。
+        boolean legacyPaper = paper && agent.getExitPolicyOverrides() == null
+                && (agent.getTpPct() != null || agent.getSlPct() != null);
+        ExitPolicy policyForEntry = null;
         boolean preferMaker = false;
-        double confidenceMultiplier = 1.0;
+        double scoreMultiplier = 1.0;
         boolean rangeMode = false;
         if (pending != null) {
             signal = pending.signal();
             direction = pending.side().toUpperCase(Locale.ROOT);
-            aiModel = pending.model();
             decisionReason = pending.reason();
-            rawTp = pending.tp();
-            rawSl = pending.sl();
-        } else if (aiAdvisor != null) {
-            SingleSymbolAiAdvisor.AiTradePlan aiPlan = aiAdvisor.analyze(agent, symbol, entryPrice, view, atr14, policyForEntry);
-            signal = aiPlan.signal();
-            direction = aiPlan.direction();
-            if (direction == null) {
-                String skip = aiPlan.skipReason();
-                return skipAnalysis(agent, symbol, null, skip == null || skip.isBlank() ? "SKIP_DIRECTION_CONFLICT" : skip,
-                        aiPlan.reason(), now);
-            }
-            exitProposal = aiPlan.exitPlan();
-            aiModel = aiPlan.modelName();
-            decisionReason = aiPlan.reason();
-            rawTp = aiPlan.tpPrice();
-            rawSl = aiPlan.slPrice();
-            preferMaker = aiPlan.preferMaker();
-            confidenceMultiplier = aiPlan.riskMultiplier();
-            rangeMode = aiPlan.rangeMode();
         } else {
-            signal = new SingleSymbolAiAdvisor.Signal("RULE", null, null);
-            SymbolProfile ruleProfile = SymbolProfile.classify(symbol, entryPrice, view, atr14);
-            DirectionDecision decision = ruleProfile.decideRuleDirection(agent.getDirectionPreference(), entryPrice, view);
+            ExecutionSpan.signal(DecisionTrace.current().id(), symbol, now, signalDeadline(task, window), null);
+            ExecutionSpan.evaluated();
+            long strategyStarted = System.nanoTime();
+            SingleSymbolProgramDecision.Decision decision;
+            try {
+                decision = program.evaluate(agent, symbol, entryPrice, view, atr14, directionCandles, now);
+                ExecutionSpan.decided();
+            } finally {
+                ExecutionSpan.stage("strategy", System.nanoTime() - strategyStarted);
+            }
             direction = decision.direction();
-            aiModel = "REALTIME_SINGLE_SYMBOL";
+            if (decision.skip() != null || !("LONG".equals(direction) || "SHORT".equals(direction))) {
+                return skipAnalysis(agent, symbol, null, decision.skip() == null ? "SKIP_DIRECTION_CONFLICT" : decision.skip(),
+                        decision.reason(), now);
+            }
+            signal = new SingleSymbolAiAdvisor.Signal("RULE", null, null);
             decisionReason = decision.reason();
-            rawTp = null;
-            rawSl = null;
+            preferMaker = decision.maker();
+            scoreMultiplier = decision.riskMultiplier();
+            rangeMode = decision.rangeReversionMode();
         }
-        if (policyForEntry != null) {
-            var selected = ExitPolicyResolver.forTrade(agent, policyForEntry, exitProposal);
+        if (pending == null && !legacyPaper) {
+            var configured = paper ? exitPolicies.resolve(agent, symbol) : liveEntry.policyFor(agent, symbol);
+            var selected = ExitPolicyResolver.forProgramTrade(agent, configured);
             if (selected.policy() == null) {
                 return skipAnalysis(agent, symbol, direction, "SKIP_EXIT_PLAN", selected.reason() + "；" + decisionReason, now);
             }
@@ -529,37 +770,80 @@ public class SingleSymbolRealtimeTradingEngine {
                         "震荡止盈方案未通过校验（" + invalid.getMessage() + "）；" + decisionReason, now);
             }
             // LiveEntry sizes and attaches the stop from the frozen R percentage at the executable quote.
-            rawSl = null;
             decisionReason = selected.reason() + "；" + decisionReason;
         }
+        if (!validWindow(window, marketStateStore.now(), symbol, marketVersion)) return null;
+        var profile = SymbolProfile.classify(symbol, entryPrice, view, atr14);
+        var plan = new EntryPlan(symbol, now, window, marketVersion, entryPrice, atr14, profile, direction,
+                decisionReason, signal, policyForEntry, preferMaker, scoreMultiplier, pending, legacyPaper);
+        if (exchangeEntry && task != null) {
+            var trace = DecisionTrace.current();
+            String decisionId = trace.id();
+            var originalSignal = java.util.Collections.unmodifiableMap(new LinkedHashMap<>(trace.signal()));
+            task.propose(trace.scan(), current -> {
+                DecisionTrace.link(decisionId);
+                DecisionTrace.signal(originalSignal);
+                return confirmEntry(current, task, plan);
+            });
+            return null;
+        }
+        return confirmEntry(agent, task, plan);
+    }
+
+    // Freeze only values used downstream. Do not retain a mutable entity, a user scope or live market lists.
+    private record EntryPlan(String symbol, Instant asOf, SingleSymbolEntryRisk.SignalWindow window,
+                             long marketVersion, BigDecimal reference, BigDecimal atr14, SymbolProfile profile,
+                             String direction, String reason, SingleSymbolAiAdvisor.Signal signal, ExitPolicy policy,
+                             boolean maker, double score, SingleSymbolLiveEntry.Intent pending, boolean legacyPaper) {}
+
+    private AgentRunEntity confirmEntry(TradingAgentEntity agent, Work task, EntryPlan assessment) {
+        String symbol = assessment.symbol();
+        Instant now = assessment.asOf();
+        var window = assessment.window();
+        long marketVersion = assessment.marketVersion();
+        if (!validWindow(window, marketStateStore.now(), symbol, marketVersion)) return null;
+        BigDecimal entryPrice = assessment.reference();
+        BigDecimal atr14 = assessment.atr14();
+        String direction = assessment.direction();
         String posSide = "LONG".equals(direction) ? "long" : "short";
+        String decisionReason = assessment.reason();
+        var signal = assessment.signal();
+        var policyForEntry = assessment.policy();
+        boolean preferMaker = assessment.maker();
+        double scoreMultiplier = assessment.score();
+        var pending = assessment.pending();
+        boolean paper = agent.getRunMode() == TradingAgentRunMode.PAPER;
+        boolean legacyPaper = assessment.legacyPaper();
+        String historicalModel = pending == null ? null : pending.model();
+        BigDecimal rawTp = pending == null ? null : pending.tp();
+        BigDecimal rawSl = pending == null ? null : pending.sl();
 
         // 新仓按当前交易环境的已结算盈亏折算可用保证金。
-        BigDecimal entryEquity = exchangeEntry && tradeRecordRepository != null
-                ? SingleSymbolEntryRisk.exchangeEquity(agent, tradeRecordRepository, okxRestClient.tradingMode())
+        BigDecimal entryEquity = pending == null
+                ? SingleSymbolEntryRisk.venueEquity(agent, tradeRecordRepository, paper ? null : okxRestClient.tradingMode())
                 : agent.currentEquityUsdt();
-        BigDecimal orderMargin = entryEquity.signum() <= 0 ? BigDecimal.ZERO
+        BigDecimal fixedMargin = entryEquity.signum() <= 0 ? BigDecimal.ZERO
                 : entryEquity.min(agent.getAllocatedBudgetUsdt());
+        BigDecimal orderMargin = fixedMargin;
         boolean cappedByAccountAvail = false;
         if (pending == null && orderMargin.signum() > 0 && agent.getRunMode() != TradingAgentRunMode.PAPER
                 && accountSnapshotService != null) {
             try {
-                var acc = accountSnapshotService.summary();
+                var acc = SingleSymbolEntryRisk.preflight(window, accountSnapshotService::summary);
                 BigDecimal avail = acc == null ? null : acc.availableBalance();
-                if (avail != null && avail.signum() > 0 && avail.compareTo(orderMargin) < 0) {
-                    BigDecimal maxUsable = avail.multiply(new BigDecimal("0.95")).setScale(4, RoundingMode.DOWN);
-                    if (maxUsable.signum() > 0) {
-                        log.info("SingleSymbol agentId={} symbol={} capping orderMargin from {} to max available {} (account avail={})",
-                                agent.getId(), symbol, fmt(orderMargin), fmt(maxUsable), fmt(avail));
-                        orderMargin = maxUsable;
-                        cappedByAccountAvail = true;
-                    }
+                if (avail != null && avail.compareTo(fixedMargin) < 0) {
+                    // A zero (or rounded-down) account limit also prevents a new order this round.
+                    orderMargin = avail.max(BigDecimal.ZERO).multiply(new BigDecimal("0.95")).setScale(4, RoundingMode.DOWN);
+                    cappedByAccountAvail = true;
+                    log.info("SingleSymbol agentId={} symbol={} capping orderMargin from {} to max available {} (account avail={})",
+                            agent.getId(), symbol, fmt(fixedMargin), fmt(orderMargin), fmt(avail));
                 }
             } catch (Exception ex) {
-                log.debug("SingleSymbol agentId={} account balance check skipped: {}", agent.getId(), ex.getMessage());
+                log.debug("SingleSymbol agentId={} account balance check skipped: {}", agent.getId(), ex.getClass().getSimpleName());
             }
         }
-        if (pending == null && orderMargin.signum() <= 0) {
+        if (pending == null && fixedMargin.signum() <= 0) {
+            ExecutionSpan.finish("REJECTED", "PAUSED_BUDGET_EXHAUSTED");
             agent.setStatus(TradingAgentStatus.PAUSED);
             agent.setLastDecision("PAUSED_BUDGET_EXHAUSTED");
             agent.setLastSummary("剩余保证金已耗尽(" + fmt(entryEquity) + " USDT)，自动暂停");
@@ -578,42 +862,54 @@ public class SingleSymbolRealtimeTradingEngine {
             }
             throw ex;
         }
-        SymbolProfile symbolProfile = SymbolProfile.classify(symbol, entryPrice, view, atr14);
+        SymbolProfile symbolProfile = assessment.profile();
         int profiledRequestedLeverage = Math.min(Math.max(1, agent.getMaxLeverage()), symbolProfile.maxLeverageCap());
         List<Integer> leverageCandidates = buildLeverageCandidates(profiledRequestedLeverage, rules.maxLeverage());
         int leverage = leverageCandidates.get(0);
-        double throttle = pending == null && recentClosedLosses(agent.getId()) >= 2 ? 0.5 : 1.0;
-        double riskMultiplier = confidenceMultiplier * throttle;
-        boolean paper = agent.getRunMode() == TradingAgentRunMode.PAPER;
-        BigDecimal unscaledMargin = orderMargin;
-        if (paper) orderMargin = orderMargin.multiply(BigDecimal.valueOf(riskMultiplier));
-        BigDecimal effectiveMargin = orderMargin.multiply(FEE_BUFFER_FACTOR);
-        BigDecimal notionalUsdt = effectiveMargin.multiply(BigDecimal.valueOf(leverage));
-        BigDecimal baseQty = notionalUsdt.divide(entryPrice, 12, RoundingMode.DOWN);
-        BigDecimal rawContractSize = rules.normalizeEntrySize(baseQty, entryPrice);
-        BigDecimal contractSize = rules.capToMaxMarketSize(rawContractSize);
-        boolean cappedByMaxMktSz = rawContractSize.signum() > 0 && contractSize.compareTo(rawContractSize) < 0;
-
-        if (pending == null && contractSize.signum() <= 0) {
-            BigDecimal minNotional = rules.contractValueInQuoteCurrencyForAudit()
-                    ? rules.minSize().multiply(rules.contractValue())
-                    : rules.minSize().multiply(rules.contractValue()).multiply(entryPrice);
-            BigDecimal minMargin = minNotional.divide(
-                    BigDecimal.valueOf(leverage).multiply(FEE_BUFFER_FACTOR), 2, RoundingMode.UP);
-            if (paper && riskMultiplier < 1 && unscaledMargin.compareTo(minMargin) >= 0) {
-                return skipAnalysis(agent, symbol, direction, "SKIP_RISK_MIN_SIZE", "风险倍率调整后不足最小下单张数", now);
+        double throttle = pending == null && recentClosedLosses(agent, now) >= 2 ? 0.5 : 1.0;
+        double riskMultiplier = scoreMultiplier * throttle;
+        BigDecimal contractSize = BigDecimal.ZERO;
+        boolean cappedByMaxMktSz = false;
+        if (paper) {
+            BigDecimal unscaledMargin = orderMargin;
+            orderMargin = orderMargin.multiply(BigDecimal.valueOf(riskMultiplier));
+            BigDecimal notionalUsdt = orderMargin.multiply(FEE_BUFFER_FACTOR).multiply(BigDecimal.valueOf(leverage));
+            BigDecimal baseQty = notionalUsdt.divide(entryPrice, 12, RoundingMode.DOWN);
+            BigDecimal rawContractSize = rules.normalizeEntrySize(baseQty, entryPrice);
+            contractSize = rules.capToMaxMarketSize(rawContractSize);
+            cappedByMaxMktSz = rawContractSize.signum() > 0 && contractSize.compareTo(rawContractSize) < 0;
+            if (contractSize.signum() <= 0) {
+                BigDecimal minNotional = rules.contractValueInQuoteCurrencyForAudit()
+                        ? rules.minSize().multiply(rules.contractValue())
+                        : rules.minSize().multiply(rules.contractValue()).multiply(entryPrice);
+                BigDecimal minMargin = minNotional.divide(
+                        BigDecimal.valueOf(leverage).multiply(FEE_BUFFER_FACTOR), 2, RoundingMode.UP);
+                if (riskMultiplier < 1 && unscaledMargin.compareTo(minMargin) >= 0) {
+                    return skipAnalysis(agent, symbol, direction, "SKIP_RISK_MIN_SIZE", "风险倍率调整后不足最小下单张数", now);
+                }
+                return pauseBelowMinimum(agent, symbol, direction, rules, orderMargin, leverage, minMargin, now);
             }
-            agent.setStatus(TradingAgentStatus.PAUSED);
-            agent.setLastDecision("PAUSED_BELOW_MIN_SIZE");
-            agent.setLastSummary(String.format(
-                    "可用保证金 %s USDT × %dx 不足 %s 最小下单张数(minSz=%s，约需保证金 %s USDT)，自动暂停",
-                    fmt(orderMargin), leverage, symbol, rules.minSize().toPlainString(), fmt(minMargin)));
-            agent.setUpdatedAt(now);
-            agentRepository.save(agent);
-            return saveRun(agent, "PAUSED_BELOW_MIN_SIZE", symbol, direction, agent.getLastSummary(), List.of());
         }
 
-        if (paper && (rawTp == null || rawSl == null)) {
+        if (paper && policyForEntry != null) {
+            try (var sizing = SingleSymbolEntryRisk.forEntry(agent, riskMultiplier, entryEquity)) {
+                var plan = SingleSymbolEntryRisk.plan(agent, symbol, posSide, entryPrice, rules,
+                        policyForEntry, entryPrice, null, leverage);
+                BigDecimal lossCap = SingleSymbolEntryRisk.lossLimitedSize(agent, entryEquity, singleLossRate, plan, rules);
+                contractSize = SingleSymbolLiveEntry.size(rules, orderMargin, entryEquity, entryPrice,
+                        leverage, plan.policy().feePct().movePointLeft(2), plan.maxContracts().min(lossCap));
+                if (contractSize.compareTo(rules.minSize()) < 0) {
+                    return skipAnalysis(agent, symbol, direction, "SKIP_RISK_MIN_SIZE",
+                            "手续费、保证金和单笔止损预算限制后不足最小下单张数", now);
+                }
+                rawTp = plan.firstTarget();
+                rawSl = plan.stop();
+            } catch (SingleSymbolLiveEntry.EntryRiskException invalid) {
+                String code = invalid.getMessage() != null && invalid.getMessage().contains("MIN_SIZE")
+                        ? "SKIP_RISK_MIN_SIZE" : "SKIP_EXIT_PLAN";
+                return skipAnalysis(agent, symbol, direction, code, invalid.getMessage(), now);
+            }
+        } else if (legacyPaper) {
             TradingAgentEntity exitConfig = ensureExitDefaults(agent);
             SingleSymbolExitPlanner.AgentExitPlan exitPlan = SingleSymbolExitPlanner.plan(
                     exitConfig, direction, entryPrice, atr14, contractSize, rules.minSize(), false);
@@ -625,19 +921,20 @@ public class SingleSymbolRealtimeTradingEngine {
 
         long startMs = System.currentTimeMillis();
         List<AgentRunStep> steps = new ArrayList<>();
-        steps.add(new AgentRunStep(1, "AI_ANALYSIS", "PASSED",
-                paper ? String.format("[%s] %s | TP=%s SL=%s | %s", aiModel, direction, fmtPrice(tpPrice), fmtPrice(slPrice), decisionReason)
-                        : String.format("[%s] %s | %s", aiModel, direction, decisionReason), 1L));
+        steps.add(new AgentRunStep(1, "RULE_DECISION", "PASSED",
+                paper ? String.format("[RULE] %s | TP=%s SL=%s | %s", direction, fmtPrice(tpPrice), fmtPrice(slPrice), decisionReason)
+                        : String.format("[%s] %s | %s", pending == null ? "RULE" : "RECONCILE", direction, decisionReason), 1L));
 
         // 开仓附初始止损，分档止盈按实际成交量建立。
         SingleSymbolLiveEntry.Intent appliedIntent = null;
         String entryClientId = null;
         String orderId = null;
         int effectiveLeverage = leverage;
+        if (!validWindow(window, marketStateStore.now(), symbol, marketVersion)) return null;
         if (agent.getRunMode() == TradingAgentRunMode.PAPER) {
             orderId = "PAPER-" + agent.getId() + "-" + now.toEpochMilli();
             steps.add(new AgentRunStep(2, "SIZING", "PASSED",
-                    String.format("margin=%s USDT, lever=%dx, sz=%s%s, entry=%s",
+                    String.format("budget=%s USDT, lever=%dx, sz=%s%s, entry=%s",
                             fmt(orderMargin), effectiveLeverage, contractSize.toPlainString(),
                             cappedByMaxMktSz ? "(maxMktSz封顶)" : "", fmtPrice(entryPrice)), 1L));
             steps.add(new AgentRunStep(3, "ORDER", "PASSED", "PAPER 模拟开仓成功 ordId=" + orderId,
@@ -647,15 +944,19 @@ public class SingleSymbolRealtimeTradingEngine {
                 SingleSymbolLiveEntry.Fill fill;
                 if (pending == null) {
                     try (var sizing = SingleSymbolEntryRisk.forEntry(agent, riskMultiplier, entryEquity)) {
-                        fill = liveEntry.open(agent, symbol, posSide, orderMargin, entryPrice, rawSl, policyForEntry,
-                                aiModel, decisionReason, signal, rules, leverageCandidates, preferMaker);
+                        var budget = new SingleSymbolLiveEntry.MarginBudget(fixedMargin, orderMargin);
+                        fill = liveEntry.open(agent, symbol, posSide, budget, entryPrice, rawSl, policyForEntry,
+                                historicalModel, decisionReason, signal, rules, leverageCandidates, preferMaker, window);
                     }
+                } else if (task != null && task.observeMaker()) {
+                    fill = liveEntry.observeMaker(pending);
+                    if (!fill.terminal() && fill.quantity().signum() == 0) return null;
                 } else {
                     fill = liveEntry.reconcile(pending);
                 }
                 if (fill.quantity().signum() == 0) {
                     if (fill.terminal()) agent.setPendingEntryJson(null);
-                    if (pending == null && preferMaker && fill.terminal()) {
+                    if (fill.intent().makerPrice() != null && fill.terminal()) {
                         String msg = String.format("震荡/过渡市 Maker 限价挂单(%s %s) 10 秒未成交已撤单，30 秒后重新评估", symbol, direction);
                         log.info("SingleSymbol agentId={} {}", agent.getId(), msg);
                         agent.setLastErrorCode(null);
@@ -691,17 +992,37 @@ public class SingleSymbolRealtimeTradingEngine {
                 cappedByMaxMktSz = rules.maxMarketSize().signum() > 0
                         && contractSize.compareTo(rules.floorToLot(rules.maxMarketSize())) == 0;
                 if (fill.terminal()) agent.setPendingEntryJson(null);
+            } catch (SingleSymbolLiveEntry.MakerPending waiting) {
+                // The original persisted intent owns the order. Release the account lock before the next read.
+                if (dispatch != null) dispatch.maker(agent, waiting.intent().id(), waiting.nextCheckAtMillis(), null);
+                return null;
+            } catch (SingleSymbolLiveEntry.BelowMinimumMargin shortfall) {
+                if (!validWindow(window, marketStateStore.now(), symbol, marketVersion)) return null;
+                return pauseBelowMinimum(agent, symbol, direction, rules, fixedMargin, leverage, shortfall.required, now);
             } catch (SingleSymbolLiveEntry.EntryRiskException ex) {
                 String reason = truncate(ex.getMessage(), 500);
+                if (pending == null) {
+                    String code = reason == null ? null : reason.split(":", 2)[0];
+                    ExecutionSpan.finish("REJECTED", code != null && code.matches("ENTRY_[A-Z_0-9]{1,80}")
+                            ? code : "SKIP_ENTRY_RISK");
+                }
                 log.info("Single-symbol entry filtered agent={} symbol={} reason={}", agent.getId(), symbol, reason);
                 agent.setLastDecision("SKIP_ENTRY_RISK");
                 agent.setLastSummary(reason);
                 agent.setLastRunAt(now);
-                agent.setNextTradeAt(now.plusSeconds(60));
+                // 失效的报价只作废本轮方向。下一轮重算，其他风险拒绝保留原有冷却。
+                boolean changed = ex instanceof SingleSymbolEntryRisk.SignalChanged;
+                if (!changed) agent.setNextTradeAt(now.plusSeconds(60));
                 agent.setUpdatedAt(now);
-                agentRepository.save(agent);
+                var saved = agentRepository.save(agent);
+                if (changed && task != null) dispatch.waitingForMarket(task, saved);
                 steps.add(new AgentRunStep(2, "SIZING", "SKIPPED", reason, System.currentTimeMillis() - startMs));
                 return saveRun(agent, "SKIP_ENTRY_RISK", symbol, direction, reason, steps);
+            } catch (SingleSymbolLiveEntry.AuthorizationChanged revoked) {
+                ExecutionSpan.finish("REJECTED", "ENTRY_AUTHORIZATION_CHANGED");
+                // The newer agent record owns this decision. Never save our detached snapshot over it.
+                log.info("Single-symbol entry authorization changed agent={} symbol={}", agent.getId(), symbol);
+                return null;
             } catch (SingleSymbolLiveEntry.IntentPersistenceException ex) {
                 throw ex;
             } catch (RuntimeException ex) {
@@ -732,14 +1053,11 @@ public class SingleSymbolRealtimeTradingEngine {
                     System.currentTimeMillis() - startMs));
         }
 
-        // 若因 maxMktSz 封顶导致实际张数小于预算，按实际占用保证金记账
-        BigDecimal actualUsedMargin = orderMargin;
-        if ((entryClientId != null || cappedByMaxMktSz) && effectiveLeverage > 0) {
-            BigDecimal actualNotional = rules.contractValueInQuoteCurrencyForAudit()
-                    ? contractSize.multiply(rules.contractValue())
-                    : contractSize.multiply(rules.contractValue()).multiply(entryPrice);
-            actualUsedMargin = actualNotional.divide(BigDecimal.valueOf(effectiveLeverage), 4, RoundingMode.HALF_UP);
-        }
+        // 以成交张数入账。保证金预算、手续费缓冲和单笔损失上限都可能使最终张数低于预算。
+        BigDecimal openNotional = rules.contractValueInQuoteCurrencyForAudit()
+                ? contractSize.multiply(rules.contractValue())
+                : contractSize.multiply(rules.contractValue()).multiply(entryPrice);
+        BigDecimal actualUsedMargin = openNotional.divide(BigDecimal.valueOf(effectiveLeverage), 4, RoundingMode.HALF_UP);
 
         String leverTag = effectiveLeverage < agent.getMaxLeverage()
                 ? String.format("目标%dx→降级%dx", agent.getMaxLeverage(), effectiveLeverage)
@@ -747,9 +1065,6 @@ public class SingleSymbolRealtimeTradingEngine {
         String capTag = (cappedByMaxMktSz ? " [maxMktSz封顶]" : "")
                 + (cappedByAccountAvail ? " [按账户最大可用余额封顶]" : "");
 
-        BigDecimal openNotional = rules.contractValueInQuoteCurrencyForAudit()
-                ? contractSize.multiply(rules.contractValue())
-                : contractSize.multiply(rules.contractValue()).multiply(entryPrice);
         boolean staged = appliedIntent != null && appliedIntent.exitPolicyJson() != null;
         BigDecimal actualFee = staged ? confirmedEntryFee(symbol, orderId, contractSize) : null;
         BigDecimal openFeeUsdt = staged ? java.util.Objects.requireNonNullElse(actualFee, BigDecimal.ZERO)
@@ -770,21 +1085,71 @@ public class SingleSymbolRealtimeTradingEngine {
         agent.setLastRunAt(now);
         agent.setUpdatedAt(now);
         recordOpenedTrade(agent, symbol, direction, orderId, entryClientId, actualUsedMargin, effectiveLeverage, contractSize,
-                entryPrice, tpPrice, slPrice, openFeeUsdt, aiModel, decisionReason, signal, now, appliedIntent, rules, actualFee);
+                entryPrice, tpPrice, slPrice, openFeeUsdt, historicalModel, decisionReason, signal, now, appliedIntent, rules, actualFee);
         if (agent.getRunMode() != TradingAgentRunMode.PAPER && protection != null) {
-            protection.reconcile(agent, symbol);
+            protectPartialEntry(agent, symbol);
         }
 
         log.info("SingleSymbol agentId={} opened {} {} sz={} margin={} lever={}x tp={} sl={} ordId={}",
                 agent.getId(), symbol, direction, contractSize, fmt(actualUsedMargin), effectiveLeverage,
                 fmtPrice(tpPrice), fmtPrice(slPrice), orderId);
+        if (paper) ExecutionSpan.finish("SIMULATED", null);
         return saveRun(agent, "OPEN_" + direction, symbol, direction, agent.getLastSummary(), steps);
+    }
+
+    private record PositionMarket(Instant asOf, InMemoryMarketStateStore.SymbolMarketView view,
+                                  PriceObservation quote, PointInTimeClock clock) {
+        BigDecimal price() { return quote == null ? null : quote.price(); }
+        boolean current() { return quote != null && InMemoryMarketStateStore.freshPrice(quote.observedAt(), clock.now()); }
+    }
+
+    // A tick can cross the frozen PAPER stop or target and revert before the worker wakes.
+    // Price the touch only if it was the visible quote at arrival for this position and policy.
+    // No REST backfill, old generation, late prior tick or candle high/low can prove that touch.
+    private PositionMarket queuedPaperQuote(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade,
+                                             Work task, String symbol, Instant now) {
+        if (agent.getRunMode() != TradingAgentRunMode.PAPER || task == null || !task.protection()
+                || trade == null || trade.getOpenedAt() == null || task.route().version() != agent.getVersionNo()
+                || !sameMarket(symbol, task.marketVersion())) return null;
+        var event = task.trigger().event();
+        if (!(event instanceof MarketEvent.TickEvent || event instanceof MarketEvent.TradeEvent)
+                || !symbol.equals(event.symbol()) || event.receivedAt() == null || event.receivedAt().isAfter(now)
+                || !InMemoryMarketStateStore.freshPrice(event.eventTime(), now)
+                || !event.eventTime().isAfter(trade.getOpenedAt())
+                || agent.getUpdatedAt() != null && event.eventTime().isBefore(agent.getUpdatedAt())) return null;
+        var quote = marketStateStore.latestQuoteAt(symbol, event.receivedAt());
+        BigDecimal value = SingleSymbolEventDispatch.price(event);
+        if (quote == null || !quote.observedAt().equals(event.eventTime()) || value == null
+                || value.compareTo(quote.price()) != 0) return null;
+        return new PositionMarket(event.receivedAt(), null, quote, marketStateStore::now);
+    }
+
+    private PositionMarket positionMarket(String symbol, Instant asOf, PointInTimeClock clock) {
+        // 盘中现价只影响保护计算。评分特征必须来自同一时点前已经收盘且已收到的行情。
+        var quote = marketStateStore.latestQuoteAt(symbol, asOf);
+        if (quote == null && okxRestClient != null) {
+            var rest = resolveLivePrice(symbol);
+            asOf = clock.now();
+            quote = newerQuote(marketStateStore.latestQuoteAt(symbol, asOf), rest, asOf);
+        }
+        return new PositionMarket(asOf, marketStateStore.decisionSnapshot(symbol, asOf), quote, clock);
+    }
+
+    private static PriceObservation entryQuote(InMemoryMarketStateStore.SymbolMarketView view, Instant now) {
+        if (view == null || view.lastPrice() == null || view.lastPrice().signum() <= 0
+                || !InMemoryMarketStateStore.freshPrice(view.lastUpdateAt(), now)) return null;
+        return new PriceObservation(view.lastPrice(), view.lastUpdateAt());
+    }
+
+    private static PriceObservation newerQuote(PriceObservation feed, PriceObservation rest, Instant asOf) {
+        if (rest == null || !InMemoryMarketStateStore.freshPrice(rest.observedAt(), asOf)) return feed;
+        return feed == null || feed.observedAt().isBefore(rest.observedAt()) ? rest : feed;
     }
 
     /**
      * 持仓中主动风控离场检查（仅对未锁利的 stage=0 持仓生效）：
      * 1) 防线 2（零成本规则）：持仓超时（主流 90m / 山寨与 Meme 60m）且浮盈 < 0.15R → 超时死盘平仓；
-     * 2) 防线 1（硬指标先筛 + AI 终审）：持仓 >= 20m、浮亏 <= -0.50R、5m EMA20 与 15m 双双反转且 AI 判 CLOSE → 趋势反转平仓。
+     * 2) 趋势反转离场要求持仓时长、浮亏、5m EMA20 与 15m 方向同时满足。
      */
     void evaluateActivePositionExit(
             TradingAgentEntity agent,
@@ -792,8 +1157,17 @@ public class SingleSymbolRealtimeTradingEngine {
             String symbol,
             Instant now
     ) {
+        // 显式指定的回放时点仍需计入评估期间经过的时间。
+        var started = marketStateStore.now();
+        evaluateActivePositionExit(agent, activeTrade, symbol,
+                positionMarket(symbol, now, () -> now.plus(Duration.between(started, marketStateStore.now()))));
+    }
+
+    private void evaluateActivePositionExit(TradingAgentEntity agent, SingleSymbolTradeRecordEntity activeTrade,
+                                            String symbol, PositionMarket market) {
+        Instant now = market.asOf();
         if (activeTrade == null || activeTrade.getId() == null || activeTrade.getOpenedAt() == null) return;
-        if (systemClosedTrades.containsKey(activeTrade.getId())) return; // 已提交主动平仓，等待成交对账
+        if (systemExitReason(agent, activeTrade) != null) return; // 已提交主动平仓，等待成交对账
 
         BigDecimal entryPrice = activeTrade.getEntryPrice();
         if (entryPrice == null || entryPrice.signum() <= 0) return;
@@ -804,21 +1178,29 @@ public class SingleSymbolRealtimeTradingEngine {
         }
         if (initialRisk == null || initialRisk.signum() <= 0) return;
 
-        InMemoryMarketStateStore.SymbolMarketView view = marketStateStore.snapshot(symbol);
-        BigDecimal livePrice = resolveLivePrice(symbol, view);
+        var view = market.view();
+        BigDecimal livePrice = market.price();
         if (livePrice == null || livePrice.signum() <= 0) return;
 
         long heldMinutes = Duration.between(activeTrade.getOpenedAt(), now).toMinutes();
         boolean isLong = "long".equalsIgnoreCase(agent.getActivePositionSide());
         BigDecimal favorable = isLong ? livePrice.subtract(entryPrice) : entryPrice.subtract(livePrice);
+        if (journal != null && favorable.signum() < 0) {
+            journal.holding(new DecisionJournal.Holding(agent.getUserName(),
+                    agent.getRunMode() == TradingAgentRunMode.PAPER ? "PAPER" : activeTrade.getExchangeMode(),
+                    activeTrade.getId(), agent.getId(), activeTrade.getEntryClientId() == null
+                    ? activeTrade.getOrderId() : activeTrade.getEntryClientId(), symbol, agent.getActivePositionSide(),
+                    now, entryPrice, activeTrade.getSlPrice(), livePrice, favorable.divide(initialRisk, 6, RoundingMode.HALF_UP)));
+        }
         if (yellowLight != null) {
-            var action = yellowLight.evaluate(agent, activeTrade, symbol, livePrice, view, now, isLong, favorable, initialRisk);
+            var action = yellowLight.evaluate(agent, activeTrade, symbol, livePrice, view, now, isLong, favorable,
+                    initialRisk, market::current);
             if (action != null) {
                 log.info("黄灯预警 tradeId={} symbol={} side={} oppositeLead={} livePrice={} netMove={} stop={} action={}",
                         activeTrade.getId(), symbol, agent.getActivePositionSide(), action.lead(), livePrice,
                         action.netMove(), action.stop(), action.closeReason() == null ? "收紧止损" : action.closeReason());
                 if (action.closeReason() != null) {
-                    triggerSystemClose(agent, activeTrade, symbol, action.closeReason() + "，反向领先 " + action.lead(), now);
+                    triggerSystemClose(agent, activeTrade, symbol, market, action.closeReason() + "，反向领先 " + action.lead());
                     return;
                 }
                 if (agent.getRunMode() == TradingAgentRunMode.PAPER) {
@@ -830,45 +1212,35 @@ public class SingleSymbolRealtimeTradingEngine {
                 }
             }
         }
-        if (activeTrade.getProtectionStage() > 0 || agent.getRunMode() == TradingAgentRunMode.PAPER) return;
+        if (activeTrade.getProtectionStage() > 0 || !market.current()) return;
         double pnlR = favorable.divide(initialRisk, 4, RoundingMode.HALF_UP).doubleValue();
 
         BigDecimal atr14 = view == null ? null : computeAtr14(view.candles1m());
         SymbolProfile profile = SymbolProfile.classify(symbol, livePrice, view, atr14);
 
-        // 防线 2：超时无起色自动平仓（零 AI 成本；仅在已浮亏 < -0.10R 或 5m/15m 趋势已转反时平仓，避免持平状态白交双边换手费）
+        // 超时后仅在显著浮亏或 5m/15m 同时反转时离场。
+        boolean reversed = SingleSymbolMarketRules.hasConfirmedReversal(agent.getActivePositionSide(), livePrice,
+                directionCandles == null ? List.of() : directionCandles.cached(symbol, "5m", now),
+                view == null ? List.of() : view.candles1m(), now);
         long timeStopMinutes = (profile == SymbolProfile.MAJOR) ? TIME_STOP_MAJOR_MINUTES : TIME_STOP_ALT_MEME_MINUTES;
         if (heldMinutes >= timeStopMinutes && pnlR < 0.15) {
-            boolean shouldTimeStop = pnlR < TIME_STOP_LOSS_R_THRESHOLD;
-            if (!shouldTimeStop && view != null && view.candles1m() != null && !view.candles1m().isEmpty()) {
-                List<double[]> bars5m = SingleSymbolAiAdvisor.merge5mBars(List.of(), view.candles1m());
-                shouldTimeStop = SingleSymbolAiAdvisor.hasReversalTrigger(
-                        agent.getActivePositionSide(), livePrice, view.candles1m(), bars5m);
-            }
+            boolean shouldTimeStop = pnlR < TIME_STOP_LOSS_R_THRESHOLD || reversed;
             if (shouldTimeStop) {
                 String reason = String.format("超时无起色自动平仓(持仓%d分钟, 浮盈=%.2fR)", heldMinutes, pnlR);
-                triggerSystemClose(agent, activeTrade, symbol, reason, now);
+                triggerSystemClose(agent, activeTrade, symbol, market, reason);
                 return;
             }
         }
 
-        // 防线 1：趋势反转 AI 终审平仓（深度浮亏 <= -0.70R 满 15m 即可复审；中度浮亏 <= -0.50R 满 20m 复审，15m 冷却）
-        long minHoldForReview = pnlR <= REVERSAL_DEEP_LOSS_R_THRESHOLD ? REVERSAL_DEEP_HOLD_MINUTES : REVERSAL_MIN_HOLD_MINUTES;
-        if (aiAdvisor != null && heldMinutes >= minHoldForReview && pnlR <= REVERSAL_LOSS_R_THRESHOLD) {
+        long minHold = pnlR <= REVERSAL_DEEP_LOSS_R_THRESHOLD ? REVERSAL_DEEP_HOLD_MINUTES : REVERSAL_MIN_HOLD_MINUTES;
+        if (reversed && heldMinutes >= minHold && pnlR <= REVERSAL_LOSS_R_THRESHOLD) {
             Instant lastReview = lastReversalReviewAt.get(activeTrade.getId());
-            if (lastReview != null && Duration.between(lastReview, now).getSeconds() < REVERSAL_REVIEW_COOLDOWN_SECONDS) {
-                return;
-            }
-            lastReversalReviewAt.put(activeTrade.getId(), now);
-            SingleSymbolAiAdvisor.HoldingReviewDecision review = aiAdvisor.reviewOpenPosition(
-                    agent, symbol, agent.getActivePositionSide(), entryPrice, livePrice,
-                    activeTrade.getSlPrice(), activeTrade.getTpPrice(), pnlR, heldMinutes, view, atr14);
-            log.info("SingleSymbol reversal review agentId={} tradeId={} symbol={} held={}m pnlR={} close={} reason={}",
-                    agent.getId(), activeTrade.getId(), symbol, heldMinutes, String.format("%.2f", pnlR),
-                    review.shouldClose(), review.reason());
-            if (review.shouldClose()) {
-                String reason = String.format("趋势反转AI复判平仓(持仓%d分钟, %.2fR): %s", heldMinutes, pnlR, review.reason());
-                triggerSystemClose(agent, activeTrade, symbol, reason, now);
+            if (lastReview != null && Duration.between(lastReview, now).getSeconds() < REVERSAL_REVIEW_COOLDOWN_SECONDS) return;
+            String reason = String.format(Locale.ROOT, "趋势反转平仓(持仓%d分钟, %.2fR)，5m EMA20 与 15m 方向同时反转",
+                    heldMinutes, pnlR);
+            triggerSystemClose(agent, activeTrade, symbol, market, reason);
+            if (systemClosedTrades.containsKey(activeTrade.getId()) || market.current()) {
+                lastReversalReviewAt.put(activeTrade.getId(), now);
             }
         }
     }
@@ -877,30 +1249,25 @@ public class SingleSymbolRealtimeTradingEngine {
             TradingAgentEntity agent,
             SingleSymbolTradeRecordEntity activeTrade,
             String symbol,
-            String reason,
-            Instant now
+            PositionMarket market,
+            String reason
     ) {
+        if (!market.current()) return;
+        Instant now = market.asOf();
         if (agent.getRunMode() == TradingAgentRunMode.PAPER) {
             systemClosedTrades.put(activeTrade.getId(), reason);
             agent.setLastSummary(reason);
             return;
         }
-        if (okxOrderGateway == null) return;
+        if (systemExit == null || positionModeProvider == null) return;
         try {
-            OkxPositionMode mode = positionModeProvider == null ? OkxPositionMode.NET : positionModeProvider.positionMode();
-            String clOrdId = "CLOSE" + activeTrade.getId() + "T" + (now.toEpochMilli() % 1000000L);
-            Map<String, String> payload = new LinkedHashMap<>();
-            payload.put("instId", symbol);
-            payload.put("mgnMode", "isolated");
-            payload.put("autoCxl", "true");
-            payload.put("clOrdId", clOrdId);
             String posSide = agent.getActivePositionSide();
-            if (mode == OkxPositionMode.LONG_SHORT && posSide != null && !posSide.isBlank() && !"net".equalsIgnoreCase(posSide)) {
-                payload.put("posSide", posSide);
-            }
-            okxOrderGateway.closePosition(payload, TradingOperationContext.of(
-                    TradingOperationType.CLOSE_POSITION, agent.getUserName(), clOrdId, "MANUAL_CLOSE")
-                    .withDirection(posSide));
+            String cause = reason.startsWith("趋势反转") ? "TREND_REVERSAL"
+                    : reason.startsWith("超时") ? "TIME_STOP" : "YELLOW_LIGHT";
+            var mode = OkxPositionMode.forProtection(positionModeProvider, positionSnapshotService,
+                    activeTrade.getExchangeMode(), symbol, posSide, "isolated");
+            if (!systemExit.submit(agent, activeTrade, mode, market.price(),
+                    cause, market::current)) return;
             systemClosedTrades.put(activeTrade.getId(), reason);
             agent.setLastSummary(truncate("主动风控平仓中(" + symbol + "): " + reason, 500));
             agent.setUpdatedAt(now);
@@ -939,7 +1306,7 @@ public class SingleSymbolRealtimeTradingEngine {
     }
 
     /**
-     * 结合强平缓冲预估实际生效杠杆，供 AI 决策参考（避免把会被自动降级的 100x 传给 AI）。
+     * 结合强平缓冲预估实际生效杠杆。
      */
     static int estimateEffectiveLeverage(List<Integer> leverageCandidates, ExitPolicy policy) {
         if (leverageCandidates == null || leverageCandidates.isEmpty()) {
@@ -1096,8 +1463,22 @@ public class SingleSymbolRealtimeTradingEngine {
         }
     }
 
+    private AgentRunEntity pauseBelowMinimum(TradingAgentEntity agent, String symbol, String direction,
+            OkxInstrumentRules rules, BigDecimal orderMargin, int leverage, BigDecimal minMargin, Instant now) {
+        agent.setStatus(TradingAgentStatus.PAUSED);
+        ExecutionSpan.finish("REJECTED", "PAUSED_BELOW_MIN_SIZE");
+        agent.setLastDecision("PAUSED_BELOW_MIN_SIZE");
+        agent.setLastSummary(String.format(
+                "可用保证金 %s USDT × %dx 不足 %s 最小下单张数(minSz=%s，约需保证金 %s USDT)，自动暂停",
+                fmt(orderMargin), leverage, symbol, rules.minSize().toPlainString(), fmt(minMargin)));
+        agent.setUpdatedAt(now);
+        agentRepository.save(agent);
+        return saveRun(agent, "PAUSED_BELOW_MIN_SIZE", symbol, direction, agent.getLastSummary(), List.of());
+    }
+
     private AgentRunEntity skipAnalysis(TradingAgentEntity agent, String symbol, String direction, String decision,
                                         String reason, Instant now) {
+        ExecutionSpan.finish("REJECTED", decision);
         String summary = truncate(reason, 500);
         agent.setLastDecision(decision);
         agent.setLastSummary(summary);
@@ -1106,7 +1487,7 @@ public class SingleSymbolRealtimeTradingEngine {
         agent.setUpdatedAt(now);
         agentRepository.save(agent);
         return saveRun(agent, decision, symbol, direction, summary,
-                List.of(new AgentRunStep(1, "AI_ANALYSIS", "SKIPPED", summary, 0L)));
+                List.of(new AgentRunStep(1, "RULE_DECISION", "SKIPPED", summary, 0L)));
     }
 
     static boolean applyExchangeFill(SingleSymbolTradeRecordEntity trade, OkxInstrumentRules rules) {
@@ -1147,7 +1528,7 @@ public class SingleSymbolRealtimeTradingEngine {
             BigDecimal tpPrice,
             BigDecimal slPrice,
             BigDecimal openFeeUsdt,
-            String aiModel,
+            String historicalModel,
             String reason,
             SingleSymbolAiAdvisor.Signal signal,
             Instant openedAt, SingleSymbolLiveEntry.Intent intent, OkxInstrumentRules rules, BigDecimal actualFee
@@ -1163,13 +1544,16 @@ public class SingleSymbolRealtimeTradingEngine {
         rec.setLeverage(leverage);
         rec.setContractSize(contractSize);
         rec.setEntryPrice(entryPrice);
-        if (agent.getRunMode() == TradingAgentRunMode.PAPER) rec.setReferenceEntryPrice(entryPrice);
+        if (agent.getRunMode() == TradingAgentRunMode.PAPER) {
+            rec.setReferenceEntryPrice(entryPrice);
+            rec.setInitialStopPrice(slPrice);
+        }
         rec.setTpPrice(tpPrice);
         rec.setSlPrice(slPrice);
         rec.setFeeUsdt(openFeeUsdt == null ? BigDecimal.ZERO : openFeeUsdt.setScale(4, RoundingMode.HALF_UP));
         rec.setStatus("OPEN");
         rec.setSignal(signal);
-        rec.setAiModel(truncate(aiModel, 64));
+        rec.setAiModel(historicalModel == null ? null : truncate(historicalModel, 64));
         rec.setAnalysisReason(truncate(reason, 500));
         rec.setOpenedAt(openedAt);
         if (intent != null && intent.exitPolicyJson() != null) {
@@ -1180,9 +1564,24 @@ public class SingleSymbolRealtimeTradingEngine {
             rec.setActualEntryFeeUsdt(actualFee);
             applyExchangeFill(rec, rules);
         }
+        String key = entryClientId == null ? orderId : entryClientId;
+        DecisionJournal.Position event = null;
+        if (journal != null) {
+            var trace = DecisionTrace.current();
+            String scan = currentScanId();
+            var stage = agent.getRunMode() == TradingAgentRunMode.PAPER ? "PAPER_ENTRY" : "POSITION_OPEN";
+            var facts = DecisionJournal.fields("exchangeOrderId", orderId, "size", contractSize, "leverage", leverage,
+                    "margin", marginUsdt, "target", tpPrice, "stop", slPrice, "openedAt", openedAt, "fee", actualFee,
+                    "signal", trace == null ? Map.of() : trace.signal());
+            event = new DecisionJournal.Position(agent.getUserName(),journal.venue(),key,scan,agent.getId(),symbol,
+                    direction,stage,Instant.now(),entryPrice,facts);
+            rec.queueOpenReceipt(journal.venue(),journal.encode(event));
+        }
         persistLedger(agent, () -> {
             if (tradeRecordRepository != null) tradeRecordRepository.save(rec);
         });
+        DecisionTrace.link(key);
+        if (event != null) journal.position(event);
     }
 
     private void persistLedger(TradingAgentEntity agent, Runnable updateLedger) {
@@ -1226,10 +1625,12 @@ public class SingleSymbolRealtimeTradingEngine {
 
     private record ClosedRecord(SingleSymbolTradeRecordEntity trade, BigDecimal incrementalFee) {}
 
-    private int recentClosedLosses(Long agentId) {
-        if (tradeRecordRepository == null || agentId == null) return 0;
-        return (int) tradeRecordRepository.findTop6ByAgentIdAndStatusOrderByClosedAtDesc(agentId, "CLOSED").stream()
-                .limit(3)
+    private int recentClosedLosses(TradingAgentEntity agent, Instant now) {
+        if (tradeRecordRepository == null || agent.getId() == null) return 0;
+        var mode = agent.getRunMode() == TradingAgentRunMode.PAPER ? "PAPER"
+                : okxRestClient == null || okxRestClient.tradingMode() == null ? "UNKNOWN" : okxRestClient.tradingMode().name();
+        return (int) tradeRecordRepository.strategySettlements(agent.getId(), agent.getUserName(), mode, null,
+                        null, now, org.springframework.data.domain.PageRequest.of(0, 3)).stream()
                 .takeWhile(t -> t.getRealizedPnlUsdt() != null && t.getRealizedPnlUsdt().signum() < 0)
                 .count();
     }
@@ -1259,17 +1660,70 @@ public class SingleSymbolRealtimeTradingEngine {
             log.info("Fixed-symbol settlement tradeId={} actualNet={} theoreticalNet={} fee={} funding={}",
                     rec.getId(), realizedPnl, rec.getTheoreticalNetUsdt(), finalTotalFee, settlement.fundingFeeUsdt());
         }
+        String key = rec.getEntryClientId() == null ? rec.getOrderId() : rec.getEntryClientId();
+        String scan = currentScanId();
+        boolean paper = rec.getOrderId() != null && rec.getOrderId().startsWith("PAPER-");
+        // The local simulator stores the price change gross. OKX realizedPnl is already net.
+        BigDecimal journalNet = paper && realizedPnl != null ? realizedPnl.subtract(finalTotalFee) : realizedPnl;
+        DecisionJournal.Position event = null;
+        if (journal != null) {
+            event = new DecisionJournal.Position(rec.getUserName(),journal.venue(),key,scan,rec.getAgentId(),
+                    rec.getSymbol(),rec.getDirection(),paper ? "PAPER_EXIT" : "EXIT",Instant.now(),settlement.closePrice(),
+                    DecisionJournal.fields("openedAt",rec.getOpenedAt(),"closedAt",rec.getClosedAt(),"fee",finalTotalFee,
+                            "funding",settlement.fundingFeeUsdt(),"grossPnl",paper ? realizedPnl : null,"netPnl",journalNet));
+            rec.queueExitReceipt(journal.venue(),journal.encode(event));
+        }
         tradeRecordRepository.save(rec);
+        DecisionTrace.link(key);
+        if (event != null) journal.position(event);
         return new ClosedRecord(rec, incrementalFee);
     }
 
+    private boolean protectPartialEntry(TradingAgentEntity agent, String symbol) {
+        // A first fill still runs on the originating entry worker. Its immediate verification
+        // and protective orders get exactly the same admission priority as the recovery lane.
+        try (var priority = com.example.quant.crypto.OkxRequestPriority.protection(true)) {
+            boolean exiting;
+            try {
+                // Never wait for an entry cancellation before protecting the first confirmed fill.
+                protection.reconcile(agent, symbol);
+            } finally {
+                // A lost exit acknowledgement can still mean that the stop executed.
+                exiting = cancelExitingMaker(agent, symbol, false);
+            }
+            return exiting;
+        }
+    }
+
+    private boolean cancelExitingMaker(TradingAgentEntity agent, String symbol, boolean flat) {
+        if (agent.getPendingEntryJson() == null) return false;
+        var intent = liveEntry.pending(agent);
+        if (intent.makerPrice() == null || intent.makerPrice().signum() <= 0
+                || !symbol.equals(intent.symbol()) || !intent.side().equalsIgnoreCase(agent.getActivePositionSide())
+                || !protection.exitingMaker(agent, symbol, intent.id(), flat)) return false;
+        refreshPartialEntry(agent, symbol, false, true);
+        // The pre-cancel position is obsolete. A late fill can reopen a flat position or
+        // leave a residual after a stop. Reconcile it on this pass, under the same lock.
+        if (isPositionStillOpen(agent, symbol, null, null)) protection.reconcile(agent, symbol);
+        return true;
+    }
+
     boolean refreshPartialEntry(TradingAgentEntity agent, String symbol) {
+        return refreshPartialEntry(agent, symbol, false);
+    }
+
+    private boolean refreshPartialEntry(TradingAgentEntity agent, String symbol, boolean observeOnly) {
+        return refreshPartialEntry(agent, symbol, observeOnly, false);
+    }
+
+    private boolean refreshPartialEntry(TradingAgentEntity agent, String symbol, boolean observeOnly, boolean exiting) {
         if (agent.getPendingEntryJson() == null) return true;
         boolean applyingFill = false;
         try {
             var intent = liveEntry.pending(agent);
             if (!symbol.equals(intent.symbol())) return false;
-            var fill = liveEntry.reconcile(intent);
+            var fill = exiting ? liveEntry.cancelMakerForExit(intent, agent.getActiveOrderId(), agent.getActiveContractSize())
+                    : observeOnly ? liveEntry.observeMaker(intent) : liveEntry.reconcile(intent);
             if (!fill.orderId().equals(agent.getActiveOrderId()) || fill.quantity().signum() <= 0
                     || fill.quantity().compareTo(agent.getActiveContractSize()) < 0) return false;
             var record = tradeRecordRepository.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(agent.getId(), "OPEN")
@@ -1305,6 +1759,9 @@ public class SingleSymbolRealtimeTradingEngine {
                 tradeRecordRepository.save(record);
             });
             return fill.terminal();
+        } catch (SingleSymbolLiveEntry.MakerPending waiting) {
+            if (dispatch != null) dispatch.maker(agent, waiting.intent().id(), waiting.nextCheckAtMillis(), null);
+            return false;
         } catch (RuntimeException ex) {
             if (applyingFill) throw ex;
             log.warn("SingleSymbol 部分成交待对账 agentId={} symbol={}: {}", agent.getId(), symbol, ex.getMessage());
@@ -1312,11 +1769,11 @@ public class SingleSymbolRealtimeTradingEngine {
         }
     }
 
-    private boolean isPositionStillOpen(TradingAgentEntity agent, String symbol, SingleSymbolTradeRecordEntity trade) {
+    private boolean isPositionStillOpen(TradingAgentEntity agent, String symbol, SingleSymbolTradeRecordEntity trade,
+                                        PositionMarket paperMarket) {
         if (agent.getRunMode() == TradingAgentRunMode.PAPER) {
             // PAPER 模式下基于实时行情检查是否触及 TP/SL
-            InMemoryMarketStateStore.SymbolMarketView view = marketStateStore.snapshot(symbol);
-            BigDecimal price = resolveLivePrice(symbol, view);
+            BigDecimal price = paperMarket.price();
             if (price == null || agent.getActiveEntryPrice() == null) {
                 return true;
             }
@@ -1328,20 +1785,27 @@ public class SingleSymbolRealtimeTradingEngine {
                 systemClosedTrades.putIfAbsent(trade.getId(), "触及黄灯保护止损");
                 return false;
             }
-            BigDecimal pctMove = price.subtract(agent.getActiveEntryPrice())
-                    .divide(agent.getActiveEntryPrice(), 6, RoundingMode.HALF_UP)
-                    .multiply(BigDecimal.valueOf(100));
-            if (!isLong) {
-                pctMove = pctMove.negate();
+            // 旧单与新单一律沿用建仓时冻结的保护价。仅缺失的那一侧才回退到旧百分比。
+            BigDecimal entry = agent.getActiveEntryPrice();
+            BigDecimal stop = trade == null ? null : trade.getSlPrice();
+            if ((stop == null || stop.signum() <= 0) && trade != null) stop = trade.getInitialStopPrice();
+            if (stop == null || stop.signum() <= 0) {
+                stop = entry.multiply(BigDecimal.ONE.add((isLong ? slPct.negate() : slPct).movePointLeft(2)));
             }
-            return pctMove.compareTo(tpPct) < 0 && pctMove.compareTo(slPct.negate()) > 0;
+            BigDecimal target = trade == null ? null : trade.getTpPrice();
+            if (target == null || target.signum() <= 0) {
+                target = entry.multiply(BigDecimal.ONE.add((isLong ? tpPct : tpPct.negate()).movePointLeft(2)));
+            }
+            return isLong ? price.compareTo(stop) > 0 && price.compareTo(target) < 0
+                    : price.compareTo(stop) < 0 && price.compareTo(target) > 0;
         }
         return positionSnapshotService.verifiedPositions().stream()
                 .filter(position -> "isolated".equalsIgnoreCase(position.marginMode()))
                 .anyMatch(position -> PositionSideMatcher.matches(symbol, agent.getActivePositionSide(), null, position));
     }
 
-    private SingleSymbolClosedPosition resolveClosedPositionSettlement(TradingAgentEntity agent, String symbol) {
+    private SingleSymbolClosedPosition resolveClosedPositionSettlement(TradingAgentEntity agent, String symbol,
+                                                                      PositionMarket paperMarket) {
         if (agent.getRunMode() != TradingAgentRunMode.PAPER) {
             SingleSymbolTradeRecordEntity trade = tradeRecordRepository == null ? null : tradeRecordRepository
                     .findFirstByAgentIdAndStatusOrderByOpenedAtDesc(agent.getId(), "OPEN").orElse(null);
@@ -1418,9 +1882,9 @@ public class SingleSymbolRealtimeTradingEngine {
             }
             return null;
         }
-        // PAPER closes are valued at the observed market price.
-        InMemoryMarketStateStore.SymbolMarketView view = marketStateStore.snapshot(symbol);
-        BigDecimal exitPrice = resolveLivePrice(symbol, view);
+        // 判断触价与结算共用同一份观察，不再二次读取行情。
+        if (paperMarket == null) return null;
+        BigDecimal exitPrice = paperMarket.price();
         if (exitPrice == null || agent.getActiveEntryPrice() == null || agent.getActiveContractSize() == null) {
             return null;
         }
@@ -1430,25 +1894,25 @@ public class SingleSymbolRealtimeTradingEngine {
             delta = delta.negate();
         }
         BigDecimal baseUnits = agent.getActiveContractSize().multiply(rules.contractValue());
-        return new SingleSymbolClosedPosition(delta.multiply(baseUnits).setScale(4, RoundingMode.HALF_UP), null, exitPrice, Instant.now());
+        return new SingleSymbolClosedPosition(delta.multiply(baseUnits).setScale(4, RoundingMode.HALF_UP), null, exitPrice, paperMarket.asOf());
     }
 
-    private BigDecimal resolveLivePrice(String symbol, InMemoryMarketStateStore.SymbolMarketView view) {
-        if (view != null && view.lastPrice() != null && view.lastPrice().signum() > 0) {
-            return view.lastPrice();
-        }
+    private PriceObservation resolveLivePrice(String symbol) {
         try {
-            JsonNode data = okxRestClient.publicGet("/api/v5/market/ticker?instId=" + OkxRestClient.encode(symbol)).path("data");
-            if (data != null && data.isArray() && !data.isEmpty()) {
-                BigDecimal last = parseDecimal(data.get(0).path("last").asText("0"));
-                if (last.signum() > 0) {
-                    return last;
-                }
-            }
+            var response = okxRestClient.publicGet("/api/v5/market/ticker?instId=" + OkxRestClient.encode(symbol));
+            if (response == null || !"0".equals(response.path("code").asText())) return null;
+            var data = response.path("data");
+            if (!data.isArray() || data.size() != 1) return null;
+            var row = data.get(0);
+            var observedAt = Instant.ofEpochMilli(row.path("ts").asLong(0));
+            if (!symbol.equals(row.path("instId").asText())
+                    || !InMemoryMarketStateStore.freshPrice(observedAt, marketStateStore.now())) return null;
+            BigDecimal last = parseDecimal(row.path("last").asText("0"));
+            return last != null && last.signum() > 0 ? new PriceObservation(last, observedAt) : null;
         } catch (Exception ex) {
-            log.warn("SingleSymbol REST ticker fallback failed symbol={}: {}", symbol, ex.getMessage());
+            log.warn("SingleSymbol REST ticker fallback failed symbol={} cause={}", symbol, ex.getClass().getSimpleName());
+            return null;
         }
-        return null;
     }
 
     private OkxPositionMode resolvePositionMode() {
@@ -1551,6 +2015,11 @@ public class SingleSymbolRealtimeTradingEngine {
         return sum.divide(BigDecimal.valueOf(period), 12, RoundingMode.HALF_UP);
     }
 
+    private static String currentScanId() {
+        var scope = DecisionTrace.current();
+        return scope == null ? "rt-" + java.util.UUID.randomUUID() : scope.scan();
+    }
+
     private AgentRunEntity saveRun(
             TradingAgentEntity agent,
             String decision,
@@ -1563,12 +2032,12 @@ public class SingleSymbolRealtimeTradingEngine {
         run.setAgentId(agent.getId());
         run.setUserName(agent.getUserName());
         run.setAgentVersionNo(agent.getVersionNo());
-        run.setScanRunId("rt-" + Instant.now().toEpochMilli());
+        run.setScanRunId(currentScanId());
         run.setRunMode(agent.getRunMode().name());
         run.setDecision(decision);
         run.setSelectedInstId(symbol);
         run.setSelectedDirection(direction);
-        run.setLlmModel("REALTIME_SINGLE_SYMBOL");
+        run.setLlmModel(null);
         run.setSummaryReason(truncate(summary, 500));
         try {
             run.setStepsJson(objectMapper.writeValueAsString(steps));
@@ -1577,7 +2046,9 @@ public class SingleSymbolRealtimeTradingEngine {
         }
         run.setElapsedMs(0L);
         run.setCreatedAt(Instant.now());
-        return runRepository.save(run);
+        var saved = runRepository.save(run);
+        if (journal != null) journal.agentRun(run, null, steps);
+        return saved;
     }
 
     private AgentRunView toView(AgentRunEntity run) {

@@ -74,7 +74,7 @@ public class TradeOrderRecordService {
     @Transactional
     public void recordSubmitted(PendingOrder order, OrderRecordPayload payload) {
         try {
-            TradeOrderEntity entity = row(order, payload, "SUBMITTED", null);
+            TradeOrderEntity entity = submittedRow(order, payload);
             repository.save(entity);
             auditLogger.info(
                     "TRADE_ORDER_SUBMITTED",
@@ -88,6 +88,60 @@ public class TradeOrderRecordService {
                     order.instId(), payload.clOrdId(), ex.getMessage());
             auditLogger.warn("TRADE_ORDER_RECORD_FAILED", "trade_order", payload.clOrdId(), ex.getMessage(), null);
         }
+    }
+
+    @Transactional(readOnly = true)
+    public boolean hasAcknowledgedEntry(PendingOrder order, String clientId) {
+        String owner = AuthUserContext.currentUsername().orElseThrow();
+        String pending = order.id().toString();
+        var entries = repository.findByUserNameAndPendingOrderIdOrderByCreatedAtAsc(owner,pending).stream()
+                .filter(row -> owner.equals(row.getUserName()) && exchangeMode.equals(row.getExchangeMode())
+                        && pending.equals(row.getPendingOrderId()) && !row.isReduceOnly()
+                        && "ENTRY".equals(row.getOrderRole())).toList();
+        if (entries.isEmpty()) return false;
+        var entry = entries.get(0);
+        if (entries.size() != 1 || !order.instId().equals(entry.getInstId()) || !order.side().equals(entry.getSide())
+                || !clientId.equals(entry.getClOrdId()) || !order.externalOrderId().equals(entry.getOkxOrdId()))
+            throw new IllegalStateException("ACKNOWLEDGED_ENTRY_IDENTITY_CONFLICT");
+        return true;
+    }
+
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    public void recordRecovered(PendingOrder order, OrderRecordPayload payload,
+                                com.example.quant.okxtrade.OkxCurrentOrderService.OrderDetail detail) {
+        var entity = submittedRow(order, payload);
+        com.example.quant.okxtrade.OkxCurrentOrderSyncService.applyRecoveredEntry(entity, detail);
+        entity.setUpdatedAt(Instant.now());
+        repository.saveAndFlush(entity);
+    }
+
+    private TradeOrderEntity submittedRow(PendingOrder order, OrderRecordPayload payload) {
+        var expected = row(order, payload, "SUBMITTED", null);
+        var client = payload.clOrdId();
+        if (client == null || client.isBlank()) return expected;
+        var existing = repository.findFirstByUserNameAndClOrdIdAndExchangeMode(currentUsername(), client, exchangeMode);
+        if (existing.isEmpty()) return expected;
+        // A WS/current-order poll may win the race against the submit response. Bind only that
+        // exact entry, without discarding fills or regressing a terminal state to SUBMITTED.
+        var prior = existing.get();
+        if (!currentUsername().equals(prior.getUserName()) || !exchangeMode.equals(prior.getExchangeMode())
+                || !client.equals(prior.getClOrdId()) || !order.instId().equals(prior.getInstId())
+                || !"ENTRY".equals(prior.getOrderRole()) || prior.isReduceOnly() || !"ENTRY".equals(payload.orderRole())
+                || !payload.side().equals(prior.getSide()) || !payload.ordType().equalsIgnoreCase(prior.getOrdType())
+                || prior.getPosSide() != null && !prior.getPosSide().isBlank()
+                    && !prior.getPosSide().equalsIgnoreCase(payload.posSide())
+                || prior.getSize() == null || payload.size().compareTo(prior.getSize()) != 0
+                || prior.getOkxOrdId() != null && !prior.getOkxOrdId().equals(payload.okxOrdId())
+                || prior.getPendingOrderId() != null && !prior.getPendingOrderId().equals(expected.getPendingOrderId())
+                || prior.getTradePlanId() != null && !prior.getTradePlanId().equals(expected.getTradePlanId()))
+            throw new IllegalStateException("RECOVERED_ORDER_IDENTITY_CONFLICT");
+        prior.setOkxOrdId(payload.okxOrdId());
+        prior.setPosSide(payload.posSide());
+        prior.setTradePlanId(expected.getTradePlanId());
+        prior.setPendingOrderId(expected.getPendingOrderId());
+        prior.setTdMode(order.tdMode());
+        prior.setUpdatedAt(Instant.now());
+        return prior;
     }
 
     @Transactional

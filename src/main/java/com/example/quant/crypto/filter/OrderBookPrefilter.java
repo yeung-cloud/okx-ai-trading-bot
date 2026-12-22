@@ -26,18 +26,30 @@ public final class OrderBookPrefilter {
     }
 
     public FilterOutcome apply(FilterOutcome input, ScanContext ctx) {
+        long started = System.nanoTime();
+        try { return filter(input,ctx); }
+        finally { if (books != null) books.prefilterCompleted(System.nanoTime()-started); }
+    }
+
+    private FilterOutcome filter(FilterOutcome input, ScanContext ctx) {
         var passed = new ArrayList<FilterContext>();
         var rejected = new ArrayList<>(input.rejected());
         var candidates = input.passed();
         int unavailable = 0;
+        var observed = new java.util.LinkedHashMap<String, OrderBookLiquiditySnapshot>();
         input.funnel().recordStage("before_order_book", candidates.size());
+        if (books != null) books.preparePrefilter(candidates.stream().map(FilterContext::instId).toList());
         if (!candidates.isEmpty()) {
             var pool = Executors.newFixedThreadPool(Math.min(MAX_CONCURRENT, candidates.size()));
             try {
                 List<Callable<OrderBookLiquiditySnapshot>> tasks = candidates.stream()
                         .<Callable<OrderBookLiquiditySnapshot>>map(candidate -> () -> {
+                            if (ctx.isExpired()) return null;
+                            var local = books.prefilter(candidate.instId());
+                            if (local != null) return local;
                             awaitRequestSlot();
                             if (ctx.isExpired()) return null;
+                            books.prefilterRest();
                             return books.snapshot(candidate.instId(), ctx.requestTimeout());
                         }).toList();
                 var results = pool.invokeAll(tasks, ctx.remainingTime().toMillis(), TimeUnit.MILLISECONDS);
@@ -52,6 +64,7 @@ public final class OrderBookPrefilter {
                     } catch (ExecutionException ex) {
                         // Isolate a failed quote; its contract cannot qualify in this round.
                     }
+                    if (book != null && book.midPrice().signum() > 0) observed.put(candidate.instId(), book);
                     if (book != null && book.tradable()) {
                         passed.add(candidate);
                     } else {
@@ -75,7 +88,7 @@ public final class OrderBookPrefilter {
         }
         input.funnel().recordStage("after_order_book", passed.size());
         input.funnel().recordStage("order_book_unavailable", unavailable);
-        return new FilterOutcome(passed, rejected, input.funnel());
+        return new FilterOutcome(passed, rejected, input.funnel(), java.util.Map.copyOf(observed));
     }
 
     private synchronized void awaitRequestSlot() throws InterruptedException {

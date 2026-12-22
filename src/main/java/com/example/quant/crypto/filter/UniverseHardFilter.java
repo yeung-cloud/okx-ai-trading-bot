@@ -62,9 +62,9 @@ public class UniverseHardFilter {
             try {
                 r = filter.apply(input);
             } catch (RuntimeException ex) {
-                log.warn("UniverseFilter {} threw exception instId={} message={}",
-                        filter.name(), input.instId(), ex.getMessage());
-                r = FilterResult.reject(filter.name(), "FILTER_EXCEPTION:" + ex.getMessage());
+                log.warn("UniverseFilter {} threw exception instId={} cause={}",
+                        filter.name(), input.instId(), ex.getClass().getSimpleName());
+                r = FilterResult.reject(filter.name(), "FILTER_EXCEPTION:UNAVAILABLE");
             }
             if (!r.passed()) {
                 return new SingleOutcome(false, r);
@@ -86,9 +86,9 @@ public class UniverseHardFilter {
                 try {
                     r = filter.apply(ctx);
                 } catch (RuntimeException ex) {
-                    log.warn("UniverseFilter {} threw exception instId={} message={}",
-                            filter.name(), ctx.instId(), ex.getMessage());
-                    r = FilterResult.reject(filter.name(), "FILTER_EXCEPTION:" + ex.getMessage());
+                    log.warn("UniverseFilter {} threw exception instId={} cause={}",
+                            filter.name(), ctx.instId(), ex.getClass().getSimpleName());
+                    r = FilterResult.reject(filter.name(), "FILTER_EXCEPTION:UNAVAILABLE");
                 }
                 if (r.passed()) {
                     next.add(ctx);

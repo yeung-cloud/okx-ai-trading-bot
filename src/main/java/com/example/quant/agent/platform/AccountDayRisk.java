@@ -8,6 +8,7 @@ import com.example.quant.common.TradingDayResolver;
 import com.example.quant.ledger.AccountBillEntity;
 import com.example.quant.ledger.AccountBillRepository;
 import com.example.quant.ledger.TradeFillEntity;
+import com.example.quant.ledger.FillAttribution;
 import com.example.quant.ledger.TradeFillRepository;
 import com.example.quant.okxtrade.OkxInstrumentRulesProvider;
 import com.example.quant.order.PendingOrderEntity;
@@ -57,7 +58,19 @@ public class AccountDayRisk {
         this.exchangeOrders = exchangeOrders;
     }
 
-    public record Snapshot(BigDecimal realized, Map<String, BigDecimal> reservations) {
+    /** Only the unfilled part adds to reported position exposure. */
+    public record Remainder(String symbol, String side, BigDecimal held, BigDecimal unfilled, BigDecimal price) {}
+
+    public record Position(String symbol, String side) {}
+    public record Snapshot(BigDecimal realized, Map<String, BigDecimal> reservations, List<Remainder> remainders,
+                           Map<Position, BigDecimal> holdings) {
+        public Snapshot(BigDecimal realized, Map<String, BigDecimal> reservations, List<Remainder> remainders) {
+            this(realized, reservations, remainders, remainders.stream().collect(Collectors.toUnmodifiableMap(
+                    r -> new Position(r.symbol(), r.side()), Remainder::held, BigDecimal::add)));
+        }
+        public Snapshot(BigDecimal realized, Map<String, BigDecimal> reservations) {
+            this(realized, reservations, List.of());
+        }
         public BigDecimal reserved() {
             return reservations.values().stream().reduce(ZERO, BigDecimal::add);
         }
@@ -78,8 +91,17 @@ public class AccountDayRisk {
         }
     }
 
+    // The HTTP callback may be executing inside an older account transaction. A normal read
+    // would then miss a newer private WS commit on databases using repeatable-read.
+    @Transactional(readOnly = true, propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW,
+            noRollbackFor = Incomplete.class)
+    public void requireVerifiedFills(String owner, String mode) {
+        if (fills.hasUnverifiedFills(owner, mode)) throw new Incomplete("ACCOUNT_FILLS_UNVERIFIED");
+    }
+
     @Transactional(readOnly = true, noRollbackFor = Incomplete.class)
     public Snapshot read(String owner, String mode, LocalDate day, String currentEntry) {
+        requireVerifiedFills(owner, mode);
         Instant start = day.atStartOfDay(TradingDayResolver.BUSINESS_ZONE).toInstant();
         Instant end = day.plusDays(1).atStartOfDay(TradingDayResolver.BUSINESS_ZONE).toInstant();
         if (fills.existsByUserNameAndExchangeModeAndFillTimeGreaterThanEqual(owner, "UNKNOWN", start)
@@ -96,16 +118,18 @@ public class AccountDayRisk {
             book.fixedTrade(trade, details.getOrDefault(trade.getId(), List.of()));
         }
         book.ordinary(mode, closes.findByUserNameAndStatus(owner, "CLOSED"),
-                fills.findByUserNameAndExchangeMode(owner, mode));
+                FillAttribution.forOwner(fills, owner, mode));
         book.reservations(owner, mode, currentEntry);
         book.funding(bills.findByUserNameAndExchangeMode(owner, mode));
-        return new Snapshot(book.net, Map.copyOf(book.reserved));
+        return new Snapshot(book.net, Map.copyOf(book.reserved), List.copyOf(book.working), Map.copyOf(book.held));
     }
 
     private final class Book {
         final Instant start;
         final Instant end;
         final Map<String, BigDecimal> reserved = new HashMap<>();
+        final List<Remainder> working = new ArrayList<>();
+        final Map<Position, BigDecimal> held = new HashMap<>();
         final Set<Key> fixedOrders = new HashSet<>();
         final Set<Key> seenFills = new HashSet<>();
         final Set<String> managed = new HashSet<>();
@@ -163,6 +187,9 @@ public class AccountDayRisk {
                 throw unsettled();
             var loss = SingleSymbolEntryRisk.lossPerContract(trade.getEntryPrice(), trade.getInitialStopPrice(),
                     ExitPolicy.fromJson(trade.getExitPolicyJson()), instruments.rules(symbol));
+            if (!"LONG".equalsIgnoreCase(trade.getDirection()) && !"SHORT".equalsIgnoreCase(trade.getDirection()))
+                throw unsettled();
+            hold(symbol, "LONG".equalsIgnoreCase(trade.getDirection()) ? "buy" : "sell", remaining);
             reserve(symbol, loss.multiply(remaining));
         }
 
@@ -296,6 +323,8 @@ public class AccountDayRisk {
                 loss = plan.risk().estimatedNetStopLossAmount();
             }
             var facts = lifecycle.getOrDefault(row.getId(), List.of());
+            boolean preSubmission = Set.of("BUDGET_RESERVED", "CONFIRMING", "CONFIRMED").contains(row.getStatus());
+            if (facts.isEmpty() && !preSubmission) throw new Incomplete("ACCOUNT_ENTRY_UNRESOLVED");
             if (!facts.isEmpty() && !Set.of("SUBMITTING", "SUBMITTED", "UNKNOWN_SUBMIT_STATUS").contains(row.getStatus())) {
                 BigDecimal entered = ZERO;
                 BigDecimal exited = ZERO;
@@ -309,6 +338,7 @@ public class AccountDayRisk {
                 var quantity = order.executableContractQuantity();
                 if (quantity == null || quantity.signum() <= 0 || loss == null || entered.compareTo(quantity) > 0
                         || entered.compareTo(exited) <= 0) throw unsettled();
+                hold(row.getInstId(), order.side(), entered.subtract(exited));
                 // Protection can be live while the unfilled entry remainder is still working.
                 boolean terminal = entered.compareTo(quantity) == 0;
                 if (!terminal && !blank(order.externalOrderId())) {
@@ -318,10 +348,24 @@ public class AccountDayRisk {
                             && ("CANCELED".equals(entry.getStatus()) || "PARTIALLY_FILLED_CANCELED".equals(entry.getStatus()))
                             && entry.getFilledSize() != null && entered.compareTo(entry.getFilledSize()) == 0;
                 }
+                if (!terminal) {
+                    var price = order.price();
+                    if (plan != null && plan.risk() != null && plan.risk().estimatedEntryPrice() != null) {
+                        var estimate = plan.risk().estimatedEntryPrice();
+                        price = price == null ? estimate : price.max(estimate);
+                    }
+                    working.add(new Remainder(row.getInstId(), order.side(), entered.subtract(exited),
+                            quantity.subtract(entered), price));
+                }
                 var remaining = (terminal ? entered : quantity).subtract(exited);
                 loss = loss.multiply(remaining).divide(quantity, 12, RoundingMode.CEILING);
             }
             reserve(row.getInstId(), loss);
+        }
+
+        void hold(String symbol, String side, BigDecimal quantity) {
+            if (!"buy".equalsIgnoreCase(side) && !"sell".equalsIgnoreCase(side)) throw unsettled();
+            held.merge(new Position(symbol, side.toLowerCase(java.util.Locale.ROOT)), quantity, BigDecimal::add);
         }
 
         void reserve(String symbol, BigDecimal amount) {

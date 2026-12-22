@@ -45,7 +45,7 @@ public class NewsDirectionGuard {
 
     private Comparison compare(String symbol, Instant now, double btc5mRange, double btc1mRange, boolean highImpactOnly) {
         var macro = calendar.quietWindow(now);
-        List<Event> matching = store.recent(now).stream().filter(e -> e.covers(symbol)).toList();
+        List<Event> matching = store.tradingEvents(now).stream().filter(e -> e.covers(symbol)).toList();
         String latest = recentSummary(matching, now);
         String strictSkip = null;
         if (macro.isPresent()) {
@@ -111,7 +111,7 @@ public class NewsDirectionGuard {
 
     public Status status(String symbol, Instant now) {
         var macro = calendar.quietWindow(now);
-        var events = store.recent(now).stream().filter(e -> recentHigh(e, now))
+        var events = store.tradingEvents(now).stream().filter(e -> recentHigh(e, now))
                 .filter(e -> symbol == null || symbol.isBlank() || e.covers(symbol)).toList();
         return new Status(macro.isPresent(), macro.orElse(null), events, fetcher.sourceStatus());
     }

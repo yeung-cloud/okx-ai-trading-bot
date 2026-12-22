@@ -34,15 +34,31 @@ public class OkxMarketService {
     }
 
     public List<ContractCandle> candles(String instId, String bar, int limit, Duration timeout) {
+        return confirmedCandles(requestCandles(instId, bar, limit, timeout));
+    }
+
+    /** Optional public read. Require the active bucket and an unbroken chain of confirmed preceding bars. */
+    public List<ContractCandle> prepareDirection(String symbol, String bar, int seconds, Instant end, Duration timeout) {
+        JsonNode root = requestCandles(symbol,bar,120,timeout);
+        var candles = confirmedCandles(root);
+        if (!ScanCandleCache.complete(root,candles,120,end,seconds)) return List.of();
+        var bounds = marketTimeWindow();
+        if (bounds != null && (bounds.earliest().isBefore(end)
+                || !bounds.latest().isBefore(end.plusSeconds(seconds)))) return List.of();
+        return List.copyOf(candles);
+    }
+
+    OkxRestClient.TimeRange marketTimeWindow() { return okxRestClient.marketTimeWindow(); }
+
+    JsonNode requestCandles(String instId, String bar, int limit, Duration timeout) {
         String normalizedBar = normalizeBar(bar);
         String path = "/api/v5/market/candles?instId="
                 + OkxRestClient.encode(instId)
                 + "&bar=" + OkxRestClient.encode(normalizedBar)
                 + "&limit=" + Math.max(1, Math.min(300, limit));
-        JsonNode root = timeout == null
+        return timeout == null
                 ? okxRestClient.publicGet(path)
                 : okxRestClient.publicGet(path, timeout);
-        return confirmedCandles(root);
     }
 
     public List<ContractCandle> historicalCandlesBefore(String instId, String bar, Instant before) {
@@ -83,7 +99,7 @@ public class OkxMarketService {
         }
     }
 
-    private static List<ContractCandle> confirmedCandles(JsonNode root) {
+    static List<ContractCandle> confirmedCandles(JsonNode root) {
         List<ContractCandle> candles = new ArrayList<>();
         for (JsonNode item : root.path("data")) {
             if (!item.isArray() || item.size() < 9 || !"1".equals(item.get(8).asText())) {

@@ -197,6 +197,7 @@ class ProfitProtectionLifecycleTest {
                 sl.put("posSide", "long");
                 sl.put("sz", "10");
                 sl.put("slTriggerPx", initialStop.toPlainString());
+                sl.put("slOrdPx","-1");
                 live.put(slClientId, sl);
             }
         }
@@ -219,16 +220,19 @@ class ProfitProtectionLifecycleTest {
             if (payload.get("algoClOrdId").equals(slClientId)) {
                 stopPrice = new BigDecimal(payload.get("slTriggerPx"));
             }
-            return new ObjectMapper().createObjectNode().putArray("data").addObject()
-                    .put("algoId", "algo-" + payload.get("algoClOrdId"));
+            ObjectNode response = new ObjectMapper().createObjectNode().put("code", "0");
+            response.putArray("data").addObject().put("sCode", "0")
+                    .put("algoId", "algo-" + payload.get("algoClOrdId")).put("algoClOrdId", payload.get("algoClOrdId"));
+            return response;
         }
 
         @Override
         public JsonNode currentAlgoOrders(Map<String, String> payload) {
-            ObjectNode root = new ObjectMapper().createObjectNode();
+            ObjectNode root = new ObjectMapper().createObjectNode().put("code", "0");
             var data = root.putArray("data");
             for (Map<String, String> item : live.values()) {
                 ObjectNode node = data.addObject()
+                        .put("algoId", "algo-" + item.get("algoClOrdId"))
                         .put("algoClOrdId", item.getOrDefault("algoClOrdId", ""))
                         .put("instId", item.getOrDefault("instId", INST_ID))
                         .put("side", item.getOrDefault("side", "sell"))
@@ -236,7 +240,7 @@ class ProfitProtectionLifecycleTest {
                         .put("state", "live")
                         .put("sz", item.getOrDefault("sz", "0"));
                 if (item.containsKey("slTriggerPx")) {
-                    node.put("slTriggerPx", item.get("slTriggerPx"));
+                    node.put("slTriggerPx", item.get("slTriggerPx")).put("slOrdPx",item.get("slOrdPx"));
                 }
                 if (item.containsKey("tpTriggerPx")) {
                     node.put("tpTriggerPx", item.get("tpTriggerPx"));
@@ -248,14 +252,15 @@ class ProfitProtectionLifecycleTest {
         @Override
         public JsonNode queryAlgoOrder(Map<String, String> payload) {
             String id = payload.get("algoClOrdId");
+            ObjectNode root = new ObjectMapper().createObjectNode().put("code", "0");
             if (!slClientId.equals(id) || stopPrice == null) {
-                return new ObjectMapper().createObjectNode().putArray("data");
+                root.putArray("data");
+                return root;
             }
-            ObjectNode root = new ObjectMapper().createObjectNode();
             root.putArray("data").addObject()
                     .put("algoId", "algo-1")
                     .put("algoClOrdId", id)
-                    .put("slTriggerPx", stopPrice.toPlainString());
+                    .put("slTriggerPx", stopPrice.toPlainString()).put("slOrdPx","-1");
             return root;
         }
 

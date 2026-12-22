@@ -5,6 +5,44 @@ import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface TradingAgentRepository extends JpaRepository<TradingAgentEntity, Long> {
+    // Scalar projection bypasses a potentially stale managed agent in the current persistence context.
+    @org.springframework.data.jpa.repository.Query("""
+            select a.revision from TradingAgentEntity a
+            where a.id=:id and a.userName=:owner and a.status=:status and a.archivedAt is null
+              and a.runMode=com.example.quant.agent.platform.TradingAgentRunMode.AUTO
+              and a.mode=com.example.quant.agent.platform.TradingAgentMode.MULTI_SYMBOL
+            """)
+    Optional<Long> executionRevision(Long id, String owner, TradingAgentStatus status);
+
+    @org.springframework.data.jpa.repository.Query("""
+            select a.revision from TradingAgentEntity a
+            where a.id=:id and a.userName=:owner and a.status=:status and a.archivedAt is null
+              and a.runMode=com.example.quant.agent.platform.TradingAgentRunMode.MANUAL_CONFIRM
+              and a.mode=com.example.quant.agent.platform.TradingAgentMode.MULTI_SYMBOL
+            """)
+    Optional<Long> manualExecutionRevision(Long id,String owner,TradingAgentStatus status);
+
+    @org.springframework.data.jpa.repository.Query("""
+            select a.revision from TradingAgentEntity a
+            where a.id=:id and a.userName=:owner and a.status=com.example.quant.agent.platform.TradingAgentStatus.RUNNING
+              and a.archivedAt is null and a.exitOnly=false
+              and a.runMode=com.example.quant.agent.platform.TradingAgentRunMode.AUTO
+              and a.mode=com.example.quant.agent.platform.TradingAgentMode.SINGLE_SYMBOL
+              and a.pendingEntryJson is not null and (a.activePositionSide is null or trim(a.activePositionSide)='')
+            """)
+    Optional<Long> fixedExecutionRevision(Long id, String owner);
+
+    /** Pre-leverage fence. No entry intent has yet been attached to the agent. */
+    @org.springframework.data.jpa.repository.Query("""
+            select a.revision from TradingAgentEntity a
+            where a.id=:id and a.userName=:owner and a.status=com.example.quant.agent.platform.TradingAgentStatus.RUNNING
+              and a.archivedAt is null and a.exitOnly=false and a.activeSymbol=:symbol
+              and a.runMode=com.example.quant.agent.platform.TradingAgentRunMode.AUTO
+              and a.mode=com.example.quant.agent.platform.TradingAgentMode.SINGLE_SYMBOL
+              and a.pendingEntryJson is null and (a.activePositionSide is null or trim(a.activePositionSide)='')
+            """)
+    Optional<Long> fixedApprovalRevision(Long id, String owner, String symbol);
+
     // Serialize memory mutations even when the agent has no memory rows yet.
     @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
     @org.springframework.data.jpa.repository.Query("select a from TradingAgentEntity a where a.id = :id and a.userName = :owner")

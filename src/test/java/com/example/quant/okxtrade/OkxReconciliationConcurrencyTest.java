@@ -106,6 +106,7 @@ class OkxReconciliationConcurrencyTest {
         var competing = new CountDownLatch(1);
         var workers = Executors.newFixedThreadPool(2);
         when(exchange.orderDetail("BTC-USDT-SWAP", "committing", null)).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void beforeCommit(boolean readOnly) {
@@ -200,14 +201,15 @@ class OkxReconciliationConcurrencyTest {
             var independentRead = new TransactionTemplate(transactions);
             independentRead.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
             when(exchange.orderDetail("BTC-USDT-SWAP", "second", null)).thenAnswer(call -> {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
                 String committed = independentRead.execute(tx -> orders.findById(first.getId()).orElseThrow().getStatus());
                 assertThat(committed).isEqualTo("CANCELED");
-                throw new IllegalStateException("OKX HTTP 429 (50011)");
+                throw new IllegalStateException("OKX HTTP 429 (50011) upstream diagnostic");
             });
             var result = AuthUserContext.callAs("admin", sync::syncOnce);
             assertThat(result.errorMessage()).isEqualTo("ORDER_RECONCILIATION_REQUIRED:1");
             assertThat(orders.findById(first.getId()).orElseThrow().getStatus()).isEqualTo("CANCELED");
-            assertThat(orders.findById(second.getId()).orElseThrow().getErrorMessage()).contains("429");
+            assertThat(orders.findById(second.getId()).orElseThrow().getErrorMessage()).contains("429").doesNotContain("upstream diagnostic");
         } finally {
             orders.deleteById(first.getId());
             orders.deleteById(second.getId());

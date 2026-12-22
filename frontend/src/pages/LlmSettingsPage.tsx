@@ -209,7 +209,7 @@ export function LlmSettingsPage() {
 
       <div className="mt-4">
         <Alert severity="info">
-          {t('后续创建并运行个人交易 Agent 时，将优先使用此处启用的大模型 API；费用与速率限制归属你自己的 API 账号，互不影响。')}
+          {t('模型仅用于研究和复盘。自动研究还需服务端明确授权当前用户、盘面和模型。启用后，调用费用由对应 API 账号承担。')}
         </Alert>
       </div>
 

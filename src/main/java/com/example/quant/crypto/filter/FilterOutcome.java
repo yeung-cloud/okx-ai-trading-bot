@@ -1,6 +1,8 @@
 package com.example.quant.crypto.filter;
 
 import java.util.List;
+import java.util.Map;
+import com.example.quant.agent.market.OrderBookLiquiditySnapshot;
 
 /**
  * UniverseHardFilter 批量执行结果。
@@ -12,8 +14,12 @@ import java.util.List;
 public record FilterOutcome(
         List<FilterContext> passed,
         List<RejectedCandidate> rejected,
-        FilterFunnel funnel
+        FilterFunnel funnel,
+        Map<String, OrderBookLiquiditySnapshot> books
 ) {
+    public FilterOutcome(List<FilterContext> passed, List<RejectedCandidate> rejected, FilterFunnel funnel) {
+        this(passed, rejected, funnel, Map.of());
+    }
     public record RejectedCandidate(FilterContext context, FilterResult rejection) {
     }
 }

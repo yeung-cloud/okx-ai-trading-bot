@@ -45,7 +45,50 @@ public class TradeFillEntity extends com.example.quant.common.ExchangeScoped {
     private BigDecimal fillPnl;
     @Column(name = "fill_time", nullable = false)
     private Instant fillTime;
+    @Column(name = "journal_pending", updatable = false)
+    private Boolean journalPending;
+    @Column(name = "journal_role", length = 64, updatable = false)
+    private String journalRole;
+    @Column(name = "journal_reference", precision = 38, scale = 18, updatable = false)
+    private BigDecimal journalReference;
+    @Column(name = "exchange_fill_time", updatable = false)
+    private Instant executionTime;
 
+    /** A detached accounting view. The immutable exchange receipt retains its original provenance. */
+    TradeFillEntity attributedTo(String pendingId) {
+        var view = new TradeFillEntity();
+        view.setExchangeMode(getExchangeMode());
+        view.userName = userName;
+        view.tradePlanId = tradePlanId;
+        view.pendingOrderId = pendingId;
+        view.instId = instId;
+        view.ordId = ordId;
+        view.clOrdId = clOrdId;
+        view.tradeId = tradeId;
+        view.side = side;
+        view.posSide = posSide;
+        view.fillPrice = fillPrice;
+        view.fillSize = fillSize;
+        view.fee = fee;
+        view.feeCurrency = feeCurrency;
+        view.fillPnl = fillPnl;
+        view.fillTime = fillTime;
+        view.executionTime = executionTime;
+        return view;
+    }
+
+    void queueJournal(String role, BigDecimal reference, Instant executed) {
+        journalRole = role;
+        journalReference = reference != null && reference.signum() > 0 ? reference : null;
+        executionTime = executed;
+        journalPending = true;
+    }
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public Instant getExecutionTime() { return executionTime; }
+    BigDecimal getJournalReference() { return journalReference; }
+
+    Long rowId() { return id; }
     public String getTradeId() { return tradeId; }
     public String getUserName() { return userName; }
     public String getTradePlanId() { return tradePlanId; }
@@ -60,7 +103,7 @@ public class TradeFillEntity extends com.example.quant.common.ExchangeScoped {
     public BigDecimal getFee() { return fee; }
     public String getFeeCurrency() { return feeCurrency; }
     public BigDecimal getFillPnl() { return fillPnl; }
-    public Instant getFillTime() { return fillTime; }
+    public Instant getFillTime() { return executionTime == null ? fillTime : executionTime; }
     public void setUserName(String value) { userName = value; }
     public void setTradePlanId(String value) { tradePlanId = value; }
     public void setPendingOrderId(String value) { pendingOrderId = value; }

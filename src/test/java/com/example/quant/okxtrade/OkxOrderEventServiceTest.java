@@ -19,6 +19,26 @@ import org.junit.jupiter.api.Test;
 class OkxOrderEventServiceTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"fillFee","fillPnl","fillTime","fillFeeCcy","tradeId","fillPx","fillSz"})
+    void incompleteExecutionsNeedVerifiedRestFactsInsteadOfAnInventedZeroOrTimestamp(String field) {
+        var row = order("SUBMITTED",null);
+        var repository = mock(TradeOrderRepository.class);
+        var ledger = mock(TradeFillLedgerService.class);
+        when(repository.findFirstByUserNameAndOkxOrdIdAndExchangeMode("alice","ord-1","UNKNOWN"))
+                .thenReturn(Optional.of(row));
+        var service = new OkxOrderEventService(repository,ledger);
+        var message = (com.fasterxml.jackson.databind.node.ObjectNode) event("filled","10","2000","trade-a");
+        if (field.equals("tradeId") || field.equals("fillFeeCcy")) message.remove(field);
+        else message.put(field, "bad-data");
+        assertThat(AuthUserContext.callAs("alice",() -> service.apply(message))).isTrue();
+        assertThat(row.getStatus()).isEqualTo("fillSz".equals(field) ? "RECONCILING" : "FILLED");
+        assertThat(row.isFillFactsPending()).isTrue();
+        assertThat(row.getErrorMessage()).isEqualTo("fillSz".equals(field)
+                ? "TERMINAL_FILLS_INCOMPLETE" : "FILL_FACTS_INCOMPLETE");
+        org.mockito.Mockito.verifyNoInteractions(ledger);
+    }
+
     @Test
     void ignoresDuplicateAndOlderEventsAfterFilled() throws Exception {
         TradeOrderEntity order = order("SUBMITTED", null);

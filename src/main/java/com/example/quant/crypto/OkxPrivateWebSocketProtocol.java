@@ -29,6 +29,15 @@ final class OkxPrivateWebSocketProtocol {
     private volatile String reason = "NOT_CONNECTED";
     private volatile Instant lastMessageAt;
     private Consumer<String> sender;
+    private Updates updates;
+    private boolean bootstrapPending;
+
+    interface Updates {
+        void changed(String channel, JsonNode rows, Instant receivedAt);
+        void bootstrap();
+    }
+
+    void updates(Updates callbacks) { this.updates = callbacks; }
 
     OkxPrivateWebSocketProtocol(ObjectMapper objectMapper, OkxSigner signer,
                                 OkxOrderEventService orderEvents, BooleanSupplier reconciliation,
@@ -51,6 +60,7 @@ final class OkxPrivateWebSocketProtocol {
     synchronized void open(OkxAccountBindingService.OkxCredentials credentials, Consumer<String> nextSender) {
         sender = nextSender;
         subscribed.clear();
+        bootstrapPending = false;
         lastMessageAt = clock.instant();
         state = OkxPrivateWebSocketState.AUTHENTICATING;
         reason = "WS_LOGIN_PENDING";
@@ -95,7 +105,15 @@ final class OkxPrivateWebSocketProtocol {
             return;
         }
         String channel = root.path("arg").path("channel").asText("");
-        if ("orders".equals(channel) && root.path("data").isArray()) {
+        if (updates != null) {
+            if (!REQUIRED_CHANNELS.contains(channel) || state != OkxPrivateWebSocketState.SUBSCRIBING
+                    && state != OkxPrivateWebSocketState.READY) return;
+            if (!root.path("data").isArray()) {
+                fail("MALFORMED_PRIVATE_UPDATE");
+                return;
+            }
+            AuthUserContext.runAs(owner, () -> updates.changed(channel,root.path("data"),lastMessageAt));
+        } else if ("orders".equals(channel) && root.path("data").isArray()) {
             AuthUserContext.runAs(owner, () -> root.path("data").forEach(orderEvents::apply));
         } else if (("positions".equals(channel) || "account".equals(channel))
                 && root.path("data").isArray()) {
@@ -140,6 +158,7 @@ final class OkxPrivateWebSocketProtocol {
     }
 
     private void onLogin(JsonNode root) {
+        if (state != OkxPrivateWebSocketState.AUTHENTICATING) return;
         if (!"0".equals(root.path("code").asText(""))) {
             state = OkxPrivateWebSocketState.FAILED;
             reason = "WS_LOGIN_FAILED:" + compact(root.path("code").asText("UNKNOWN"));
@@ -158,28 +177,35 @@ final class OkxPrivateWebSocketProtocol {
     }
 
     private void onSubscribed(JsonNode root) {
-        if (state != OkxPrivateWebSocketState.SUBSCRIBING) {
+        if (state != OkxPrivateWebSocketState.SUBSCRIBING || bootstrapPending) {
             return;
         }
         String channel = root.path("arg").path("channel").asText("");
+        if (!"0".equals(root.path("code").asText("0"))
+                || !"account".equals(channel) && !"SWAP".equals(root.path("arg").path("instType").asText("SWAP"))) {
+            fail("PRIVATE_SUBSCRIPTION_REJECTED");
+            return;
+        }
         if (REQUIRED_CHANNELS.contains(channel)) {
             subscribed.add(channel);
         }
         if (!subscribed.containsAll(REQUIRED_CHANNELS)) {
             return;
         }
+        bootstrapPending = true;
+        reason = "REST_RECONCILIATION_PENDING";
         try {
-            if (reconciliation.getAsBoolean()) {
-                state = OkxPrivateWebSocketState.READY;
-                reason = "AUTHENTICATED_SUBSCRIBED_RECONCILED";
-            } else {
-                state = OkxPrivateWebSocketState.DEGRADED;
-                reason = "REST_RECONCILIATION_FAILED";
-            }
+            if (updates != null) updates.bootstrap();
+            else reconciled(reconciliation.getAsBoolean());
         } catch (RuntimeException ex) {
-            state = OkxPrivateWebSocketState.DEGRADED;
-            reason = "REST_RECONCILIATION_FAILED";
+            reconciled(false);
         }
+    }
+
+    synchronized void reconciled(boolean ready) {
+        if (state != OkxPrivateWebSocketState.SUBSCRIBING && state != OkxPrivateWebSocketState.READY) return;
+        state = ready ? OkxPrivateWebSocketState.READY : OkxPrivateWebSocketState.DEGRADED;
+        reason = ready ? "AUTHENTICATED_SUBSCRIBED_RECONCILED" : "REST_RECONCILIATION_FAILED";
     }
 
     private void send(JsonNode message) {

@@ -52,10 +52,12 @@ public class LedgerPnlService {
         if (!synced) {
             return new Summary(null, null, null, null, null, "LEDGER_SYNC_REQUIRED");
         }
+        if (fills.hasUnverifiedFills(owner, exchangeMode))
+            return new Summary(null,null,null,null,null,"ACCOUNT_FILLS_UNVERIFIED");
         if (pendingOrderIds == null || pendingOrderIds.isEmpty()) {
             return new Summary(null, null, null, null, null, "NO_AUTO_TRADE_LIFECYCLE");
         }
-        List<TradeFillEntity> scopedFills = fills.findByUserNameAndExchangeMode(owner, exchangeMode).stream()
+        List<TradeFillEntity> scopedFills = FillAttribution.forOwner(fills, owner, exchangeMode).stream()
                 .filter(fill -> pendingOrderIds.contains(fill.getPendingOrderId()))
                 .filter(LedgerPnlService::traceable)
                 .toList();
@@ -97,7 +99,9 @@ public class LedgerPnlService {
         if (!ledgerSynced) {
             return new Summary(null, null, null, null, null, "LEDGER_SYNC_REQUIRED");
         }
-        List<TradeFillEntity> ownerFills = fills.findByUserNameAndExchangeMode(owner, exchangeMode).stream()
+        if (fills.hasUnverifiedFills(owner, exchangeMode))
+            return new Summary(null,null,null,null,null,"ACCOUNT_FILLS_UNVERIFIED");
+        List<TradeFillEntity> ownerFills = FillAttribution.forOwner(fills, owner, exchangeMode).stream()
                 .filter(LedgerPnlService::traceable)
                 .toList();
         Set<String> managedInstruments = ownerFills.stream()

@@ -181,7 +181,8 @@ public class PlanExecutionRisk {
                     + ratio.setScale(4, RoundingMode.DOWN).toPlainString() + " < " + limits.minimumRatio().toPlainString());
         }
         CanonicalExecutablePlan.Risk risk = new CanonicalExecutablePlan.Risk(riskBudget,
-                compiled.risk().executableStopLossAmount(), riskEntry, netLoss, ratio, market ? quote.createdAt() : null);
+                compiled.risk().executableStopLossAmount(), riskEntry, netLoss, ratio, market ? quote.createdAt() : null,
+                marginPerUnit.add(openFeePerUnit).multiply(base));
         return new Estimate(compiled.withRisk(risk), base, marginPerUnit.multiply(base), null);
     }
 

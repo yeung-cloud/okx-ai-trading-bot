@@ -3,13 +3,11 @@ package com.example.quant.task;
 import com.example.quant.agent.execution.AutoTradeService;
 import com.example.quant.agent.execution.AutoTradeService.AutoTradeResult;
 import com.example.quant.agent.execution.PositionCapacityScanGate;
-import com.example.quant.agent.evaluation.ShadowSelectionService;
 import com.example.quant.agent.scan.ScanContext;
 import com.example.quant.agent.scan.ScanRunReport;
 import com.example.quant.agent.scan.ScanRunStatus;
 import com.example.quant.config.AgentProperties;
 import com.example.quant.config.ContractProperties;
-import com.example.quant.config.TradingProperties;
 import com.example.quant.crypto.ContractScanResult;
 import com.example.quant.crypto.dto.ContractCandidate;
 import com.example.quant.crypto.ContractAnalysisService;
@@ -23,7 +21,6 @@ import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -43,9 +40,14 @@ public class ContractMarketScanTask {
     private final StrategyDecisionService strategyDecisionService;
     private final SystemControlService systemControlService;
     private PositionCapacityScanGate positionCapacityScanGate;
+    private com.example.quant.observability.ScanResearchWriter archive;
+
+    @Autowired
+    void configureScanArchive(com.example.quant.observability.ScanResearchWriter archive) {
+        this.archive = archive;
+    }
+
     private ContractProperties contractProperties;
-    private ShadowSelectionService shadowSelectionService;
-    private TradingProperties tradingProperties;
     private com.example.quant.agent.platform.TradingAgentOrchestrator agentOrchestrator;
     private com.example.quant.observability.QuantObservabilityService observabilityService;
 
@@ -53,7 +55,9 @@ public class ContractMarketScanTask {
     void configureObservabilityService(com.example.quant.observability.QuantObservabilityService observabilityService) {
         this.observabilityService = observabilityService;
     }
-    private final AtomicBoolean scanRunning = new AtomicBoolean(false);
+    private boolean scanRunning;
+    private boolean runningClose;
+    private boolean timerDue;
     private volatile String runningScanId;
     private volatile Instant runningScanStartedAt;
     private volatile long lastSkipWarnAtMs;
@@ -95,13 +99,6 @@ public class ContractMarketScanTask {
     }
 
     @Autowired(required = false)
-    void configureShadowSelection(ShadowSelectionService shadowSelectionService,
-                                  TradingProperties tradingProperties) {
-        this.shadowSelectionService = shadowSelectionService;
-        this.tradingProperties = tradingProperties;
-    }
-
-    @Autowired(required = false)
     void configureAgentOrchestrator(com.example.quant.agent.platform.TradingAgentOrchestrator agentOrchestrator) {
         this.agentOrchestrator = agentOrchestrator;
     }
@@ -112,18 +109,55 @@ public class ContractMarketScanTask {
             timeUnit = TimeUnit.SECONDS
     )
     public void runHourly() {
-        runOnce();
+        runOnce(true);
     }
 
-    public ScanTaskLog runOnce() {
+    public ScanTaskLog runOnce() { return runOnce(false); }
+
+    private ScanTaskLog runOnce(boolean scheduled) { return runOnce(scheduled, null); }
+
+    ScanTaskLog afterClose(ClosedCandleScanDispatch.Wake wake) {
+        return runOnce(true, java.util.Objects.requireNonNull(wake));
+    }
+
+    // Only the scheduler flags are protected. No lock is held during market or account calls.
+    private synchronized boolean acquireScan(boolean scheduled, boolean extra) {
+        if (scanRunning) {
+            if (runningClose && scheduled && !extra) timerDue = true;
+            return false;
+        }
+        scanRunning = true;
+        runningClose = extra;
+        return true;
+    }
+
+    private synchronized boolean releaseScan() {
+        boolean due = timerDue;
+        timerDue = runningClose = scanRunning = false;
+        return due;
+    }
+
+    private static boolean closedInput(ContractScanResult result, ClosedCandleScanDispatch.Wake wake) {
+        if (!wake.valid() || !result.autoTradeAllowed() || result.candidates().isEmpty()) return false;
+        Instant expected = wake.closedAt().minusSeconds(300);
+        return java.util.stream.Stream.concat(result.candidates().stream(), result.reserveCandidates().stream())
+                .allMatch(c -> c.klineAnalysis() != null && expected.equals(c.klineAnalysis().decisionCandleTimestamp()));
+    }
+
+    private ScanTaskLog runOnce(boolean scheduled, ClosedCandleScanDispatch.Wake wake) {
         String scanId = UUID.randomUUID().toString();
         if (contractProperties != null && !contractProperties.enabled()) {
             return new ScanTaskLog("contract-market-scan", "SKIPPED",
                     "scanId=" + scanId + ", reason=CONTRACT_MODULE_DISABLED", Instant.now());
         }
+        boolean locked = agentProperties.concurrency().scanLockEnabled();
+        if (wake != null && (!locked || !wake.valid())) {
+            return new ScanTaskLog("contract-market-scan", "SKIPPED", "CLOSE_WAKE_INVALIDATED", Instant.now());
+        }
         if (positionCapacityScanGate != null) {
             PositionCapacityScanGate.Decision capacity = positionCapacityScanGate.evaluate();
             if (capacity.skipScan()) {
+                contractAnalysisService.observeOnly(scanId);
                 ScanTaskLog result = new ScanTaskLog(
                         "contract-market-scan",
                         "SKIPPED",
@@ -137,7 +171,7 @@ public class ContractMarketScanTask {
                 return result;
             }
         }
-        if (agentProperties.concurrency().scanLockEnabled() && !scanRunning.compareAndSet(false, true)) {
+        if (locked && !acquireScan(scheduled, wake != null)) {
             ScanTaskLog result = buildSkippedLog(scanId);
             logSkipped(result);
             return result;
@@ -146,18 +180,25 @@ public class ContractMarketScanTask {
         runningScanStartedAt = Instant.now();
         long durationMs = 0L;
         try {
-            ContractScanResult scanResult = contractAnalysisService.refreshScan(scanId);
+            var permit = systemControlService == null ? null : systemControlService.autoEntryPermit();
+            ContractScanResult scanResult = wake == null ? contractAnalysisService.refreshScan(scanId)
+                    : contractAnalysisService.scanAfterClose(scanId, wake.expiresAt());
+            if (wake != null && !closedInput(scanResult, wake)) {
+                return new ScanTaskLog("contract-market-scan", "SKIPPED",
+                        "scanId=" + scanId + ", reason=CLOSE_SCAN_NOT_CURRENT", Instant.now());
+            }
             List<ContractCandidate> candidates = scanResult.candidates();
             ScanRunReport report = scanResult.report();
             ScanRunStatus scanStatus = scanResult.status();
-            recordShadowSelections(scanId, candidates);
             if (scanStatus != ScanRunStatus.COMPLETED) {
                 if (scanStatus == ScanRunStatus.PARTIAL_TIMEOUT
                         && agentOrchestrator != null
                         && candidates != null
                         && !candidates.isEmpty()) {
                     try {
-                        int dispatchedAgents = agentOrchestrator.dispatchScan(scanId, candidates, scanResult.v2Scores());
+                        int dispatchedAgents = scheduled
+                            ? agentOrchestrator.scheduleScan(scanId,candidates,scanResult.v2Scores())
+                            : agentOrchestrator.dispatchScan(scanId,candidates,scanResult.v2Scores());
                         if (dispatchedAgents > 0) {
                             log.info("contract-market-scan dispatched on partial timeout scanId={} candidates={} activeAgents={}",
                                     scanId, candidates.size(), dispatchedAgents);
@@ -183,18 +224,25 @@ public class ContractMarketScanTask {
                 }
                 return result;
             }
-            DecisionBatch decisionBatch = claimDecisions(scanResult, Instant.now());
+            boolean stale = permit != null && !permit.unchanged();
+            DecisionBatch decisionBatch = stale ? new DecisionBatch(List.of(),Map.of(),Map.of())
+                    : claimDecisions(scanResult, Instant.now(), permit);
             Duration elapsed = Duration.between(runningScanStartedAt, Instant.now());
             boolean slowScan = elapsed.compareTo(
                     Duration.ofSeconds(agentProperties.timeout().scanRoundTimeoutSeconds())) > 0;
             AutoTradeResult autoTrade;
-            if (strategyDecisionService != null && decisionBatch.candidates().isEmpty()) {
+            if (stale) {
+                autoTrade = new AutoTradeResult("SKIPPED", null, null, null, null, null, null, 0,
+                        java.math.BigDecimal.ZERO, java.math.BigDecimal.ZERO,
+                        "AUTO_TRADE_AUTHORIZATION_CHANGED", Instant.now());
+            } else if (strategyDecisionService != null && decisionBatch.candidates().isEmpty()) {
                 autoTrade = new AutoTradeResult("SKIPPED", null, null, null, null, null, null, 0,
                         java.math.BigDecimal.ZERO, java.math.BigDecimal.ZERO,
                         "duplicate_or_missing_closed_candle", Instant.now());
             } else {
                 String coverage = coverageSummary(report);
-                try (var scope = org.slf4j.MDC.putCloseable("scanCoverage", coverage);
+                try (var permission = permit == null ? null : permit.activate();
+                     var scope = org.slf4j.MDC.putCloseable("scanCoverage", coverage);
                      var scanScope = org.slf4j.MDC.putCloseable("coverageScanId", scanId)) {
                     if (scanResult.v2Scores().isEmpty()) {
                         autoTrade = strategyDecisionService == null
@@ -222,11 +270,13 @@ public class ContractMarketScanTask {
                     String code = sep > 0 ? reason.substring(0, sep).trim() : reason;
                     riskRejects.put("risk:" + (code.length() > 56 ? code.substring(0, 56) : code), 1);
                 }
-                observabilityService.recordRiskFunnelOutcome(scanId, riskPassed, riskRejects);
+                observabilityService.recordRiskFunnelOutcome(scanId, riskPassed, riskRejects, archive);
             }
-            if (agentOrchestrator != null) {
+            if (agentOrchestrator != null && (wake == null || wake.valid())) {
                 try {
-                    int dispatchedAgents = agentOrchestrator.dispatchScan(scanId, candidates, scanResult.v2Scores());
+                    int dispatchedAgents = scheduled
+                            ? agentOrchestrator.scheduleScan(scanId,candidates,scanResult.v2Scores())
+                            : agentOrchestrator.dispatchScan(scanId,candidates,scanResult.v2Scores());
                     if (dispatchedAgents > 0) {
                         log.info("contract-market-scan dispatched scanId={} activeAgents={}", scanId, dispatchedAgents);
                     }
@@ -267,10 +317,9 @@ public class ContractMarketScanTask {
             }
             runningScanId = null;
             runningScanStartedAt = null;
-            if (agentProperties.concurrency().scanLockEnabled()) {
-                scanRunning.set(false);
-            }
+            boolean catchUp = locked && releaseScan();
             log.debug("contract-market-scan scanId={} durationMs={} lockReleased=true", scanId, durationMs);
+            if (catchUp) runOnce(true);
         }
     }
 
@@ -358,23 +407,12 @@ public class ContractMarketScanTask {
                 + "，轮换名额 " + stages.get("rotation_targets") + "，可交易类型信号 " + diagnostics.signalPassedCount();
     }
 
-    private void recordShadowSelections(String scanId, List<ContractCandidate> candidates) {
-        if (shadowSelectionService == null) return;
-        try {
-            String venue = tradingProperties == null ? "UNKNOWN" : tradingProperties.mode().name();
-            shadowSelectionService.recordScan(scanId, candidates, venue);
-        } catch (RuntimeException ex) {
-            log.warn("Shadow selection persistence failed without affecting execution: scanId={}, message={}",
-                    scanId, ex.getMessage());
-        }
-    }
-
-    private DecisionBatch claimDecisions(ContractScanResult scanResult, Instant now) {
+    private DecisionBatch claimDecisions(ContractScanResult scanResult, Instant now, SystemControlService.AutoEntryPermit permit) {
         List<ContractCandidate> published = scanResult.candidates();
         if (strategyDecisionService == null || systemControlService == null) {
             return new DecisionBatch(published, Map.of(), Map.of());
         }
-        String owner = systemControlService.autoTradeOwnerUsername();
+        String owner = permit == null ? systemControlService.autoTradeOwnerUsername() : permit.owner();
         if (owner == null || owner.isBlank()) {
             owner = "local-admin";
         }

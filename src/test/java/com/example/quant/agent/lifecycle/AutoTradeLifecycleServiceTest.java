@@ -53,6 +53,87 @@ import org.springframework.dao.DataIntegrityViolationException;
 
 class AutoTradeLifecycleServiceTest {
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"wrong-symbol","wrong-id","wrong-client","absent","invalid",
+            "negative","missing-code","failed","ambiguous","shrinking"})
+    void uncertainCancelReadbackRetainsBothReservations(String issue) {
+        var config = new AgentProperties();
+        var budget = new AutoTradeBudgetService(config);
+        var pending = new PendingOrderService(120);
+        var order = autoOrder(pending,budget,samplePlan("BTC-USDT-SWAP",TradePlanType.OPEN_LONG));
+        order.markSubmitted(Instant.parse("2026-06-18T00:00:00Z"),"entry-ord-1");
+        var gateway = new LifecycleGateway() {
+            @Override public JsonNode queryOrder(Map<String,String> payload) {
+                var reply = (ObjectNode)super.queryOrder(payload);
+                var row = (ObjectNode)reply.path("data").get(0);
+                row.put("clOrdId",order.clientOrderId());
+                if (cancelPayload==null) {
+                    if ("shrinking".equals(issue)) row.put("state","partially_filled").put("accFillSz","4").put("avgPx","100");
+                } else switch (issue) {
+                    case "wrong-symbol" -> row.put("instId","ETH-USDT-SWAP");
+                    case "wrong-id" -> row.put("ordId","unrelated");
+                    case "wrong-client" -> row.put("clOrdId","unrelated");
+                    case "absent" -> row.remove("accFillSz");
+                    case "invalid" -> row.put("accFillSz","?");
+                    case "negative" -> row.put("accFillSz","-2");
+                    case "missing-code" -> reply.remove("code");
+                    case "failed" -> reply.put("code","1");
+                    case "ambiguous" -> reply.withArray("data").add(row.deepCopy());
+                    default -> { }
+                }
+                return reply;
+            }
+        };
+        var service = new AutoTradeLifecycleService(pending,budget,config,gateway,new FixedPositionSnapshotService(List.of()));
+        var daily=mock(com.example.quant.risk.DailyRiskService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"dailyRisk",daily);
+        var report=service.runOnce(Instant.parse("2026-06-18T00:11:00Z"));
+        assertThat(gateway.cancelPayload).isNotNull();
+        assertThat(report.entryTimeoutCancelled()).isZero();
+        assertThat(order.status()).isEqualTo(OrderStatus.SUBMITTED);
+        assertThat(budget.reservation(order.budgetReservationId())).get()
+                .extracting(BudgetReservation::status).isEqualTo(BudgetReservationStatus.RESERVED);
+        org.mockito.Mockito.verifyNoInteractions(daily);
+    }
+
+    @Test void aConfigFailureCannotConvertAVerifiedHedgeIntoANetModeStop() {
+        var properties = new AgentProperties();
+        var budgets = new AutoTradeBudgetService(properties);
+        var pending = new PendingOrderService(120);
+        var order = autoOrder(pending,budgets,samplePlan("BTC-USDT-SWAP",TradePlanType.OPEN_LONG));
+        var sent = Instant.parse("2026-06-18T00:00:00Z");
+        order.markSubmitted(sent,"entry-ord-1");
+        var gateway = new LifecycleGateway();
+        gateway.orderState = "partially_filled";
+        gateway.accFillSz = BigDecimal.TEN;
+        gateway.avgPx = new BigDecimal("100");
+        var positions = mock(PositionSnapshotService.class);
+        when(positions.positions()).thenReturn(List.of());
+        var actual = new PositionSummary(order.instId(),"long","10",gateway.avgPx,BigDecimal.ZERO,BigDecimal.ONE,
+                BigDecimal.ONE,order.tdMode(),BigDecimal.ONE,BigDecimal.ZERO,BigDecimal.TEN,BigDecimal.ZERO,
+                "OKX_DEMO","MANAGED","MATCHED");
+        when(positions.verifiedPositions()).thenReturn(List.of(actual));
+        var intents = mock(TradeOrderRepository.class);
+        var claimed = new java.util.ArrayList<TradeOrderEntity>();
+        when(intents.saveAndFlush(any(TradeOrderEntity.class))).thenAnswer(i -> {
+            var claim = i.<TradeOrderEntity>getArgument(0);
+            claimed.add(claim);
+            return claim;
+        });
+        when(intents.findByUserNameAndPendingOrderIdOrderByCreatedAtAsc("local-admin",order.id().toString()))
+                .thenAnswer(i -> List.copyOf(claimed));
+        var service = new AutoTradeLifecycleService(pending,budgets,properties,gateway,positions,
+                OkxInstrumentRules::defaultFor,null,intents,
+                () -> { throw new IllegalStateException("config unavailable"); });
+        service.configureExchangeMode(new com.example.quant.config.TradingProperties(
+                com.example.quant.config.TradingMode.DEMO,true,60,false));
+        var result = service.runOnce(sent.plusSeconds(660));
+        assertThat(gateway.algoPayloads).as("state %s result %s reason %s",order.status(),result,order.rejectReason())
+                .hasSize(4).allSatisfy(body ->
+                        assertThat(body).containsEntry("posSide","long").containsEntry("reduceOnly","true"));
+        assertThat(result.partialFillProtected()).isEqualTo(1);
+    }
+
     @Test
     void holdingTimeoutUsesFirstEntryFillInsteadOfSubmitTime() {
         AgentProperties properties = new AgentProperties();
@@ -63,6 +144,7 @@ class AutoTradeLifecycleServiceTest {
         order.markSubmitted(Instant.parse("2026-06-18T00:00:00Z"), "entry-ord-1");
         order.markProtectionSubmitted("filled");
         TradeFillEntity fill = new TradeFillEntity();
+        fill.setUserName("local-admin");
         fill.setOrdId("entry-ord-1");
         fill.setFillTime(Instant.parse("2026-06-18T01:00:00Z"));
         TradeFillRepository fills = mock(TradeFillRepository.class);
@@ -149,6 +231,30 @@ class AutoTradeLifecycleServiceTest {
                 .get()
                 .extracting(BudgetReservation::status)
                 .isEqualTo(BudgetReservationStatus.RELEASED);
+    }
+
+    @Test
+    void aCancelledEntryWithoutAReleaseReceiptDoesNotReportBudgetReleased() {
+        var properties = new AgentProperties();
+        var budget = new AutoTradeBudgetService(properties) {
+            @Override public BudgetReservation release(UUID id, String reason) { return null; }
+        };
+        var pending = new PendingOrderService(120);
+        var order = autoOrder(pending, budget, samplePlan("BTC-USDT-SWAP", TradePlanType.OPEN_LONG));
+        order.markSubmitted(Instant.parse("2026-06-18T00:00:00Z"), "entry-ord-1");
+        var gateway = new LifecycleGateway();
+        gateway.orderState = "live";
+        gateway.accFillSz = BigDecimal.ZERO;
+        var events = mock(com.example.quant.agent.event.TradeEventService.class);
+        var lifecycle = new AutoTradeLifecycleService(pending, budget, properties, gateway,
+                new FixedPositionSnapshotService(List.of()), OkxInstrumentRules::defaultFor, null, null, events);
+        assertThat(lifecycle.runOnce(Instant.parse("2026-06-18T00:11:00Z")).entryTimeoutCancelled()).isOne();
+        assertThat(order.status()).isEqualTo(OrderStatus.ENTRY_TIMEOUT_CANCELLED);
+        assertThat(budget.reservedBudget()).isPositive();
+        verify(events).record(org.mockito.ArgumentMatchers.argThat(
+                event -> "BUDGET_RELEASE_UNCONFIRMED".equals(event.reasonCode())));
+        verify(events, org.mockito.Mockito.never()).record(org.mockito.ArgumentMatchers.argThat(
+                event -> event.eventType() == com.example.quant.agent.event.TradeEventType.BUDGET_RELEASED));
     }
 
     @Test
@@ -1067,6 +1173,7 @@ class AutoTradeLifecycleServiceTest {
 
     @Test
     void netModeProtectionPayloadOmitsPosSide() {
+        var savedOrders = mock(TradeOrderRepository.class);
         AgentProperties properties = new AgentProperties();
         AutoTradeBudgetService budgetService = new AutoTradeBudgetService(properties);
         PendingOrderService pendingOrderService = new PendingOrderService(120);
@@ -1085,7 +1192,7 @@ class AutoTradeLifecycleServiceTest {
                 new FixedPositionSnapshotService(List.of()),
                 OkxInstrumentRules::defaultFor,
                 null,
-                null,
+                savedOrders,
                 () -> OkxPositionMode.NET
         );
 
@@ -1093,6 +1200,9 @@ class AutoTradeLifecycleServiceTest {
 
         assertThat(gateway.algoPayloads).isNotEmpty();
         assertThat(gateway.algoPayloads).allSatisfy(payload -> assertThat(payload).doesNotContainKey("posSide"));
+        var saved = org.mockito.ArgumentCaptor.forClass(TradeOrderEntity.class);
+        verify(savedOrders, org.mockito.Mockito.atLeastOnce()).save(saved.capture());
+        assertThat(saved.getAllValues()).allSatisfy(row -> assertThat(row.getPosSide()).isEqualTo("net"));
     }
 
     @Test
@@ -1299,8 +1409,10 @@ class AutoTradeLifecycleServiceTest {
         ClosePositionRecordRepository closes = mock(ClosePositionRecordRepository.class);
         ClosePositionRecordEntity failed = new ClosePositionRecordEntity();
         failed.setStatus("CLOSE_FAILED_BEFORE_SEND");
-        when(closes.saveAndFlush(any(ClosePositionRecordEntity.class)))
-                .thenThrow(new DataIntegrityViolationException("duplicate pending_order_id"));
+        when(closes.saveAndFlush(any(ClosePositionRecordEntity.class))).thenAnswer(call -> {
+            priorTimedClose(failed, call.getArgument(0));
+            throw new DataIntegrityViolationException("duplicate pending_order_id");
+        });
         when(closes.findByUserNameAndCloseClOrdIdAndExchangeMode(any(), any(), any()))
                 .thenReturn(java.util.Optional.empty());
         when(closes.findByUserNameAndPendingOrderIdOrderByCreatedAtDesc(
@@ -1319,6 +1431,59 @@ class AutoTradeLifecycleServiceTest {
         assertThat(result.maxHoldCloseSubmitted()).isEqualTo(1);
         assertThat(gateway.closePayload.get("clOrdId")).startsWith("MAXC").hasSize(28);
         assertThat(failed.getStatus()).isEqualTo("CLOSE_SUBMITTED");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"unknown-send", "request-sent", "other-id", "other-source",
+            "exchange-id", "wrong-side", "old-text"})
+    void timedCloseCannotAdoptAmbiguousOrConflictingPriorIntent(String issue) {
+        var properties = new AgentProperties();
+        var budgetService = new AutoTradeBudgetService(properties);
+        var pendingOrderService = new PendingOrderService(120);
+        var order = autoOrder(pendingOrderService, budgetService, samplePlan("BTC-USDT-SWAP", TradePlanType.OPEN_LONG));
+        order.markSubmitted(Instant.parse("2026-06-18T00:00:00Z"), "entry-ord-1");
+        order.markProtectionSubmitted("PROTECTION_SUBMITTED");
+        var gateway = new LifecycleGateway();
+        var closes = mock(ClosePositionRecordRepository.class);
+        var failed = new ClosePositionRecordEntity();
+        failed.setStatus("CLOSE_FAILED_BEFORE_SEND");
+        when(closes.saveAndFlush(any(ClosePositionRecordEntity.class))).thenAnswer(call -> {
+            priorTimedClose(failed, call.getArgument(0));
+            switch (issue) {
+                case "unknown-send" -> failed.setRequestSent(null);
+                case "request-sent" -> failed.setRequestSent(true);
+                case "other-id" -> failed.setCloseClOrdId("different");
+                case "other-source" -> failed.setSource("SAFETY");
+                case "exchange-id" -> failed.setCloseOrderId("exchange-id");
+                case "wrong-side" -> failed.setPosSide("short");
+                case "old-text" -> failed.setRecoveryResult("NOT_SENT");
+            }
+            throw new DataIntegrityViolationException("duplicate pending_order_id");
+        });
+        when(closes.findByUserNameAndPendingOrderIdOrderByCreatedAtDesc(
+                "local-admin", order.id().toString())).thenReturn(List.of(failed));
+        when(closes.claimRetry(any(), any())).thenReturn(1);
+        var service = new AutoTradeLifecycleService(pendingOrderService, budgetService, properties, gateway,
+                new FixedPositionSnapshotService(List.of(position("BTC-USDT-SWAP", "long", "1", "100", "20", "100"))),
+                closes);
+        var run = service.runOnce(Instant.parse("2026-06-18T03:01:00Z"));
+        assertThat(run.maxHoldCloseSubmitted()).isZero();
+        assertThat(gateway.closePayload).isNull();
+        verify(closes, org.mockito.Mockito.never()).claimRetry(any(), any());
+    }
+
+    private static void priorTimedClose(ClosePositionRecordEntity prior, ClosePositionRecordEntity attempt) {
+        prior.setRequestSent(false);
+        prior.setErrorClass("LOCAL_VALIDATION");
+        prior.setRecoveryResult("TIMED_NOT_SENT_CONFIRMED");
+        prior.setCloseClOrdId(attempt.getCloseClOrdId());
+        prior.setPendingOrderId(attempt.getPendingOrderId());
+        prior.setUserName(attempt.getUserName());
+        prior.setExchangeMode(attempt.getExchangeMode());
+        prior.setSource(attempt.getSource());
+        prior.setInstId(attempt.getInstId());
+        prior.setPosSide(attempt.getPosSide());
+        prior.setMarginMode(attempt.getMarginMode());
     }
 
     @Test
@@ -1373,7 +1538,7 @@ class AutoTradeLifecycleServiceTest {
         assertThat(gateway.closePayload).containsEntry("instId", "BTC-USDT-SWAP");
     }
 
-    private static PendingOrder autoOrder(PendingOrderService pendingOrderService, AutoTradeBudgetService budgetService,
+    static PendingOrder autoOrder(PendingOrderService pendingOrderService, AutoTradeBudgetService budgetService,
                                           TradePlan plan) {
         BudgetAllocation allocation = budgetService.allocate(new BudgetAllocationRequest(
                 new BigDecimal("50"),
@@ -1416,7 +1581,7 @@ class AutoTradeLifecycleServiceTest {
         return order;
     }
 
-    private static PositionSummary position(String instId, String posSide, String size, String avgPx,
+    static PositionSummary position(String instId, String posSide, String size, String avgPx,
                                             String upl, String notionalUsd) {
         return new PositionSummary(
                 instId,
@@ -1435,7 +1600,7 @@ class AutoTradeLifecycleServiceTest {
         );
     }
 
-    private static TradePlan samplePlan(String instId, TradePlanType action) {
+    static TradePlan samplePlan(String instId, TradePlanType action) {
         boolean shortSide = action == TradePlanType.OPEN_SHORT;
         return new TradePlan(
                 UUID.randomUUID(),
@@ -1559,8 +1724,9 @@ class AutoTradeLifecycleServiceTest {
         @Override
         public JsonNode queryOrder(Map<String, String> payload) {
             this.queryOrderPayload = payload;
-            ObjectNode root = new ObjectMapper().createObjectNode();
+            ObjectNode root = new ObjectMapper().createObjectNode().put("code","0");
             ObjectNode item = root.putArray("data").addObject();
+            item.put("instId",payload.get("instId")).put("clOrdId",payload.getOrDefault("clOrdId",""));
             item.put("ordId", payload.getOrDefault("ordId", "entry-ord-1"));
             item.put("state", orderState);
             item.put("accFillSz", accFillSz.toPlainString());
@@ -1581,23 +1747,33 @@ class AutoTradeLifecycleServiceTest {
         @Override
         public JsonNode placeAlgoOrder(Map<String, String> payload) {
             this.algoPayloads.add(payload);
-            return new ObjectMapper().createObjectNode().putArray("data").addObject().put("algoId", "algo-1");
+            return acceptedProtection(payload);
+        }
+
+        protected JsonNode acceptedProtection(Map<String,String> payload) {
+            ObjectNode root = new ObjectMapper().createObjectNode().put("code", "0");
+            root.putArray("data").addObject().put("sCode", "0").put("algoId", "algo-" + payload.get("algoClOrdId"))
+                    .put("algoClOrdId", payload.get("algoClOrdId"));
+            return root;
         }
 
         @Override
         public JsonNode currentAlgoOrders(Map<String, String> payload) {
-            ObjectNode root = new ObjectMapper().createObjectNode();
+            ObjectNode root = new ObjectMapper().createObjectNode().put("code", "0");
             var data = root.putArray("data");
             if (attachedStopLossClientId != null) {
                 data.addObject()
                         .put("algoClOrdId", attachedStopLossClientId)
                         .put("instId", "BTC-USDT-SWAP").put("side", "sell").put("posSide", "long")
                         .put("state", "live")
-                        .put("slTriggerPx", "98")
+                        .put("slTriggerPx", "98").put("slOrdPx","-1")
                         .put("sz", "10");
             }
             for (Map<String, String> existing : algoPayloads) {
+                if (cancelAlgoPayloads.stream().anyMatch(c -> existing.get("algoClOrdId").equals(c.get("algoClOrdId"))))
+                    continue;
                 ObjectNode item = data.addObject()
+                        .put("algoId", "algo-" + existing.get("algoClOrdId"))
                         .put("algoClOrdId", existing.getOrDefault("algoClOrdId", ""))
                         .put("instId", existing.getOrDefault("instId", "BTC-USDT-SWAP"))
                         .put("side", existing.getOrDefault("side", "sell"))
@@ -1605,7 +1781,7 @@ class AutoTradeLifecycleServiceTest {
                         .put("state", "live")
                         .put("sz", existing.getOrDefault("sz", "0"));
                 if (existing.containsKey("slTriggerPx")) {
-                    item.put("slTriggerPx", existing.get("slTriggerPx"));
+                    item.put("slTriggerPx", existing.get("slTriggerPx")).put("slOrdPx",existing.get("slOrdPx"));
                 }
                 if (existing.containsKey("tpTriggerPx")) {
                     item.put("tpTriggerPx", existing.get("tpTriggerPx"));
@@ -1623,11 +1799,27 @@ class AutoTradeLifecycleServiceTest {
             return root;
         }
 
+        @Override public JsonNode queryAlgoOrder(Map<String,String> payload) {
+            String key = payload.get("algoClOrdId");
+            var root = new ObjectMapper().createObjectNode().put("code","0");
+            var rows = root.putArray("data");
+            algoPayloads.stream().filter(p -> key.equals(p.get("algoClOrdId"))).findFirst().ifPresent(p -> {
+                ObjectNode row = rows.addObject();
+                p.forEach(row::put);
+                boolean canceled = cancelAlgoPayloads.stream().anyMatch(c -> key.equals(c.get("algoClOrdId")));
+                row.put("algoId", "algo-" + key).put("state", canceled ? "canceled" : "live")
+                        .put("posSide", p.getOrDefault("posSide", "net")).put("actualSz", "0");
+            });
+            return root;
+        }
+
         @Override
         public JsonNode closePosition(Map<String, String> payload) {
             this.closePayload = payload;
             ObjectNode root = new ObjectMapper().createObjectNode();
-            root.putArray("data").addObject().put("ordId", "close-1");
+            root.put("code", "0").putArray("data").addObject().put("ordId", "close-1")
+                    .put("instId", payload.get("instId")).put("posSide", payload.getOrDefault("posSide", "net"))
+                    .put("clOrdId", payload.getOrDefault("clOrdId", ""));
             return root;
         }
     }
@@ -1651,27 +1843,28 @@ class AutoTradeLifecycleServiceTest {
 
     private static class StatefulProtectionGateway extends LifecycleGateway {
         private final Map<String, Map<String, String>> live = new java.util.LinkedHashMap<>();
+        private final Map<String, Map<String, String>> canceled = new java.util.LinkedHashMap<>();
 
         @Override
         public JsonNode placeAlgoOrder(Map<String, String> payload) {
             live.put(payload.get("algoClOrdId"), Map.copyOf(payload));
-            return new ObjectMapper().createObjectNode().putArray("data").addObject()
-                    .put("algoId", "algo-" + payload.get("algoClOrdId"));
+            return acceptedProtection(payload);
         }
 
         @Override
         public JsonNode currentAlgoOrders(Map<String, String> payload) {
-            ObjectNode root = new ObjectMapper().createObjectNode();
+            ObjectNode root = new ObjectMapper().createObjectNode().put("code", "0");
             var data = root.putArray("data");
             for (Map<String, String> item : live.values()) {
                 ObjectNode node = data.addObject()
+                        .put("algoId", "algo-" + item.get("algoClOrdId"))
                         .put("algoClOrdId", item.getOrDefault("algoClOrdId", ""))
                         .put("instId", item.getOrDefault("instId", "BTC-USDT-SWAP"))
                         .put("side", item.getOrDefault("side", "sell"))
                         .put("posSide", item.getOrDefault("posSide", "net"))
                         .put("state", "live")
                         .put("sz", item.getOrDefault("sz", "0"));
-                if (item.containsKey("slTriggerPx")) node.put("slTriggerPx", item.get("slTriggerPx"));
+                if (item.containsKey("slTriggerPx")) node.put("slTriggerPx", item.get("slTriggerPx")).put("slOrdPx",item.get("slOrdPx"));
                 if (item.containsKey("tpTriggerPx")) node.put("tpTriggerPx", item.get("tpTriggerPx"));
             }
             return root;
@@ -1679,9 +1872,24 @@ class AutoTradeLifecycleServiceTest {
 
         @Override
         public JsonNode cancelAlgoOrder(Map<String, String> payload) {
-            live.remove(payload.get("algoClOrdId"));
+            String key = payload.get("algoClOrdId");
+            canceled.put(key, live.remove(key));
             ObjectNode root = new ObjectMapper().createObjectNode().put("code", "0");
             root.putArray("data").addObject().put("sCode", "0");
+            return root;
+        }
+
+        @Override public JsonNode queryAlgoOrder(Map<String, String> payload) {
+            String key = payload.get("algoClOrdId");
+            var item = live.getOrDefault(key, canceled.get(key));
+            ObjectNode root = new ObjectMapper().createObjectNode().put("code", "0");
+            var data = root.putArray("data");
+            if (item != null) {
+                ObjectNode row = data.addObject();
+                item.forEach(row::put);
+                row.put("posSide", item.getOrDefault("posSide", "net")).put("algoId", "algo-" + key)
+                        .put("state", live.containsKey(key) ? "live" : "canceled").put("actualSz", "0");
+            }
             return root;
         }
     }

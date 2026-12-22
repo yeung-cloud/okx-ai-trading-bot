@@ -183,6 +183,25 @@ class ExitPolicyResolverTest {
     }
 
     @Test
+    void programPolicyNeedsNoPredictionAndRespectsManualFieldsAndAccountCosts() {
+        var resolver = new ExitPolicyResolver();
+        var agent = fixed("BTC-USDT-SWAP");
+        var defaults = ExitPolicyResolver.forProgramTrade(agent, resolver.resolve(agent, agent.getActiveSymbol()));
+        assertThat(defaults.policy().rPct()).isEqualByComparingTo("1.50");
+        assertThat(defaults.policy().tp1R()).isEqualByComparingTo("1.5");
+        resolver.setOverrides(agent, agent.getActiveSymbol(), Map.of("tp1Pct", "80", "rPct", "1.2"));
+        var base = resolver.resolve(agent, agent.getActiveSymbol()).withFeePct(new BigDecimal("0.035"));
+        var program = ExitPolicyResolver.forProgramTrade(agent, base);
+        assertThat(program.policy().tp1Pct()).isEqualByComparingTo("80");
+        assertThat(program.policy().tp2Pct()).isEqualByComparingTo("10");
+        assertThat(program.policy().rPct()).isEqualByComparingTo("1.2");
+        assertThat(program.policy().feePct()).isEqualByComparingTo("0.035");
+        assertThat(program.policy().feeSource()).isEqualTo("OKX_ACCOUNT_TAKER");
+        assertThat(program.policy().slipPct()).isEqualByComparingTo("0.01");
+        assertThat(ExitPolicyResolver.forProgramTrade(agent, null).policy()).isNull();
+    }
+
+    @Test
     void mergesOnlyMissingStrategyFieldsAndRetainsAccountCosts() {
         var resolver = new ExitPolicyResolver();
         var agent = fixed("BTC-USDT-SWAP");

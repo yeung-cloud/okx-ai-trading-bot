@@ -113,8 +113,8 @@ public final class V2SelectionScoreCalculator {
     private java.util.Optional<BigDecimal> score(V2ScoreDimension d, ContractCandidate c) {
         return switch (d) {
             case CAPITAL_FLOW -> capitalFlow(c);
-            case DERIVATIVES -> derivatives(c);
-            case RELATIVE_STRENGTH -> relativeStrength(c);
+            case DERIVATIVES -> derivatives(c, c.trendDirection());
+            case RELATIVE_STRENGTH -> relativeStrength(c, c.trendDirection());
             case MARKET_STRUCTURE -> marketStructure(c);
             case VOLUME_QUALITY -> volumeQuality(c);
             case BREAKOUT -> breakout(c);
@@ -148,13 +148,13 @@ public final class V2SelectionScoreCalculator {
      * <p>做多路径的四个分值与方向化改造前完全一致；做空路径是同一套规则的镜像，
      * 而不是对做多分数做 {@code 100 - score} 翻转。
      */
-    private java.util.Optional<BigDecimal> derivatives(ContractCandidate c) {
+    static java.util.Optional<BigDecimal> derivatives(ContractCandidate c, DirectionBias side) {
         OpenInterestHistorySnapshot oi = c.openInterestHistory();
         FundingHistorySnapshot funding = c.fundingHistory();
         if (oi == null || funding == null || oi.oiChange24h() == null || funding.dataQuality() == FundingHistorySnapshot.DataQuality.UNAVAILABLE) {
             return java.util.Optional.empty();
         }
-        DirectionalOiRegime regime = classifyRegime(c.trendDirection(), c.changePercent24h(), oi.oiChange24h());
+        DirectionalOiRegime regime = classifyRegime(side, c.changePercent24h(), oi.oiChange24h());
         BigDecimal base = switch (regime) {
             case TREND_WITH_OI_EXPANSION -> BigDecimal.valueOf(85);
             case COUNTER_MOVE_WITH_OI_EXPANSION -> BigDecimal.valueOf(55);
@@ -174,13 +174,13 @@ public final class V2SelectionScoreCalculator {
      * 而不是把做多分数取补数。方向未确认（NEUTRAL / WATCH / null）时没有可评估的方向机会，
      * 保持既有非方向映射不变，不擅自编造方向判断。
      */
-    private java.util.Optional<BigDecimal> relativeStrength(ContractCandidate c) {
+    static java.util.Optional<BigDecimal> relativeStrength(ContractCandidate c, DirectionBias side) {
         RelativeStrengthSnapshot rs = c.relativeStrength();
         if (rs == null || rs.dataQuality() == DataQuality.UNAVAILABLE || rs.rs1h() == null || rs.rs4h() == null || rs.rs24h() == null) {
             return java.util.Optional.empty();
         }
         BigDecimal sum = rs.rs1h().add(rs.rs4h()).add(rs.rs24h());
-        BigDecimal directional = c.trendDirection() == DirectionBias.BEARISH ? sum.negate() : sum;
+        BigDecimal directional = side == DirectionBias.BEARISH ? sum.negate() : sum;
         return java.util.Optional.of(boundedLinear(directional, BigDecimal.valueOf(-30), BigDecimal.valueOf(30), 100));
     }
 

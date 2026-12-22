@@ -22,6 +22,7 @@ import com.example.quant.okxtrade.OkxOrderGateway;
 import com.example.quant.okxtrade.OkxTradeAdapter;
 import com.example.quant.okxtrade.OkxInstrumentRules;
 import com.example.quant.okxtrade.OkxPositionMode;
+import com.example.quant.okxtrade.OrderNotSubmittedException;
 import com.example.quant.order.OrderStatus;
 import com.example.quant.order.PendingOrder;
 import com.example.quant.order.PendingOrderService;
@@ -41,6 +42,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 class PositionCloseServiceTest {
@@ -97,8 +99,9 @@ class PositionCloseServiceTest {
         cancelled.put("code", "0");
         cancelled.putArray("data").addObject().put("sCode", "0");
         when(cancelGateway.cancelAlgoOrder(any())).thenReturn(cancelled);
-        ObjectNode terminalEntry = new ObjectMapper().createObjectNode();
-        terminalEntry.putArray("data").addObject().put("state", "filled");
+        ObjectNode terminalEntry = new ObjectMapper().createObjectNode().put("code","0");
+        terminalEntry.putArray("data").addObject().put("state","filled").put("ordId","entry")
+                .put("instId",matching.instId()).put("clOrdId",matching.clientOrderId()).put("accFillSz","1").put("avgPx","100");
         when(cancelGateway.queryOrder(any())).thenReturn(terminalEntry);
         ClosePositionRecoveryService recovery = new ClosePositionRecoveryService(repository, protections, orders,
                 new AutoTradeBudgetService(new AgentProperties()), snapshots, cancelGateway);
@@ -286,6 +289,8 @@ class PositionCloseServiceTest {
     @Test
     void safetyCloseBeforeSendIsBoundedAndKeepsIncidentActive() {
         ClosePositionRecordRepository repository = mock(ClosePositionRecordRepository.class);
+        when(repository.claimSafetyRetry(any(), org.mockito.ArgumentMatchers.anyInt(),
+                org.mockito.ArgumentMatchers.eq(3), any())).thenReturn(1);
         AtomicReference<ClosePositionRecordEntity> saved = new AtomicReference<>();
         when(repository.save(any(ClosePositionRecordEntity.class))).thenAnswer(invocation -> {
             ClosePositionRecordEntity record = invocation.getArgument(0);
@@ -297,7 +302,7 @@ class PositionCloseServiceTest {
         CloseGateway gateway = new CloseGateway() {
             @Override
             public JsonNode closePosition(Map<String, String> payload) {
-                throw new IllegalStateException("POSITION_NOT_CONFIRMED; OKX写请求未发送");
+                throw new OrderNotSubmittedException("POSITION_NOT_CONFIRMED; OKX写请求未发送", null);
             }
         };
         PositionCloseService service = new PositionCloseService(
@@ -307,6 +312,7 @@ class PositionCloseServiceTest {
         PositionSummary position = new FixedPositionSnapshotService().positions().get(0);
 
         for (int i = 0; i < 4; i++) {
+            if (saved.get() != null) saved.get().setNextAttemptAt(Instant.EPOCH);
             assertThatThrownBy(() -> service.closePositionForSafety(order, position,
                     "CANONICAL_SL_UNEXPRESSIBLE_AFTER_ENTRY"))
                     .isInstanceOf(RuntimeException.class);
@@ -314,6 +320,142 @@ class PositionCloseServiceTest {
 
         assertThat(saved.get().getStatus()).isEqualTo("EMERGENCY_ATTENTION_REQUIRED");
         assertThat(saved.get().getRetryCount()).isEqualTo(3);
+        verify(repository, times(2)).claimSafetyRetry(any(), org.mockito.ArgumentMatchers.anyInt(),
+                org.mockito.ArgumentMatchers.eq(3), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"not sent", "OKX HTTP 503", "OKX code=50004", "sMsg=not sent",
+            "POSITION_NOT_CONFIRMED; OKX写请求未发送", "REDUCTION_NOT_CONFIRMED"})
+    void safetyFailureTextAloneCannotProveRejectionOrAuthorizeAnotherPost(String error) {
+        var repository = mock(ClosePositionRecordRepository.class);
+        var saved = keepCloseRecord(repository);
+        var gateway = mock(OkxOrderGateway.class);
+        when(gateway.closePosition(any(), any())).thenThrow(new IllegalStateException(error));
+        var service = new PositionCloseService(new FixedPositionSnapshotService(), new OkxTradeAdapter(gateway), repository);
+        var order = autoOrder(new PendingOrderService(120), new AutoTradeBudgetService(new AgentProperties()));
+        var position = new FixedPositionSnapshotService().positions().get(0);
+        assertThatThrownBy(() -> service.closePositionForSafety(order, position, "SL_FAILED"))
+                .hasMessageContaining(error);
+        assertThat(saved.get().getStatus()).isEqualTo("CLOSE_SUBMIT_UNKNOWN");
+        assertThat(saved.get().getRequestSent()).isTrue();
+        assertThat(saved.get().getNextAttemptAt()).isNull();
+        assertThat(service.closePositionForSafety(order, position, "OTHER_FAILURE").unknown()).isTrue();
+        verify(gateway, times(1)).closePosition(any(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"legacy-text", "request-sent", "missing-sent", "has-id", "delayed", "lost-race",
+            "conflicting-state", "other-pending", "other-owner", "other-venue", "other-direction"})
+    void safetyRetryRequiresExclusiveClaimAndPositiveProofOfNoSubmission(String issue) {
+        var repository = mock(ClosePositionRecordRepository.class);
+        var saved = keepCloseRecord(repository);
+        var gateway = mock(OkxOrderGateway.class);
+        when(gateway.closePosition(any(), any())).thenThrow(new OrderNotSubmittedException("before", null));
+        var service = new PositionCloseService(new FixedPositionSnapshotService(), new OkxTradeAdapter(gateway), repository);
+        var order = autoOrder(new PendingOrderService(120), new AutoTradeBudgetService(new AgentProperties()));
+        var position = new FixedPositionSnapshotService().positions().get(0);
+        assertThatThrownBy(() -> service.closePositionForSafety(order, position, "SL_FAILED"))
+                .isInstanceOf(OrderNotSubmittedException.class);
+        var record = saved.get();
+        assertThat(record.getRetryCount()).isEqualTo(1);
+        record.setNextAttemptAt(Instant.EPOCH);
+        switch (issue) {
+            case "legacy-text" -> record.setRecoveryResult("SAFETY_RETRY_SCHEDULED");
+            case "request-sent" -> record.setRequestSent(true);
+            case "missing-sent" -> record.setRequestSent(null);
+            case "has-id" -> record.setCloseOrderId("existing");
+            case "delayed" -> record.setNextAttemptAt(Instant.now().plusSeconds(90));
+            case "conflicting-state" -> record.setStatus("UNEXPECTED");
+            case "other-pending" -> record.setPendingOrderId(UUID.randomUUID().toString());
+            case "other-owner" -> record.setUserName("other-user");
+            case "other-venue" -> record.setExchangeMode("LIVE");
+            case "other-direction" -> record.setPosSide("short");
+            default -> { /* database returns zero affected rows */ }
+        }
+        assertThatThrownBy(() -> service.closePositionForSafety(order, position, "SL_FAILED"))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(record.getRetryCount()).isEqualTo(1);
+        verify(gateway, times(1)).closePosition(any(), any());
+    }
+
+    @Test
+    void localPositionModeFailureIsClassifiedBeforeAnyPost() {
+        var repository = mock(ClosePositionRecordRepository.class);
+        var saved = keepCloseRecord(repository);
+        var gateway = mock(OkxOrderGateway.class);
+        var adapter = new OkxTradeAdapter(gateway, OkxInstrumentRules::defaultFor,
+                () -> { throw new IllegalStateException("OKX HTTP 503"); });
+        var service = new PositionCloseService(new FixedPositionSnapshotService(), adapter, repository);
+        assertThatThrownBy(() -> service.closePosition("BTC-USDT-SWAP", "long", "cross"))
+                .isInstanceOf(OrderNotSubmittedException.class);
+        assertThat(saved.get().getStatus()).isEqualTo("CLOSE_FAILED_BEFORE_SEND");
+        assertThat(saved.get().getRequestSent()).isFalse();
+        verify(gateway, times(0)).closePosition(any(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ack", "missing-code", "missing-client", "duplicate", "partial", "rejected"})
+    void safetyClosePersistsClientIdBeforePostAndKeepsReceiptBoundAcrossRestart(String reply) {
+        var repository = mock(ClosePositionRecordRepository.class);
+        var saved = keepCloseRecord(repository);
+        var gateway = mock(OkxOrderGateway.class);
+        var client = new AtomicReference<String>();
+        when(gateway.closePosition(any(), any())).thenAnswer(call -> {
+            Map<String,String> request = call.getArgument(0);
+            client.set(request.get("clOrdId"));
+            assertThat(saved.get().getCloseClOrdId()).isEqualTo(client.get());
+            assertThat(saved.get().getStatus()).isEqualTo("CLOSE_SUBMITTING");
+            var response = new ObjectMapper().createObjectNode().put("code", "0");
+            var item = response.putArray("data").addObject().put("instId", request.get("instId"))
+                    .put("posSide", request.get("posSide")).put("clOrdId", client.get());
+            switch (reply) {
+                case "missing-code" -> response.remove("code");
+                case "missing-client" -> item.remove("clOrdId");
+                case "duplicate" -> item.put("sCode", "51016");
+                case "partial" -> item.put("state", "partially_filled").put("accFillSz", "1");
+                case "rejected" -> item.put("sCode", "51008");
+            }
+            return response;
+        });
+        var adapter = new OkxTradeAdapter(gateway);
+        var service = new PositionCloseService(new FixedPositionSnapshotService(), adapter, repository);
+        var order = autoOrder(new PendingOrderService(120), new AutoTradeBudgetService(new AgentProperties()));
+        var position = new FixedPositionSnapshotService().positions().get(0);
+        if ("ack".equals(reply)) {
+            assertThat(service.closePositionForSafety(order, position, "SL_FAILED").submitted()).isTrue();
+        } else {
+            assertThatThrownBy(() -> service.closePositionForSafety(order, position, "SL_FAILED"))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        assertThat(saved.get().getCloseOrderId()).isNull();
+        assertThat(saved.get().getCloseClOrdId()).isEqualTo(client.get()).isNotBlank();
+        var restarted = new PositionCloseService(new FixedPositionSnapshotService(), adapter, repository);
+        if ("rejected".equals(reply)) {
+            assertThat(saved.get().getStatus()).isEqualTo("EMERGENCY_ATTENTION_REQUIRED");
+            assertThatThrownBy(() -> restarted.closePositionForSafety(order, position, "SL_UNVERIFIED"))
+                    .isInstanceOf(IllegalStateException.class);
+        } else {
+            assertThat(saved.get().getStatus()).isEqualTo("ack".equals(reply) ? "CLOSE_SUBMITTED" : "CLOSE_SUBMIT_UNKNOWN");
+            var replay = restarted.closePositionForSafety(order, position, "SL_UNVERIFIED");
+            assertThat(replay.submitted()).isEqualTo("ack".equals(reply));
+            assertThat(replay.unknown()).isEqualTo(!"ack".equals(reply));
+        }
+        verify(gateway, times(1)).closePosition(any(), any());
+    }
+
+    private static AtomicReference<ClosePositionRecordEntity> keepCloseRecord(ClosePositionRecordRepository repository) {
+        var saved = new AtomicReference<ClosePositionRecordEntity>();
+        when(repository.save(any(ClosePositionRecordEntity.class))).thenAnswer(invocation -> {
+            saved.set(invocation.getArgument(0));
+            return saved.get();
+        });
+        when(repository.findByUserNameAndCloseClOrdIdAndExchangeMode(any(), any(), any()))
+                .thenAnswer(invocation -> Optional.ofNullable(saved.get())
+                        .filter(r -> r.getCloseClOrdId().equals(invocation.getArgument(1))));
+        when(repository.findByUserNameAndPendingOrderIdOrderByCreatedAtDesc(any(), any()))
+                .thenAnswer(invocation -> saved.get() == null ? List.of() : List.of(saved.get()));
+        return saved;
     }
 
     @ParameterizedTest
@@ -322,6 +464,8 @@ class PositionCloseServiceTest {
             "51000, CLOSE_REJECTED, EXCHANGE_REJECTED, PROTECTION_SUBMITTED, 1",
             "50004, CLOSE_SUBMIT_UNKNOWN, UNKNOWN_AFTER_SEND, CLOSE_SUBMITTED, 1",
             "OKX HTTP 429, CLOSE_SUBMIT_UNKNOWN, UNKNOWN_AFTER_SEND, CLOSE_SUBMITTED, 1",
+            "not sent, CLOSE_SUBMIT_UNKNOWN, UNKNOWN_AFTER_SEND, CLOSE_SUBMITTED, 1",
+            "OKX写请求未发送, CLOSE_SUBMIT_UNKNOWN, UNKNOWN_AFTER_SEND, CLOSE_SUBMITTED, 1",
             "ACK lost, CLOSE_SUBMIT_UNKNOWN, UNKNOWN_AFTER_SEND, CLOSE_SUBMITTED, 1"
     })
     void boundManualCloseOnlyMovesLifecycleWhenSubmitIsUnknown(String failure, String closeStatus,
@@ -333,8 +477,9 @@ class PositionCloseServiceTest {
         ClosePositionRecordRepository repository = mock(ClosePositionRecordRepository.class);
         when(repository.save(any(ClosePositionRecordEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
         OkxOrderGateway gateway = mock(OkxOrderGateway.class);
-        ObjectNode terminalEntry = new ObjectMapper().createObjectNode();
-        terminalEntry.putArray("data").addObject().put("state", "filled");
+        ObjectNode terminalEntry = new ObjectMapper().createObjectNode().put("code","0");
+        terminalEntry.putArray("data").addObject().put("state","filled").put("ordId","entry")
+                .put("instId",order.instId()).put("clOrdId",order.clientOrderId()).put("accFillSz","1").put("avgPx","100");
         when(gateway.queryOrder(any())).thenReturn(terminalEntry);
         if ("51000".equals(failure) || "50004".equals(failure)) {
             ObjectNode errorResponse = new ObjectMapper().createObjectNode().put("code", "0");
@@ -520,8 +665,9 @@ class PositionCloseServiceTest {
     private static class CloseGateway implements OkxOrderGateway {
         @Override
         public JsonNode queryOrder(Map<String, String> payload) {
-            ObjectNode result = new ObjectMapper().createObjectNode();
-            result.putArray("data").addObject().put("state", "filled");
+            ObjectNode result = new ObjectMapper().createObjectNode().put("code","0");
+            result.putArray("data").addObject().put("state","filled").put("ordId","entry")
+                    .put("instId",payload.get("instId")).put("clOrdId",payload.get("clOrdId")).put("accFillSz","1").put("avgPx","100");
             return result;
         }
 
@@ -538,7 +684,9 @@ class PositionCloseServiceTest {
             calls++;
             this.closePayload = payload;
             ObjectNode root = new ObjectMapper().createObjectNode();
-            root.putArray("data").addObject().put("ordId", "close-ord-1");
+            root.put("code", "0").putArray("data").addObject().put("ordId", "close-ord-1")
+                    .put("instId", payload.get("instId")).put("posSide", payload.getOrDefault("posSide", "net"))
+                    .put("clOrdId", payload.getOrDefault("clOrdId", ""));
             return root;
         }
     }

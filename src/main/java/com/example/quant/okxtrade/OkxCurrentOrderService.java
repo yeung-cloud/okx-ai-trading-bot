@@ -31,6 +31,32 @@ public class OkxCurrentOrderService {
                 .toList();
     }
 
+    /** A display page cannot establish that there are no orders on later pages. */
+    public java.util.Set<String> verifiedOpenSymbols() {
+        var request=new LinkedHashMap<String,String>();
+        request.put("instType","SWAP");
+        request.put("limit","100");
+        var result=new LinkedHashSet<String>();
+        var seen=new LinkedHashSet<String>();
+        for (;;) {
+            var response=okxOrderGateway.currentOrders(Map.copyOf(request));
+            if (response==null || !"0".equals(response.path("code").asText()) || !response.path("data").isArray())
+                throw new IllegalStateException("ENTRY_ORDER_PAGE_UNAVAILABLE");
+            var page=response.path("data");
+            if (page.size()>100) throw new IllegalStateException("ENTRY_ORDER_PAGE_INVALID");
+            for (var order:page) {
+                String symbol=order.path("instId").asText("").trim();
+                String id=order.path("ordId").asText("");
+                if (symbol.isBlank() || id.isBlank() || !seen.add(id))
+                    throw new IllegalStateException("ENTRY_ORDER_PAGE_INVALID");
+                result.add(symbol.toUpperCase(java.util.Locale.ROOT));
+            }
+            if (page.size()<100) return java.util.Set.copyOf(result);
+            if (seen.size()>=10_000) throw new IllegalStateException("ENTRY_ORDER_PAGINATION_INCOMPLETE");
+            request.put("after",page.get(page.size()-1).path("ordId").asText());
+        }
+    }
+
     public List<OkxCurrentOrderView> currentAlgoOrders() {
         Map<String, OkxCurrentOrderView> merged = new LinkedHashMap<>();
         for (String ordType : List.of("oco", "conditional")) {
@@ -145,11 +171,8 @@ public class OkxCurrentOrderService {
         payload.put("instId", instId);
         payload.put("ordId", ordId == null ? "" : ordId);
         payload.put("clOrdId", clOrdId == null ? "" : clOrdId);
-        JsonNode data = data(okxOrderGateway.queryOrder(payload));
-        if (data.isEmpty()) {
-            return null;
-        }
-        return orderDetail(data.get(0));
+        var item = OrderEvidence.matching(okxOrderGateway.queryOrder(payload), instId, ordId, clOrdId);
+        return item == null ? null : orderDetail(item);
     }
 
     public OrderDetail orderHistory(String instId, String ordId, String clOrdId) {
@@ -158,19 +181,21 @@ public class OkxCurrentOrderService {
         payload.put("instId", instId);
         payload.put("ordId", ordId == null ? "" : ordId);
         payload.put("clOrdId", clOrdId == null ? "" : clOrdId);
-        JsonNode data = data(okxOrderGateway.queryOrderHistory(payload));
-        return data.isEmpty() ? null : orderDetail(data.get(0));
+        var item = OrderEvidence.matching(okxOrderGateway.queryOrderHistory(payload), instId, ordId, clOrdId);
+        return item == null ? null : orderDetail(item);
     }
 
-    private static OrderDetail orderDetail(JsonNode item) {
+    static OrderDetail orderDetail(JsonNode item) {
         return new OrderDetail(
                 item.path("ordId").asText(""),
                 item.path("clOrdId").asText(""),
                 item.path("state").asText(""),
-                decimal(item, "sz"),
-                decimal(item, "accFillSz"),
-                decimal(item, "avgPx"),
-                time(item.path("uTime").asText(""))
+                nullableDecimal(item, "sz"),
+                nullableDecimal(item, "accFillSz"),
+                nullableDecimal(item, "avgPx"),
+                time(item.path("uTime").asText("")),
+                new OrderIdentity(item.path("instId").asText(""),item.path("side").asText(""),
+                        item.path("posSide").asText(""),item.path("reduceOnly").asText(""))
         );
     }
 
@@ -178,20 +203,26 @@ public class OkxCurrentOrderService {
         Map<String, String> payload = new LinkedHashMap<>();
         payload.put("algoId", algoId == null ? "" : algoId);
         payload.put("algoClOrdId", algoClOrdId == null ? "" : algoClOrdId);
-        JsonNode data = data(okxOrderGateway.queryAlgoOrder(payload));
-        if (data.isEmpty()) {
-            return null;
-        }
-        JsonNode item = data.get(0);
+        var response = okxOrderGateway.queryAlgoOrder(payload);
+        if (response == null || !"0".equals(response.path("code").asText()) || data(response).size()!=1) return null;
+        JsonNode item = data(response).get(0);
+        if (hasText(algoId) && !algoId.equals(item.path("algoId").asText())
+                || hasText(algoClOrdId) && !algoClOrdId.equals(item.path("algoClOrdId").asText())) return null;
+        var requested = nullableDecimal(item,"sz");
+        var actual = nullableDecimal(item,"actualSz");
+        if (requested==null || requested.signum()<=0 || actual==null || actual.signum()<0
+                || actual.compareTo(requested)>0) return null;
         return new AlgoOrderDetail(
                 item.path("algoId").asText(""),
                 item.path("state").asText(""),
-                decimal(item, "sz"),
-                decimal(item, "actualSz"),
+                requested,
+                actual,
                 decimal(item, "actualPx"),
                 time(item.path("uTime").asText("")),
                 item.path("failCode").asText(""),
-                childOrderIds(item)
+                childOrderIds(item),
+                new AlgoIdentity(item.path("instId").asText(""),item.path("algoClOrdId").asText(""),
+                        item.path("side").asText(""),item.path("posSide").asText(""))
         );
     }
 
@@ -212,7 +243,7 @@ public class OkxCurrentOrderService {
                         nullableDecimal(item, "fee"),
                         item.path("feeCcy").asText(""),
                         nullableDecimal(item, "fillPnl"),
-                        fillTime(item)))
+                        fillTime(item), time(item.path("fillTime").asText(""))))
                 .toList();
     }
 
@@ -221,18 +252,41 @@ public class OkxCurrentOrderService {
         return time(hasText(executedAt) ? executedAt : item.path("ts").asText(""));
     }
 
+    public record OrderIdentity(String symbol, String side, String posSide, String reduceOnly) {}
+
     public record OrderDetail(String ordId, String clOrdId, String state, BigDecimal requestedSize, BigDecimal filledSize,
-                              BigDecimal averageFillPrice, Instant updatedAt) {
+                              BigDecimal averageFillPrice, Instant updatedAt, OrderIdentity identity) {
+        public OrderDetail(String ordId, String clOrdId, String state, BigDecimal requestedSize, BigDecimal filledSize,
+                           BigDecimal averageFillPrice, Instant updatedAt) {
+            this(ordId, clOrdId, state, requestedSize, filledSize, averageFillPrice, updatedAt, null);
+        }
     }
 
     public record AlgoOrderDetail(String algoId, String state, BigDecimal requestedSize, BigDecimal actualSize,
                                   BigDecimal actualPrice, Instant updatedAt, String failCode,
-                                  List<String> childOrderIds) {
+                                  List<String> childOrderIds, AlgoIdentity identity) {
+        public AlgoOrderDetail(String id,String state,BigDecimal requested,BigDecimal actual,BigDecimal price,
+                               Instant updatedAt,String failCode,List<String> children) {
+            this(id,state,requested,actual,price,updatedAt,failCode,children,null);
+        }
     }
+    public record AlgoIdentity(String symbol,String client,String side,String positionSide) {}
 
     public record Fill(String tradeId, String side, String posSide, BigDecimal fillPrice,
                        BigDecimal fillSize, BigDecimal fee, String feeCurrency,
-                       BigDecimal fillPnl, Instant timestamp) {
+                       BigDecimal fillPnl, Instant timestamp, Instant executionTime) {
+        public Fill(String tradeId, String side, String posSide, BigDecimal fillPrice, BigDecimal fillSize,
+                    BigDecimal fee, String feeCurrency, BigDecimal fillPnl, Instant executionTime) {
+            this(tradeId, side, posSide, fillPrice, fillSize, fee, feeCurrency, fillPnl, executionTime, executionTime);
+        }
+
+        /** timestamp may fall back to the exchange's record time for display only. */
+        public boolean complete() {
+            return hasText(tradeId) && ("buy".equalsIgnoreCase(side) || "sell".equalsIgnoreCase(side))
+                    && fillPrice != null && fillPrice.signum() > 0 && fillSize != null && fillSize.signum() > 0
+                    && fee != null && hasText(feeCurrency) && fillPnl != null
+                    && executionTime != null && executionTime.isAfter(Instant.EPOCH);
+        }
     }
 
     private static String algoRole(JsonNode item) {

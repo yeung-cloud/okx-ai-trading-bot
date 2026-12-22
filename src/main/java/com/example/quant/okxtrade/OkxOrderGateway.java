@@ -8,6 +8,13 @@ public interface OkxOrderGateway {
         return true;
     }
 
+    /** Called under the account lock before the first operation that can change exchange state. */
+    default void prepareEntry(String id, String symbol, String direction, Long agent, Map<String, ?> facts) {}
+
+    default JsonNode setEntryLeverage(Map<String, String> payload, String id) {
+        return setLeverage(payload);
+    }
+
     default JsonNode setLeverage(Map<String, String> payload) {
         return null;
     }
@@ -15,6 +22,7 @@ public interface OkxOrderGateway {
     JsonNode placeOrder(Map<String, Object> payload);
 
     default JsonNode placeOrder(Map<String, Object> payload, TradingOperationContext context) {
+        if (context != null) context.requireCurrent();
         return placeOrder(payload);
     }
 
@@ -76,6 +84,7 @@ public interface OkxOrderGateway {
     }
 
     default JsonNode closePosition(Map<String, String> payload, TradingOperationContext context) {
+        if (context != null) context.requireCurrent();
         return closePosition(payload);
     }
 }

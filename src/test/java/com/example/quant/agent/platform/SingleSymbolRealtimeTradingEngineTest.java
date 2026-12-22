@@ -114,7 +114,7 @@ class SingleSymbolRealtimeTradingEngineTest {
             Instant t = now.minusSeconds(i * 60L);
             store.accept(new MarketEvent.CandleEvent("BTC-USDT-SWAP", "1m", t,
                     new BigDecimal("79950"), new BigDecimal("80050"), new BigDecimal("79900"),
-                    new BigDecimal("80000"), new BigDecimal("100"), true, t, t));
+                    new BigDecimal("80000"), new BigDecimal("100"), true, t.plusSeconds(60), t.plusSeconds(60)));
         }
         store.accept(new MarketEvent.BookEvent("BTC-USDT-SWAP",
                 List.of(new MarketEvent.BookLevel(new BigDecimal("79999"), new BigDecimal("10"))),
@@ -135,7 +135,7 @@ class SingleSymbolRealtimeTradingEngineTest {
         var leverageAck = om.createObjectNode();
         leverageAck.put("code","0").putArray("data").addObject().put("instId","BTC-USDT-SWAP").put("lever","10")
                 .put("mgnMode","isolated").put("posSide","long");
-        when(gateway.setLeverage(any())).thenReturn(leverageAck);
+        when(gateway.setEntryLeverage(any(), anyString())).thenReturn(leverageAck);
         var empty = om.createObjectNode();
         empty.put("code", "0").putArray("data");
         when(restClient.privateGet(startsWith("/api/v5/account/positions?"))).thenReturn(empty);
@@ -197,9 +197,11 @@ class SingleSymbolRealtimeTradingEngineTest {
         when(runRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
         SingleSymbolProperties props = new SingleSymbolProperties();
+        props.setExitDefaults(Map.of("rPct", "0.8", "tp1R", "1.1", "tp2R", "2.2", "tp3R", "3.5",
+                "tp1Pct", "20", "tp2Pct", "35", "stage1LockR", "0.25", "stage2LockR", "1.2"));
         SingleSymbolRealtimeTradingEngine engine = new SingleSymbolRealtimeTradingEngine(
                 agentRepo, runRepo, store, gateway, rulesProvider, posModeProvider,
-                positionSnapshotService, restClient, props, null, om, new ExitPolicyResolver());
+                positionSnapshotService, restClient, props, null, om, new ExitPolicyResolver(props, null));
         org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> engine.processAgent(99L, true));
         props.setEnabled(true);
         props.setAllowedTradingMode(com.example.quant.config.TradingMode.LIVE);
@@ -210,37 +212,46 @@ class SingleSymbolRealtimeTradingEngineTest {
         assertNull(engine.processAgent(99L, false));
         verify(gateway, times(0)).placeOrder(any(), any());
 
-        // A reversed signal that conflicts with the agent's direction must stop before sizing or submission.
-        var advisor = mock(SingleSymbolAiAdvisor.class);
+        // 模型偏好只留历史。程序风控拒绝时不可触及合约、账户或下单网关。
+        agent.setEntryDirection(AgentEntryDirection.REVERSE);
+        var scorer = mock(DirectionalConfluenceScorer.class);
         var ledger = mock(SingleSymbolTradeRecordRepository.class);
-        var reverseLong = new SingleSymbolAiAdvisor.Signal("AI", "LONG", AgentEntryDirection.REVERSE);
-        when(advisor.analyze(any(), anyString(), any(), any(), any(), any())).thenReturn(
-                new SingleSymbolAiAdvisor.AiTradePlan(null, null, null, "test", "direction conflict", reverseLong));
-        engine.configureAiAndLedger(advisor, ledger);
+        engine.configureLedger(ledger);
+        var program = new SingleSymbolProgramDecision(scorer, null, true, false, false, true);
+        if (rangeMode) {
+            // 生产策略独立关闭区间回归。本例显式模拟其开启，保留快速梯度与手填值冲突的保护验证。
+            program = org.mockito.Mockito.spy(program);
+            org.mockito.Mockito.doAnswer(call -> {
+                var result = (SingleSymbolProgramDecision.Decision) call.callRealMethod();
+                assertTrue(result.range());
+                assertTrue(!result.rangeReversionMode());
+                return new SingleSymbolProgramDecision.Decision(result.direction(), result.skip(), result.reason(),
+                        result.maker(), result.range(), true, result.riskMultiplier());
+            }).when(program).evaluate(any(), anyString(), any(), any(), any(), any(), any());
+        }
+        engine.configureProgram(program);
+        var structure = new DirectionalStructureAnalyzer.Result(rangeMode ? MacroBias.RANGE_BIAS : MacroBias.BULL_BIAS,
+                DirectionSetupType.PULLBACK_CONTINUATION, "LONG", false, false, 0.1);
+        var neutral = new com.example.quant.news.NewsGateResult("NEUTRAL", 10, "", false);
+        var longer = new DirectionalConfluenceScorer.SideScore(neutral, confidence == 1.0 ? 75 : 60, 5, 0, 0);
+        var shorter = new DirectionalConfluenceScorer.SideScore(neutral, 15, 5, 0, 0);
+        when(scorer.evaluate(any(), anyString(), any(), any(), any(), any())).thenReturn(
+                new DirectionalConfluenceScorer.Assessment("LONG", structure, longer, shorter, "SKIP_DIRECTION_CONFLICT", null),
+                new DirectionalConfluenceScorer.Assessment("LONG", structure, longer, shorter, "SKIP_NEWS_VETO", null),
+                new DirectionalConfluenceScorer.Assessment("LONG", structure, longer, shorter, null, null));
         agent.setNextTradeAt(now.minusSeconds(1));
         assertEquals("SKIP_DIRECTION_CONFLICT", engine.processAgent(99L, false).getDecision());
         verifyNoInteractions(gateway, rulesProvider, ledger);
-
-        when(advisor.analyze(any(), anyString(), any(), any(), any(), any())).thenReturn(
-                new SingleSymbolAiAdvisor.AiTradePlan(null, null, null, "test", "模型观望", reverseLong,
-                        null, false, "SKIP_AI_NEUTRAL"));
         agent.setNextTradeAt(now.minusSeconds(1));
-        assertEquals("SKIP_AI_NEUTRAL", engine.processAgent(99L, false).getDecision());
+        assertEquals("SKIP_NEWS_VETO", engine.processAgent(99L, false).getDecision());
         verifyNoInteractions(gateway, rulesProvider, ledger);
 
-        var reverseShort = new SingleSymbolAiAdvisor.Signal("AI", "SHORT", AgentEntryDirection.REVERSE);
-        when(advisor.analyze(any(), anyString(), any(), any(), any(), any())).thenReturn(
-                new SingleSymbolAiAdvisor.AiTradePlan("LONG", new BigDecimal("81280"), new BigDecimal("79360"),
-                        "test", "originally bearish", reverseShort));
+        // 默认目标与手工锁盈冲突时必须阻断，不允许丢弃手填字段。
+        new ExitPolicyResolver().setOverrides(agent, "BTC-USDT-SWAP", Map.of("stage2LockR", "3"));
         agent.setNextTradeAt(now.minusSeconds(1));
         assertEquals("SKIP_EXIT_PLAN", engine.processAgent(99L, false).getDecision());
         verifyNoInteractions(gateway, rulesProvider, ledger);
-        var plan = om.createObjectNode().put("rPct", "0.8").put("tp1R", "1.1").put("tp2R", "2.2")
-                .put("tp3R", "3.5").put("tp1Pct", "20").put("tp2Pct", "35")
-                .put("stage1LockR", "0.25").put("stage2LockR", "1.2");
-        when(advisor.analyze(any(), anyString(), any(), any(), any(), any())).thenReturn(
-                new SingleSymbolAiAdvisor.AiTradePlan("LONG", null, null, "test", "originally bearish", reverseShort, plan)
-                        .withRiskMultiplier(confidence, rangeMode));
+        new ExitPolicyResolver().setOverrides(agent, "BTC-USDT-SWAP", Map.of());
         if (rangeMode) {
             // A valid manual lock for the proposed 2.2R target exceeds the faster 1.5R target.
             new ExitPolicyResolver().setOverrides(agent, "BTC-USDT-SWAP", Map.of("stage2LockR", "1.6"));
@@ -252,7 +263,8 @@ class SingleSymbolRealtimeTradingEngineTest {
         if (losingStreak) {
             var loss = new SingleSymbolTradeRecordEntity();
             loss.setRealizedPnlUsdt(BigDecimal.ONE.negate());
-            when(ledger.findTop6ByAgentIdAndStatusOrderByClosedAtDesc(99L, "CLOSED")).thenReturn(List.of(loss, loss));
+            when(ledger.strategySettlements(eq(99L), eq("admin"), eq("DEMO"), org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.isNull(), any(Instant.class), eq(org.springframework.data.domain.PageRequest.of(0, 3)))).thenReturn(List.of(loss, loss));
         }
         var candles = mock(DirectionCandles.class);
         List<ContractCandle> fifteen = new ArrayList<>();
@@ -262,8 +274,17 @@ class SingleSymbolRealtimeTradingEngineTest {
         }
         when(candles.get(eq("BTC-USDT-SWAP"), eq("15m"), any())).thenReturn(fifteen);
         ReflectionTestUtils.setField(engine, "directionCandles", candles);
-        // 2. 满 1 分钟后准时开首单
+        // 2. 成交价已大幅偏离时重新评估。行情恢复后的合格机会不受普通风险拒绝的冷却影响。
         agent.setNextTradeAt(now.minusSeconds(1));
+        snapshot.putArray("bids").addArray().add("81999").add("500");
+        snapshot.putArray("asks").addArray().add("82000").add("500");
+        var moved = engine.processAgent(99L, false);
+        assertEquals("SKIP_ENTRY_RISK", moved.getDecision());
+        assertTrue(moved.getSummaryReason().contains("ENTRY_SIGNAL_DRIFT"));
+        verifyNoInteractions(gateway);
+        assertTrue(!agent.getNextTradeAt().isAfter(now));
+        snapshot.putArray("bids").addArray().add("79999").add("500");
+        snapshot.putArray("asks").addArray().add("80000").add("500");
         AgentRunEntity openRun = engine.processAgent(99L, false);
         assertNotNull(openRun);
         assertEquals("OPEN_LONG", openRun.getDecision());
@@ -277,8 +298,13 @@ class SingleSymbolRealtimeTradingEngineTest {
         assertEquals(0, new BigDecimal("1.50").compareTo(frozen.rPct()));
         assertEquals(0, new BigDecimal(rangeMode ? "0.50" : "1.2").compareTo(frozen.stage2LockR()));
         assertEquals(0, new BigDecimal(rangeMode ? "50" : "20").compareTo(frozen.tp1Pct()));
-        assertEquals("REVERSE", recorded.getValue().getAiDirectionMode());
-        assertEquals("SHORT", recorded.getValue().getAiRawDirection());
+        assertEquals(AgentEntryDirection.REVERSE, agent.getEntryDirection());
+        assertEquals("RULE", recorded.getValue().getSignalSource());
+        assertNull(recorded.getValue().getAiDirectionMode());
+        assertNull(recorded.getValue().getAiRawDirection());
+        assertNull(recorded.getValue().getAiModel());
+        assertNull(openRun.getLlmModel());
+        assertTrue(openRun.getStepsJson().contains("RULE_DECISION"));
         assertEquals("LONG", recorded.getValue().getDirection());
         assertEquals(0, expectedMargin.compareTo(agent.getActiveMarginUsdt()));
 
@@ -313,7 +339,8 @@ class SingleSymbolRealtimeTradingEngineTest {
         new ExitPolicyResolver().setOverrides(agent, "BTC-USDT-SWAP", Map.of("rPct", "0.8", "tp1R", "1.1",
                 "tp2R", "2.2", "tp3R", "3.5", "tp1Pct", "20", "tp2Pct", "35",
                 "stage1LockR", "0.25", "stage2LockR", "1.2"));
-        engine.configureAiAndLedger(null, null);
+        engine.configureLedger(null);
+        engine.configureProgram(new SingleSymbolProgramDecision(null, null, false, false, false, false));
 
         // 3. 模拟止盈平仓(+15 USDT)后进入 10 分钟冷却
         ObjectNode histResp = om.createObjectNode();
@@ -340,11 +367,15 @@ class SingleSymbolRealtimeTradingEngineTest {
         assertNull(engine.processAgent(99L, true));
         verify(gateway, times(1)).placeOrder(any(), any());
 
-        // 冷却结束后自动开下一单
+        // 冷却结束后自动开下一单。新仓必须读取同一交易环境的结算余额。
+        var resumedLedger = mock(SingleSymbolTradeRecordRepository.class);
+        when(resumedLedger.settledAgentNet("admin", 99L, "DEMO")).thenReturn(new BigDecimal("15"));
+        engine.configureLedger(resumedLedger);
         agent.setNextTradeAt(Instant.now().minusSeconds(1));
         AgentRunEntity nextRun = engine.processAgent(99L, false);
         assertNotNull(nextRun);
         assertEquals("OPEN_LONG", nextRun.getDecision());
+        verify(resumedLedger).settledAgentNet("admin", 99L, "DEMO");
         assertEquals(0, new BigDecimal("6.4").compareTo(agent.getActiveMarginUsdt()));
         verify(gateway, times(2)).placeOrder(any(), any());
 
@@ -360,6 +391,7 @@ class SingleSymbolRealtimeTradingEngineTest {
         verify(gateway, times(2)).placeOrder(any(), any());
 
         // Resume deliberately to exercise a separate budget-exhaustion exit.
+        when(resumedLedger.settledAgentNet("admin", 99L, "DEMO")).thenReturn(new BigDecimal("30"));
         agent.setStatus(TradingAgentStatus.RUNNING);
         agent.setNextTradeAt(Instant.now().minusSeconds(1));
         engine.processAgent(99L, true);
@@ -582,7 +614,7 @@ class SingleSymbolRealtimeTradingEngineTest {
     }
 
     @Test
-    void activePositionTimeStopAndAiReversalCloseRespectStageAndThresholds() {
+    void activePositionTimeStopAndRuleReversalCloseRespectStageAndThresholds() {
         TradingAgentRepository agentRepo = mock(TradingAgentRepository.class);
         AgentRunRepository runRepo = mock(AgentRunRepository.class);
         InMemoryMarketStateStore store = new InMemoryMarketStateStore();
@@ -598,7 +630,16 @@ class SingleSymbolRealtimeTradingEngineTest {
         SingleSymbolRealtimeTradingEngine engine = new SingleSymbolRealtimeTradingEngine(
                 agentRepo, runRepo, store, gateway, rulesProvider, posModeProvider,
                 posService, restClient, props, null, new ObjectMapper(), null);
-        engine.configureAiAndLedger(advisor, null);
+        engine.configureLedger(null);
+        engine.configureSystemExit(mock(SingleSymbolProtectionLegRepository.class),
+                new com.example.quant.config.TradingProperties(com.example.quant.config.TradingMode.DEMO, true, 60, false));
+        var closeReceipt = new ObjectMapper().createObjectNode().put("code","0");
+        var closeItem = closeReceipt.putArray("data").addObject().put("instId","ETH-USDT-SWAP").put("posSide","long");
+        when(gateway.closePosition(any(), any())).thenAnswer(call -> {
+            Map<String,String> request = call.getArgument(0);
+            closeItem.put("clOrdId", request.get("clOrdId"));
+            return closeReceipt.deepCopy();
+        });
 
         Instant now = Instant.parse("2026-12-02T07:00:00Z");
         store.accept(new MarketEvent.TickEvent("ETH-USDT-SWAP", new BigDecimal("1992"),
@@ -624,19 +665,36 @@ class SingleSymbolRealtimeTradingEngineTest {
         engine.evaluateActivePositionExit(agent, lockedTrade, "ETH-USDT-SWAP", now);
         verifyNoInteractions(gateway, advisor);
 
-        // 2. stage=0、持仓 25 分钟、浮亏 -0.57R 且 AI 判 CLOSE → 触发趋势反转主动平仓
+        // 2. stage=0、持仓 25 分钟、浮亏 -0.57R 且 5m EMA20 与 15m 同时下行 → 触发趋势反转主动平仓
         SingleSymbolTradeRecordEntity reversalTrade = new SingleSymbolTradeRecordEntity();
         reversalTrade.setId(102L);
         reversalTrade.setEntryPrice(new BigDecimal("2000"));
+        reversalTrade.setUserName(agent.getUserName());
+        reversalTrade.setAgentId(agent.getId());
+        reversalTrade.setSymbol(agent.getActiveSymbol());
+        reversalTrade.setStatus("OPEN");
+        reversalTrade.setDirection("LONG");
         reversalTrade.setInitialRisk(new BigDecimal("14"));
         reversalTrade.setSlPrice(new BigDecimal("1986"));
         reversalTrade.setTpPrice(new BigDecimal("2014"));
         reversalTrade.setProtectionStage(0);
         reversalTrade.setOpenedAt(now.minusSeconds(25 * 60L));
-        when(advisor.reviewOpenPosition(any(), anyString(), anyString(), any(), any(), any(), any(),
-                org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyLong(), any(), any()))
-                .thenReturn(new SingleSymbolAiAdvisor.HoldingReviewDecision(true, "5m破位下行"));
         engine.evaluateActivePositionExit(agent, reversalTrade, "ETH-USDT-SWAP", now);
+        verifyNoInteractions(gateway, advisor);
+        for (int i = 100; i >= 1; i--) {
+            Instant time = now.minusSeconds(60L * i);
+            var close = BigDecimal.valueOf(1992 + i);
+            store.accept(new MarketEvent.CandleEvent("ETH-USDT-SWAP", "1m", time, close.add(BigDecimal.ONE),
+                    close.add(BigDecimal.ONE), close, close, BigDecimal.ONE, true, time.plusSeconds(60), time.plusSeconds(60)));
+            if (i == 2) {
+                // 缺最后一分钟，不足 20 根完整 5m，不能用残缺的当前桶触发反转。
+                engine.evaluateActivePositionExit(agent, reversalTrade, "ETH-USDT-SWAP", now);
+                verifyNoInteractions(gateway, advisor);
+            }
+        }
+        engine.evaluateActivePositionExit(agent, reversalTrade, "ETH-USDT-SWAP", now);
+        engine.evaluateActivePositionExit(agent, reversalTrade, "ETH-USDT-SWAP", now.plusSeconds(1));
+        assertTrue(agent.getLastSummary().contains("趋势反转平仓"));
         @SuppressWarnings("unchecked")
         ArgumentCaptor<Map<String, String>> closePayloadCaptor = ArgumentCaptor.forClass(Map.class);
         verify(gateway, times(1)).closePosition(closePayloadCaptor.capture(), any());
@@ -649,14 +707,31 @@ class SingleSymbolRealtimeTradingEngineTest {
         SingleSymbolTradeRecordEntity staleTrade = new SingleSymbolTradeRecordEntity();
         staleTrade.setId(103L);
         staleTrade.setEntryPrice(new BigDecimal("2000"));
+        staleTrade.setUserName(agent.getUserName());
+        staleTrade.setAgentId(agent.getId());
+        staleTrade.setSymbol(agent.getActiveSymbol());
+        staleTrade.setStatus("OPEN");
+        staleTrade.setDirection("LONG");
         staleTrade.setInitialRisk(new BigDecimal("14"));
         staleTrade.setSlPrice(new BigDecimal("1986"));
         staleTrade.setTpPrice(new BigDecimal("2014"));
         staleTrade.setProtectionStage(0);
         staleTrade.setOpenedAt(now.minusSeconds(95 * 60L));
+        var badQuote = new ObjectMapper().createObjectNode().put("code","0");
+        var row = badQuote.putArray("data").addObject().put("last","1992").put("instId","BTC-USDT-SWAP");
+        when(restClient.publicGet("/api/v5/market/ticker?instId=ETH-USDT-SWAP")).thenReturn(badQuote);
+        var disconnected = now.plusSeconds(360);
+        row.put("ts",Instant.now().minusMillis(200).toEpochMilli());
+        engine.evaluateActivePositionExit(agent, staleTrade, "ETH-USDT-SWAP", disconnected);
+        row.put("instId","ETH-USDT-SWAP").put("ts",Instant.now().minusSeconds(360).toEpochMilli());
+        engine.evaluateActivePositionExit(agent, staleTrade, "ETH-USDT-SWAP", disconnected);
+        row.put("ts",Instant.now().plusSeconds(360).toEpochMilli());
+        engine.evaluateActivePositionExit(agent, staleTrade, "ETH-USDT-SWAP", disconnected);
+        row.remove("ts");
+        engine.evaluateActivePositionExit(agent, staleTrade, "ETH-USDT-SWAP", disconnected);
+        verify(gateway, times(1)).closePosition(any(), any());
         engine.evaluateActivePositionExit(agent, staleTrade, "ETH-USDT-SWAP", now);
         verify(gateway, times(2)).closePosition(any(), any());
-        verify(advisor, times(1)).reviewOpenPosition(any(), anyString(), anyString(), any(), any(), any(), any(),
-                org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyLong(), any(), any());
+        verifyNoInteractions(advisor);
     }
 }

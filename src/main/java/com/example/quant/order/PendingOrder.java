@@ -43,7 +43,10 @@ public class PendingOrder {
     private final UUID tradePlanId;
     private final String confirmToken;
     private volatile OrderStatus status;
-    private Long persistedVersion;
+    private volatile Long persistedVersion;
+    private volatile Instant confirmationUntil;
+    Instant confirmationUntil() { return confirmationUntil; }
+    void confirmationUntil(Instant until) { confirmationUntil = until; }
     Long persistedVersion() { return persistedVersion; }
     void persistedVersion(Long version) { persistedVersion = version; }
     private boolean userConfirmed;

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNotify } from 'react-admin';
 import { useNavigate } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
-import { colors } from '../designTokens';
+import { MarketChart } from '../components/MarketChart';
 import { quantApi } from '../api/quantApi';
 import { ClosePositionButton, ClosePositionDialog, tradingModeLabel, useClosePosition } from '../components/ClosePositionDialog';
 import { PageHeader, PageShell } from '../components/PageShell';
@@ -23,7 +23,7 @@ type ContractCandidate = Record<string, unknown> & { scoreBreakdown?: { liquidit
 type PositionRow = Record<string, unknown>;
 type CandidateWithPosition = ContractCandidate & { positions: PositionRow[]; rank: number };
 type Candle = { timestamp: string; open: number | string; high: number | string; low: number | string; close: number | string; volume: number | string };
-type LoadSection = 'contracts' | 'risk' | 'account' | 'orders' | 'positions' | 'selection';
+type LoadSection = 'contracts' | 'risk' | 'account' | 'orders' | 'positions';
 type PlanRequest = { candidate: ContractCandidate; recommended: boolean };
 type SortField = 'default' | 'price' | 'change';
 type SortDir = 'asc' | 'desc';
@@ -56,7 +56,6 @@ export function ContractCandidateList() {
   const [chartInstId, setChartInstId] = useState('');
   const [errors, setErrors] = useState<Partial<Record<LoadSection, string>>>({});
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
-  const [aiSelection, setAiSelection] = useState<Record<string, unknown>>();
   const [sortField, setSortField] = useState<SortField>('default');
   const [sortDir, setSortDir] = useState<SortDir>('asc');
   const inFlight = useRef<Promise<void> | null>(null);
@@ -73,13 +72,12 @@ export function ContractCandidateList() {
   }
 
   async function loadSections() {
-    const [contractData, riskData, accountData, orderData, positionData, selectionData] = await Promise.allSettled([
+    const [contractData, riskData, accountData, orderData, positionData] = await Promise.allSettled([
       quantApi.contractCandidates(),
       quantApi.riskStatus(),
       quantApi.accountSummary(),
       quantApi.pendingOrders(),
       quantApi.positions(),
-      quantApi.aiContractSelection(),
     ]);
 
     const nextErrors: Partial<Record<LoadSection, string>> = {};
@@ -100,7 +98,6 @@ export function ContractCandidateList() {
     apply<Record<string, unknown>>('account', accountData, t('账户数据加载失败'), setAccount);
     apply<unknown[]>('orders', orderData, t('待确认订单加载失败'), (value) => setPendingCount(value.length), true);
     apply<PositionRow[]>('positions', positionData, t('持仓加载失败'), setPositions, true);
-    apply<Record<string, unknown>>('selection', selectionData, t('AI 选择加载失败'), setAiSelection);
     setErrors(nextErrors);
   }
 
@@ -135,7 +132,7 @@ export function ContractCandidateList() {
     return closePosition.tradingMode ? '' : t('交易模式不可用');
   }
 
-  async function createAiPlan() {
+  async function createProgramPlan() {
     if (!planRequest || planningRef.current) return;
     const { candidate, recommended } = planRequest;
     const current = contracts.find((item) => item.instId === candidate.instId);
@@ -155,10 +152,10 @@ export function ContractCandidateList() {
       const order = await quantApi.createPendingOrder(String(candidate.instId)) as Record<string, unknown>;
       notify(recommended
         ? `${t('推荐方案已创建：')}${String(order.instId)}${t('，请到待确认订单查看')}`
-        : `${t('AI计划已创建：')}${String(order.instId)}${t('，请到待确认订单填写金额')}`, { type: 'success' });
+        : `${t('交易计划已创建：')}${String(order.instId)}${t('，请到待确认订单填写金额')}`, { type: 'success' });
       await refreshAfterMutation();
     } catch (error) {
-      notify(error instanceof Error ? formatAutoTradeReason(error.message) : t('AI计划生成失败'), { type: 'error', multiLine: true });
+      notify(error instanceof Error ? formatAutoTradeReason(error.message) : t('交易计划生成失败'), { type: 'error', multiLine: true });
     } finally {
       planningRef.current = false;
       setPlanning(false);
@@ -227,7 +224,7 @@ export function ContractCandidateList() {
   return (
     <PageShell title={t('合约机会')}>
       <PageHeader
-        title={t('AI 合约机会')}
+        title={t('合约机会')}
         subtitle={`${lastUpdatedAt ? `${t('行情刷新 ')}${lastUpdatedAt.toLocaleTimeString(getLanguage())}` : t('行情准备中')}${refreshing ? t(' · 更新中') : ''}`}
         onRefresh={() => void refresh()}
         actions={(
@@ -313,7 +310,7 @@ export function ContractCandidateList() {
                         label={`${t('平仓')} · ${formatSide(positionDirection(position))} · ${formatSide(position.marginMode)}`} />
                     ))}
                     <Button variant="primary" onClick={() => navigate(`/agents?createSymbol=${encodeURIComponent(String(contract.instId))}`)}>
-                      {t('AI计划')}
+                      {t('创建 Agent')}
                     </Button>
                   </div>
                 </li>
@@ -340,7 +337,7 @@ export function ContractCandidateList() {
         confirmLabel={planning ? t('生成中') : t('确认')}
         cancelLabel={t('返回')}
         pending={planning}
-        onConfirm={() => void createAiPlan()}
+        onConfirm={() => void createProgramPlan()}
         onClose={() => setPlanRequest(null)}
       />}
       <ConfirmDialog
@@ -418,219 +415,16 @@ function CandleDialog({ instId, open, onClose }: { instId: string; open: boolean
   const positive = candles.length >= 2 && Number(candles[candles.length - 1].close) >= Number(candles[0].open);
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
-      <DialogContent title={`${instId} ${t('K线图')}`} description={positive ? t('多头结构更明显') : t('空头结构更明显')} className="w-[min(960px,calc(100vw-32px))]">
+      <DialogContent title={`${instId} ${t('K线图')}`} description={loading || candles.length < 2 ? undefined : positive ? t('多头结构更明显') : t('空头结构更明显')} className="w-[min(960px,calc(100vw-32px))]">
         <div className="mb-3 flex flex-wrap gap-2" aria-label={t('K线周期')}>
           {candlePeriods.map((period) => (
             <button key={period.bar} type="button" className={cn('h-8 rounded-lg px-3 text-[13px]', bar === period.bar ? 'bg-accent-soft text-accent-ink' : 'text-muted')} onClick={() => setBar(period.bar)}>{t(period.label)}</button>
           ))}
         </div>
-        {loading ? <PanelState loading /> : <CandleChart candles={candles} bar={bar} />}
+        {loading ? <PanelState loading /> : <MarketChart key={instId + bar} interval={bar} trend
+          bars={candles.map(c => ({ ts: Date.parse(c.timestamp), o: Number(c.open), h: Number(c.high),
+            l: Number(c.low), c: Number(c.close), vol: Number(c.volume) }))} />}
       </DialogContent>
     </Dialog>
   );
 }
-
-
-function CandleChart({ candles, bar }: { candles: Candle[]; bar: string }) {
-  useLanguage();
-  const chartRef = useRef<HTMLDivElement>(null);
-  const [chartWidth, setChartWidth] = useState(0);
-  useEffect(() => {
-    const chart = chartRef.current;
-    if (!chart) return;
-    const observer = new ResizeObserver(([entry]) => setChartWidth(Math.floor(entry.contentRect.width)));
-    observer.observe(chart);
-    return () => observer.disconnect();
-  }, []);
-
-  const width = Math.max(chartWidth, 240);
-  const height = width < 600 ? 288 : 416;
-  const padding = { top: 12, right: 88, left: 12 };
-  const priceHeight = height - 112;
-  const volumeTop = priceHeight + 36;
-  const volumeHeight = 48;
-  const data = candles
-    .map((item) => ({
-      timestamp: item.timestamp,
-      time: new Date(item.timestamp),
-      open: Number(item.open),
-      high: Number(item.high),
-      low: Number(item.low),
-      close: Number(item.close),
-      volume: Number(item.volume),
-    }))
-    .filter((item) => [item.open, item.high, item.low, item.close, item.volume].every(Number.isFinite));
-
-  if (data.length === 0) {
-    return (
-      <PanelState>{t("暂无K线数据")}</PanelState>
-    );
-  }
-
-  const min = Math.min(...data.map((item) => item.low));
-  const max = Math.max(...data.map((item) => item.high));
-  const range = max - min || 1;
-  const plotWidth = width - padding.left - padding.right;
-  const plotHeight = priceHeight - padding.top;
-  const step = plotWidth / data.length;
-  const candleWidth = Math.max(0.75, Math.min(8, step * 0.62));
-  const y = (price: number) => padding.top + ((max - price) / range) * plotHeight;
-  const maxVolume = Math.max(...data.map((item) => item.volume), 1);
-  const volumeY = (volume: number) => volumeTop + volumeHeight - (volume / maxVolume) * volumeHeight;
-  const first = data[0];
-  const last = data[data.length - 1];
-  const trendPositive = last.close >= first.open;
-  const changePercent = first.open ? ((last.close - first.open) / first.open) * 100 : 0;
-  const grid = Array.from({ length: 5 }, (_, index) => min + (range * index) / 4);
-  const timeTicks = timeTickIndexes(data.length, width < 400 ? 2 : width < 650 ? 4 : 6).map((index) => ({ index, item: data[index] }));
-  const trendLine = regressionTrendLine(data, padding.left, step, y);
-
-  return (
-    <div ref={chartRef} className="overflow-hidden">
-      <div className="flex flex-wrap items-baseline gap-2 border-b border-line px-3 py-2 text-[13px]">
-        <span className="text-muted">{t("实时最新价")}</span>
-        <span className="font-semibold tabular-nums">{formatPrice(last.close)}</span>
-        <span className={trendPositive ? 'font-medium text-up' : 'font-medium text-down'}>{formatPercent(changePercent)}</span>
-      </div>
-      <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} role="img" aria-label={t("价格K线及成交量")} style={{ display: 'block' }}>
-        {grid.map((price) => {
-          const lineY = y(price);
-          return (
-            <g key={price}>
-              <line x1={padding.left} y1={lineY} x2={width - padding.right} y2={lineY} stroke={colors.divider} strokeWidth="1" />
-              <text x={width - 8} y={lineY + 4} textAnchor="end" fill={colors.muted} fontSize="12">
-                {formatPrice(price)}
-              </text>
-            </g>
-          );
-        })}
-        <line x1={padding.left} y1={priceHeight} x2={width - padding.right} y2={priceHeight} stroke={colors.divider} strokeWidth="1" />
-        <line x1={padding.left} y1={volumeTop - 10} x2={width - padding.right} y2={volumeTop - 10} stroke={colors.divider} strokeWidth="1" />
-        <text x={padding.left} y={volumeTop - 18} fill={colors.muted} fontSize="12">
-          {t("分时量")}
-        </text>
-        <path
-          d={data.map((item, index) => `${index === 0 ? 'M' : 'L'} ${padding.left + index * step + step / 2} ${y(item.close)}`).join(' ')}
-          fill="none"
-          stroke={trendPositive ? colors.success : colors.error}
-          strokeWidth="2"
-          opacity="0.42"
-        />
-        {trendLine && (
-          <line
-            x1={trendLine.x1}
-            y1={trendLine.y1}
-            x2={trendLine.x2}
-            y2={trendLine.y2}
-            stroke={trendPositive ? colors.primary : colors.warning}
-            strokeWidth="2.4"
-            strokeDasharray="8 6"
-            opacity="0.92"
-          />
-        )}
-        {data.map((item, index) => {
-          const x = padding.left + index * step + step / 2;
-          const up = item.close >= item.open;
-          const color = up ? colors.success : colors.error;
-          const bodyTop = y(Math.max(item.open, item.close));
-          const bodyBottom = y(Math.min(item.open, item.close));
-          const bodyHeight = Math.max(2, bodyBottom - bodyTop);
-          return (
-            <g key={`${item.timestamp}-${index}`}>
-              <line x1={x} y1={y(item.high)} x2={x} y2={y(item.low)} stroke={color} strokeWidth="1.4" />
-              <rect
-                x={x - candleWidth / 2}
-                y={bodyTop}
-                width={candleWidth}
-                height={bodyHeight}
-                fill={color}
-              />
-              <rect
-                x={x - candleWidth / 2}
-                y={volumeY(item.volume)}
-                width={candleWidth}
-                height={Math.max(1, volumeTop + volumeHeight - volumeY(item.volume))}
-                fill={color}
-                opacity="0.42"
-              />
-            </g>
-          );
-        })}
-        {timeTicks.map(({ index, item }) => {
-          const x = padding.left + index * step + step / 2;
-          return (
-            <g key={`time-${item.timestamp}`}>
-              <line x1={x} y1={padding.top} x2={x} y2={volumeTop + volumeHeight} stroke={colors.divider} opacity="0.6" strokeWidth="1" />
-              <text x={Math.max(48, x)} y={height - 8} fill={colors.muted} fontSize="12" textAnchor="middle">
-                {formatCandleTime(item.time, bar)}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
-    </div>
-  );
-}
-
-
-function regressionTrendLine(
-  data: Array<{ close: number }>,
-  paddingLeft: number,
-  step: number,
-  y: (price: number) => number,
-) {
-  if (data.length < 2) {
-    return null;
-  }
-  const n = data.length;
-  const sumX = data.reduce((sum, _, index) => sum + index, 0);
-  const sumY = data.reduce((sum, item) => sum + item.close, 0);
-  const sumXY = data.reduce((sum, item, index) => sum + index * item.close, 0);
-  const sumXX = data.reduce((sum, _, index) => sum + index * index, 0);
-  const denominator = n * sumXX - sumX * sumX;
-  if (denominator === 0) {
-    return null;
-  }
-  const slope = (n * sumXY - sumX * sumY) / denominator;
-  const intercept = (sumY - slope * sumX) / n;
-  const startPrice = intercept;
-  const endPrice = intercept + slope * (n - 1);
-  return {
-    x1: paddingLeft + step / 2,
-    y1: y(startPrice),
-    x2: paddingLeft + (n - 1) * step + step / 2,
-    y2: y(endPrice),
-  };
-}
-
-function timeTickIndexes(length: number, maxTicks: number) {
-  if (length <= 1) {
-    return [0];
-  }
-  const tickCount = Math.min(maxTicks, length);
-  const indexes = new Set<number>();
-  for (let i = 0; i < tickCount; i += 1) {
-    indexes.add(Math.round((i * (length - 1)) / (tickCount - 1)));
-  }
-  return [...indexes].sort((a, b) => a - b);
-}
-
-function formatCandleTime(date: Date, bar: string) {
-  const pad = (value: number) => String(value).padStart(2, '0');
-  const year = date.getFullYear();
-  const month = pad(date.getMonth() + 1);
-  const day = pad(date.getDate());
-  const hour = pad(date.getHours());
-  const minute = pad(date.getMinutes());
-  if (bar.endsWith('m')) {
-    return `${month}-${day} ${hour}:${minute}`;
-  }
-  if (bar.endsWith('H')) {
-    return `${month}-${day} ${hour}:00`;
-  }
-  if (bar === '1M') {
-    return `${year}-${month}`;
-  }
-  return `${year}-${month}-${day}`;
-}
-

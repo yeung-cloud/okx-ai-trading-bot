@@ -44,7 +44,8 @@ class MarketNewsStore {
         }
     }
 
-    private record Row(Article article, Instant classifiedAt, NewsDirectionGuard.Event event) {}
+    private record Row(Article article, Instant classifiedAt, NewsDirectionGuard.Event event,
+                       NewsDirectionGuard.Event tradingEvent) {}
 
     @Autowired
     MarketNewsStore(JdbcTemplate db) {
@@ -62,9 +63,16 @@ class MarketNewsStore {
     }
 
     List<NewsDirectionGuard.Event> recent(Instant asOf) {
+        return classifiedRows(asOf).map(Row::event).toList();
+    }
+
+    List<NewsDirectionGuard.Event> tradingEvents(Instant asOf) {
+        return classifiedRows(asOf).map(Row::tradingEvent).toList();
+    }
+
+    private Stream<Row> classifiedRows(Instant asOf) {
         return visibleRows(asOf)
-                .filter(row -> row.classifiedAt() != null && Visibility.visibleBefore(row.classifiedAt(), asOf))
-                .map(Row::event).toList();
+                .filter(row -> row.classifiedAt() != null && Visibility.visibleBefore(row.classifiedAt(), asOf));
     }
 
     private Stream<Row> visibleRows(Instant asOf) {
@@ -106,12 +114,20 @@ class MarketNewsStore {
             var article = new Article(rs.getString("source"), rs.getString("title"), rs.getString("url"),
                     rs.getTimestamp("published_at").toInstant(), rs.getTimestamp("fetched_at").toInstant());
             Timestamp classified = rs.getTimestamp("classified_at");
-            if (classified == null) return new Row(article, null, null);
+            if (classified == null) return new Row(article, null, null, null);
+            String scope = rs.getString("scope");
+            boolean ruleSource = "RULE_SYMBOL".equals(scope) || "RULE_GLOBAL".equals(scope) || "RULE_UNKNOWN".equals(scope);
+            var symbols = Arrays.stream(rs.getString("symbols_csv").split(",")).filter(s -> !s.isBlank()).toList();
             var event = new NewsDirectionGuard.Event(article.source(), article.title(), article.url(), article.publishedAt(),
-                    rs.getString("sentiment"), rs.getInt("impact"), rs.getString("scope"),
-                    Arrays.stream(rs.getString("symbols_csv").split(",")).filter(s -> !s.isBlank()).toList(),
-                    rs.getInt("decay_minutes"), rs.getString("summary"));
-            return new Row(article, classified.toInstant(), event);
+                    rs.getString("sentiment"), rs.getInt("impact"), ruleSource ? scope.substring(5) : scope,
+                    symbols, rs.getInt("decay_minutes"), rs.getString("summary"));
+            // 未标记的历史记录可能使用了模型推断的标的。交易仅从原文和可核实的规则标的重建。
+            var rule = NewsSentimentClassifier.rules(new NewsHeadline(article.source(), "", article.title(),
+                    article.url(), article.publishedAt(), ruleSource ? symbols : List.of()), ruleSource);
+            var tradingEvent = new NewsDirectionGuard.Event(article.source(), article.title(), article.url(),
+                    article.publishedAt(), rule.sentiment(), rule.impact(), rule.scope(), rule.symbols(),
+                    rule.decayMinutes(), rule.summary());
+            return new Row(article, classified.toInstant(), event, tradingEvent);
         }, Timestamp.from(windowStart(asOf)), Timestamp.from(asOf)));
     }
 
@@ -132,13 +148,16 @@ class MarketNewsStore {
     }
 
     void insert(NewsHeadline h, NewsSentimentClassifier.Label c, Instant fetchedAt) {
+        // scope 在 V80 中长 16，RULE_ 前缀只授予原文和来源标的推导的规则结果。
+        var expected = NewsSentimentClassifier.rules(h);
+        if (!expected.equals(c)) c = expected;
         try {
             db.update("""
                     INSERT INTO market_news_event (source,external_id,title,url,published_at,fetched_at,
                         sentiment,impact,scope,symbols_csv,decay_minutes,summary,classified_at)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, h.source(), h.externalId(), h.title(), h.url(), storedTime(h.publishedAt()),
-                    storedTime(fetchedAt), c.sentiment(), c.impact(), c.scope(), String.join(",", c.symbols()),
+                    storedTime(fetchedAt), c.sentiment(), c.impact(), "RULE_" + c.scope(), String.join(",", c.symbols()),
                     c.decayMinutes(), c.summary(), storedTime(clock.now()));
         } catch (DuplicateKeyException ignored) {
             // Another scheduler instance persisted this source event after the existence check.

@@ -6,6 +6,7 @@ import com.example.quant.agent.platform.TradingAgentMode;
 import com.example.quant.agent.platform.TradingAgentRepository;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.ledger.TradeFillEntity;
+import com.example.quant.ledger.FillAttribution;
 import com.example.quant.ledger.TradeFillRepository;
 import com.example.quant.order.PendingOrderService;
 import java.math.BigDecimal;
@@ -58,7 +59,7 @@ public class PositionReconciliationService {
     public Result reconcile() {
         String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
         List<PositionSummary> exchange = snapshots.positions();
-        List<TradeFillEntity> localFills = fills.findByUserNameAndExchangeMode(owner, exchangeMode);
+        List<TradeFillEntity> localFills = FillAttribution.forOwner(fills, owner, exchangeMode);
         Set<String> activePendingOrderIds = activePendingOrderIds();
         Set<String> activeKeys = new HashSet<>();
         int active = 0;

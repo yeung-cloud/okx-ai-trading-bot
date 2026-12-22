@@ -28,6 +28,7 @@ import com.example.quant.config.AgentProperties;
 import com.example.quant.okxtrade.OkxInstrumentRules;
 import com.example.quant.okxtrade.OkxInstrumentRulesProvider;
 import com.example.quant.okxtrade.OkxOrderGateway;
+import com.example.quant.okxtrade.OrderNotSubmittedException;
 import com.example.quant.okxtrade.OkxPositionMode;
 import com.example.quant.okxtrade.OkxPositionModeProvider;
 import com.example.quant.okxtrade.OkxTradeAdapter;
@@ -36,6 +37,7 @@ import com.example.quant.okxtrade.TradingOperationType;
 import com.example.quant.order.OrderStatus;
 import com.example.quant.account.PositionSideMatcher;
 import com.example.quant.okxtrade.OkxCancelAcknowledgement;
+import com.example.quant.okxtrade.OkxCloseReceipt;
 import com.example.quant.order.PendingOrder;
 import com.example.quant.order.PendingOrderService;
 import com.example.quant.tradeplan.CanonicalExecutablePlan;
@@ -55,12 +57,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class AutoTradeLifecycleService {
@@ -103,7 +107,13 @@ public class AutoTradeLifecycleService {
                 && NetProfitExitPolicy.VERSION.equals(order.canonicalExecutablePlan().strategyVersion());
     }
 
-    private final Map<UUID, Set<String>> submittedProtectionIds = new java.util.concurrent.ConcurrentHashMap<>();
+    private final ProtectionIntents protectionIntents;
+    private final ProtectionEvidence protectionEvidence;
+
+    @Autowired
+    void configureProtectionTransactions(PlatformTransactionManager manager) {
+        protectionIntents.transactions(manager);
+    }
 
     public AutoTradeLifecycleService(PendingOrderService pendingOrderService, AutoTradeBudgetService budgetService,
                                      AgentProperties agentProperties, OkxOrderGateway okxOrderGateway,
@@ -193,6 +203,8 @@ public class AutoTradeLifecycleService {
         this.positionModeProvider = positionModeProvider == null ? () -> OkxPositionMode.LONG_SHORT : positionModeProvider;
         this.closePositionRecordRepository = closePositionRecordRepository;
         this.tradeOrderRepository = tradeOrderRepository;
+        this.protectionIntents = new ProtectionIntents(tradeOrderRepository);
+        this.protectionEvidence = new ProtectionEvidence(okxOrderGateway);
         this.tradeEventService = tradeEventService;
         this.tradeFillRepository = tradeFillRepository;
     }
@@ -217,10 +229,12 @@ public class AutoTradeLifecycleService {
         this.exitLegLedgerService = exitLegLedgerService;
     }
 
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public LifecycleRunResult runOnce() {
         return runOnce(Instant.now());
     }
 
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public LifecycleRunResult runOnce(Instant now) {
         int entryTimeoutCancelled = 0;
         int entryFilledProtected = 0;
@@ -282,7 +296,7 @@ public class AutoTradeLifecycleService {
                 // is covering the live position.
                 boolean validStop;
                 try {
-                    validStop = hasValidStop(activeAlgoProtections(order), decimal(position.size()).abs());
+                    validStop = hasValidStop(activeStops(order), decimal(position.size()).abs());
                 } catch (RuntimeException protectionQueryFailure) {
                     // An unavailable protection read cannot be treated as a
                     // safe stop. Keep the durable safety-close incident
@@ -299,7 +313,18 @@ public class AutoTradeLifecycleService {
                 continue;
             }
             if (order.status() == OrderStatus.SUBMITTED) {
-                EntryFill fill = queryEntryFill(order);
+                EntryFill fill;
+                try { fill=queryEntryFill(order); }
+                catch (RuntimeException unavailable) {
+                    log.warn("Entry evidence unavailable order={} type={}",order.id(),unavailable.getClass().getSimpleName());
+                    fill=new EntryFill(BigDecimal.ZERO,BigDecimal.ZERO,"");
+                }
+                if (position==null && !hasText(fill.state())) {
+                    recordEvent(order,TradeEventType.RECOVERY_FAILED,order.status().name(),order.status().name(),
+                            "ENTRY_READBACK_INCOMPLETE","入场回报无法核实，保留风险额度等待对账",
+                            order.externalOrderId(),order.clientOrderId(),null);
+                    continue;
+                }
                 if (fill.complete()) {
                     if (order.budgetReservationId() != null) {
                         budgetService.markUsed(order.budgetReservationId());
@@ -383,7 +408,7 @@ public class AutoTradeLifecycleService {
                 }
                 if (shouldCancelStaleEntry(order, age)) {
                     try {
-                        EntryFill reconciled = cancelEntryOrder(order);
+                        EntryFill reconciled = cancelEntryOrder(order,fill);
                         if (reconciled == null) {
                             recordEvent(order, TradeEventType.RECOVERY_FAILED, OrderStatus.SUBMITTED.name(),
                                     OrderStatus.SUBMITTED.name(), "ENTRY_CANCEL_NOT_FINAL",
@@ -401,14 +426,27 @@ public class AutoTradeLifecycleService {
                     if (fill.filledSize().signum() <= 0) {
                         if (dailyRisk != null) dailyRisk.releaseDefinitiveFailure(currentUsername(), order.id().toString(), now);
                         order.markEntryTimeoutCancelled("ENTRY_TIMEOUT_CANCELLED");
-                        if (order.budgetReservationId() != null) {
-                            budgetService.release(order.budgetReservationId(), "ENTRY_TIMEOUT_CANCELLED");
-                        }
                         recordEvent(order, TradeEventType.ENTRY_TIMEOUT_CANCELLED, OrderStatus.SUBMITTED.name(),
                                 OrderStatus.ENTRY_TIMEOUT_CANCELLED.name(), "ENTRY_TIMEOUT_CANCELLED",
                                 "入场委托超时且无成交，已撤单", order.externalOrderId(), order.clientOrderId(), null);
-                        recordEvent(order, TradeEventType.BUDGET_RELEASED, "RESERVED", "RELEASED",
-                                "ENTRY_TIMEOUT_CANCELLED", "入场无成交超时释放预算", null, order.clientOrderId(), null);
+                        if (order.budgetReservationId() != null) {
+                            boolean released = false;
+                            try {
+                                released = budgetService.releaseForOrder(order.budgetReservationId(), order.id(),
+                                        "ENTRY_TIMEOUT_CANCELLED");
+                            } catch (RuntimeException unavailable) {
+                                log.warn("Entry cancellation budget unavailable pendingOrderId={} cause={}",
+                                        order.id(), unavailable.getClass().getSimpleName());
+                            }
+                            if (released) {
+                                recordEvent(order, TradeEventType.BUDGET_RELEASED, "RESERVED", "RELEASED",
+                                        "ENTRY_TIMEOUT_CANCELLED", "入场无成交超时释放预算", null, order.clientOrderId(), null);
+                            } else {
+                                recordEvent(order, TradeEventType.RECOVERY_FAILED, order.status().name(), order.status().name(),
+                                        "BUDGET_RELEASE_UNCONFIRMED", "撤单已确认，预算释放待核账", null,
+                                        order.clientOrderId(), null);
+                            }
+                        }
                         entryTimeoutCancelled++;
                     } else {
                         if (order.budgetReservationId() != null) {
@@ -471,7 +509,7 @@ public class AutoTradeLifecycleService {
                 } else {
                     try {
                         positionExitService.reconcileAndProtect(order, position, instrumentRules(order.instId()),
-                                exchangeStopView(activeAlgoProtections(order)), now);
+                                exchangeStopView(activeStops(order)), now);
                     } catch (RuntimeException ex) {
                         log.warn("Profit protection failed instId={} pendingOrderId={}: {}",
                                 order.instId(), order.id(), ex.getMessage());
@@ -671,6 +709,8 @@ public class AutoTradeLifecycleService {
             String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
             Set<String> entryOrderIds = tradeOrderRepository
                     .findByUserNameAndPendingOrderIdOrderByCreatedAtAsc(owner, pendingOrderId).stream()
+                    .filter(tradeOrder -> owner.equals(tradeOrder.getUserName())
+                            && exchangeMode.equals(tradeOrder.getExchangeMode()))
                     .filter(tradeOrder -> !tradeOrder.isReduceOnly())
                     .map(TradeOrderEntity::getOkxOrdId)
                     .filter(AutoTradeLifecycleService::hasText)
@@ -679,6 +719,7 @@ public class AutoTradeLifecycleService {
                 return submitted;
             }
             return tradeFillRepository.findByPendingOrderId(pendingOrderId).stream()
+                    .filter(fill -> owner.equals(fill.getUserName()) && exchangeMode.equals(fill.getExchangeMode()))
                     .filter(fill -> entryOrderIds.contains(fill.getOrdId()))
                     .map(TradeFillEntity::getFillTime)
                     .filter(java.util.Objects::nonNull)
@@ -707,6 +748,7 @@ public class AutoTradeLifecycleService {
         }
         return tradeOrderRepository.findByPendingOrderIdOrderByCreatedAtAsc(order.id().toString()).stream()
                 .filter(AutoTradeLifecycleService::ownedByCurrentUser)
+                .filter(item -> exchangeMode.equals(item.getExchangeMode()))
                 .filter(TradeOrderEntity::isReduceOnly)
                 .map(item -> new ProtectionOrderFact(
                         item.getId(),
@@ -732,7 +774,9 @@ public class AutoTradeLifecycleService {
         if (records == null || records.isEmpty()) {
             return null;
         }
-        ClosePositionRecordEntity record = records.get(0);
+        ClosePositionRecordEntity record = records.stream()
+                .filter(item -> exchangeMode.equals(item.getExchangeMode())).findFirst().orElse(null);
+        if (record == null) return null;
         return new ClosePositionFact(
                 record.getId(),
                 record.getStatus(),
@@ -903,7 +947,7 @@ public class AutoTradeLifecycleService {
             throw new IllegalStateException("SIDEWAYS_POSITION_MIN_SIZE_UNEXPRESSIBLE");
         }
         BigDecimal triggerPx = smallProfitTakeProfit(order.posSide(), avgPx);
-        List<ActiveAlgoProtection> active = activeAlgoProtections(order);
+        List<ActiveAlgoProtection> active = activeStops(order);
         // A prior TP fill can reduce the live position while the original
         // stop still covers the entry quantity. Reconcile the canonical stop
         // quantity before changing profit-side protection so the managed
@@ -918,13 +962,12 @@ public class AutoTradeLifecycleService {
             Map<String, String> stopPayload = stopLossPayload(order, canonicalPlan, rules, size,
                     avgPx, existingStop == null ? "SIDEWAYS_SL" : "SIDEWAYS_REPLACE_SL",
                     preserveProtectedStop(order, existingStop, canonicalStop));
-            placeProtection(order, stopPayload, TradingOperationType.PLACE_STOP_LOSS);
-            requireActiveProtection(order, stopPayload.get("algoClOrdId"), "STOP_LOSS");
+            placeProtection(order, stopPayload, TradingOperationType.PLACE_STOP_LOSS, active);
             if (existingStop != null) {
                 cancelAlgo(order, existingStop.clientOrderId());
             }
-            active = activeAlgoProtections(order);
         }
+        active = activeAlgoProtections(order);
         BigDecimal existingSidewaysSize = active.stream()
                 .filter(item -> "SIDEWAYS_TP".equalsIgnoreCase(item.role()))
                 .map(ActiveAlgoProtection::size)
@@ -936,18 +979,11 @@ public class AutoTradeLifecycleService {
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         BigDecimal targetSidewaysSize = size.subtract(supersededSize).subtract(existingSidewaysSize).max(BigDecimal.ZERO);
         if (existingSidewaysSize.compareTo(size) == 0 && supersededSize.signum() == 0) {
-            String sidewaysClientId = profitAlgoClientId(order, "SIDEWAYS_TP", size);
-            cancelSupersededTakeProfits(order, active, sidewaysClientId);
-            updateSidewaysIntent(order, sidewaysClientId, size, triggerPx, null, "PROTECTION_SUBMITTED");
             order.markSidewaysTimeoutTpAdjusted("SIDEWAYS_TP_ALREADY_ACTIVE");
             return 0;
         }
         if (targetSidewaysSize.signum() <= 0) {
-            // The exchange adapter has no amend-algo primitive. Transfer one
-            // existing TP tranche at a time: cancel that tranche, then place
-            // an equal-size SIDEWAYS tranche. The durable intent makes the
-            // intermediate state restartable and the canonical SL remains
-            // untouched throughout.
+            // Move only one confirmed tranche at a time, with the stop still protecting the position.
             ActiveAlgoProtection tranche = active.stream()
                     .filter(item -> "TP1".equalsIgnoreCase(item.role())
                             || "TP2".equalsIgnoreCase(item.role())
@@ -956,29 +992,19 @@ public class AutoTradeLifecycleService {
             if (tranche == null || tranche.size().signum() <= 0) {
                 throw new IllegalStateException("SIDEWAYS_REPLACEMENT_RECONCILE_REQUIRED");
             }
-            // The quantity alone is not a stable identity while a staged
-            // replacement is in progress: two different canonical legs may
-            // have the same size. Bind the new tranche to the superseded
-            // order id so a later scheduler pass cannot overwrite an
-            // already-active SIDEWAYS tranche or create a duplicate.
-            String trancheClientId = profitAlgoClientId(order, "SIDEWAYS_TP", tranche.size(),
-                    tranche.clientOrderId());
-            updateSidewaysIntent(order, trancheClientId, size, triggerPx, null,
-                    "SIDEWAYS_REPLACEMENT_CANCEL_PENDING");
             cancelAlgo(order, tranche.clientOrderId());
-            if (activeAlgoProtections(order).stream()
-                    .anyMatch(item -> tranche.clientOrderId().equals(item.clientOrderId()))) {
+            var afterCancel = activeAlgoProtections(order);
+            if (afterCancel.stream().anyMatch(item -> tranche.clientOrderId().equals(item.clientOrderId())))
                 throw new IllegalStateException("SIDEWAYS_OLD_TP_CANCEL_NOT_CONFIRMED");
-            }
+            BigDecimal afterQuantity = afterCancel.stream().filter(item -> isTakeProfitRole(item.role()))
+                    .map(ActiveAlgoProtection::size).reduce(BigDecimal.ZERO, BigDecimal::add);
+            if (afterQuantity.add(tranche.size()).compareTo(size) > 0)
+                throw new IllegalStateException("SIDEWAYS_REPLACEMENT_RECONCILE_REQUIRED");
             Map<String, String> tranchePayload = algoPayload(order, tranche.size(), "SIDEWAYS_TP");
-            tranchePayload.put("algoClOrdId", trancheClientId);
+            tranchePayload.put("orderRole", "SIDEWAYS_TP");
             tranchePayload.put("tpTriggerPx", value(triggerPx));
             tranchePayload.put("tpOrdPx", "-1");
-            JsonNode trancheResponse = okxOrderGateway.placeAlgoOrder(tranchePayload,
-                    operationContext(order, TradingOperationType.PLACE_TAKE_PROFIT));
-            requireActiveProtection(order, trancheClientId, "SIDEWAYS_TP");
-            updateSidewaysIntent(order, trancheClientId, size, triggerPx, trancheResponse,
-                    "PROTECTION_SUBMITTED");
+            placeProtection(order, tranchePayload, TradingOperationType.PLACE_TAKE_PROFIT, afterCancel);
             order.markSidewaysTimeoutTpAdjusted("SIDEWAYS_REPLACEMENT_STAGED");
             return 1;
         }
@@ -986,36 +1012,19 @@ public class AutoTradeLifecycleService {
                 || targetSidewaysSize.remainder(rules.lotSize()).signum() != 0) {
             throw new IllegalStateException("SIDEWAYS_TP_UNEXPRESSIBLE_MIN_OR_LOT_SIZE");
         }
-        String sidewaysClientId = profitAlgoClientId(order, "SIDEWAYS_TP", targetSidewaysSize);
-        updateSidewaysIntent(order, sidewaysClientId, size, triggerPx, null, "PROTECTION_SUBMITTING");
         Map<String, String> payload = algoPayload(order, targetSidewaysSize, "SIDEWAYS_TP");
-        payload.put("algoClOrdId", sidewaysClientId);
+        payload.put("orderRole", "SIDEWAYS_TP");
         payload.put("tpTriggerPx", value(triggerPx));
         payload.put("tpOrdPx", "-1");
-        JsonNode response = okxOrderGateway.placeAlgoOrder(payload,
-                operationContext(order, TradingOperationType.PLACE_TAKE_PROFIT));
-        requireActiveProtection(order, payload.get("algoClOrdId"), "SIDEWAYS_TP");
-        // Persist the fact that the replacement is already active before
-        // touching superseded orders. A crash after this point must retain
-        // the new protection and only continue cleanup on restart.
-        updateSidewaysIntent(order, sidewaysClientId, size, triggerPx, response,
-                "TRANSITIONAL_REPLACEMENT");
-        cancelSupersededTakeProfits(order, active, sidewaysClientId);
-        boolean supersededStillActive = activeAlgoProtections(order).stream()
-                .anyMatch(item -> isTakeProfitRole(item.role())
-                        && !"SIDEWAYS_TP".equalsIgnoreCase(item.role()));
-        if (supersededStillActive) {
-            // The new reduce-only tranche is bounded by the current position;
-            // do not claim reconciliation until the old set is observed gone.
-            updateSidewaysIntent(order, sidewaysClientId, size, triggerPx, response,
-                    "TRANSITIONAL_REPLACEMENT");
+        String replacementId = placeProtection(order, payload, TradingOperationType.PLACE_TAKE_PROFIT, active);
+        cancelSupersededTakeProfits(order, active, payload.get("algoClOrdId"));
+        if (activeAlgoProtections(order).stream()
+                .anyMatch(item -> isTakeProfitRole(item.role()) && !"SIDEWAYS_TP".equalsIgnoreCase(item.role())))
             throw new IllegalStateException("SIDEWAYS_OLD_TP_CANCEL_PENDING");
-        }
-        updateSidewaysIntent(order, sidewaysClientId, size, triggerPx, response, "PROTECTION_SUBMITTED");
         order.markSidewaysTimeoutTpAdjusted("SIDEWAYS_TIMEOUT_TP_ADJUSTED");
         recordEvent(order, TradeEventType.SIDEWAYS_TP_REPLACED, OrderStatus.PROTECTION_SUBMITTED.name(),
                 OrderStatus.SIDEWAYS_TIMEOUT_TP_ADJUSTED.name(), "SIDEWAYS_TP_REPLACED",
-                "横盘超时后替换为小盈利止盈保护单", null, payload.get("algoClOrdId"), algoId(response));
+                "横盘超时后替换为小盈利止盈保护单", null, payload.get("algoClOrdId"), replacementId);
         return 1;
     }
 
@@ -1031,6 +1040,8 @@ public class AutoTradeLifecycleService {
         boolean changed = false;
         Set<String> desiredRoles = desired.stream().map(CanonicalExecutablePlan.ExitLeg::semanticId)
                 .collect(java.util.stream.Collectors.toSet());
+        BigDecimal totalActive = active.stream().filter(item -> isTakeProfitRole(item.role()))
+                .map(ActiveAlgoProtection::size).reduce(BigDecimal.ZERO, BigDecimal::add);
         for (CanonicalExecutablePlan.ExitLeg leg : desired) {
             BigDecimal activeSize = active.stream()
                     .filter(item -> leg.semanticId().equalsIgnoreCase(item.role()))
@@ -1044,8 +1055,6 @@ public class AutoTradeLifecycleService {
                         || delta.remainder(rules.lotSize()).signum() != 0) {
                     throw new IllegalStateException("TP_INCREMENT_UNEXPRESSIBLE_MIN_OR_LOT_SIZE");
                 }
-                BigDecimal totalActive = active.stream().filter(item -> isTakeProfitRole(item.role()))
-                        .map(ActiveAlgoProtection::size).reduce(BigDecimal.ZERO, BigDecimal::add);
                 if (totalActive.add(delta).compareTo(positionSize) > 0) {
                     throw new IllegalStateException("TP_PROTECTION_QUANTITY_EXCEEDS_POSITION");
                 }
@@ -1055,13 +1064,8 @@ public class AutoTradeLifecycleService {
                 payload.put("orderRole", leg.semanticId());
                 payload.put("tpTriggerPx", value(leg.executableTargetPrice()));
                 payload.put("tpOrdPx", "-1");
-                placeProtection(order, payload, TradingOperationType.PLACE_TAKE_PROFIT);
-                // An accepted request is not protection.  Read the exchange
-                // state back before treating this tranche as reconciled; a
-                // lost/late response is retried by the same deterministic
-                // client id on the next lifecycle pass while the old
-                // protection remains in force.
-                requireActiveProtection(order, payload.get("algoClOrdId"), leg.semanticId());
+                placeProtection(order, payload, TradingOperationType.PLACE_TAKE_PROFIT, active);
+                totalActive = totalActive.add(delta);
                 changed = true;
             } else if (delta.signum() < 0) {
                 // Reducing an existing leg is deliberately cancel-then-place;
@@ -1086,42 +1090,6 @@ public class AutoTradeLifecycleService {
                         || "TP3".equalsIgnoreCase(item.role()) || "TP_FINAL".equalsIgnoreCase(item.role()))
                 .filter(item -> !keepClientId.equals(item.clientOrderId()))
                 .forEach(item -> cancelAlgo(order, item.clientOrderId()));
-    }
-
-    private void updateSidewaysIntent(PendingOrder order, String clientId, BigDecimal size,
-                                      BigDecimal triggerPx, JsonNode response, String status) {
-        if (tradeOrderRepository == null) {
-            return;
-        }
-        List<TradeOrderEntity> intents = tradeOrderRepository
-                .findByPendingOrderIdOrderByCreatedAtAsc(order.id().toString());
-        TradeOrderEntity entity = (intents == null ? List.<TradeOrderEntity>of() : intents).stream()
-                .filter(item -> "SIDEWAYS_TP".equals(item.getOrderRole()))
-                .filter(item -> clientId.equals(item.getClOrdId()))
-                .findFirst().orElseGet(TradeOrderEntity::new);
-        Instant now = Instant.now();
-        entity.setExchangeMode(exchangeMode);
-        entity.setUserName(currentUsername());
-        entity.setTradePlanId(order.tradePlanId() == null ? null : order.tradePlanId().toString());
-        entity.setPendingOrderId(order.id().toString());
-        entity.setOrderRole("SIDEWAYS_TP");
-        entity.setInstId(order.instId());
-        entity.setSide(closeSide(order));
-        entity.setPosSide(order.posSide());
-        entity.setOrdType("conditional");
-        entity.setTdMode(order.tdMode());
-        entity.setSize(size);
-        entity.setPrice(triggerPx);
-        entity.setReduceOnly(true);
-        entity.setClOrdId(clientId);
-        if (response != null) {
-            entity.setOkxOrdId(algoId(response));
-        }
-        entity.setOkxState(status);
-        entity.setStatus(status);
-        entity.setCreatedAt(entity.getCreatedAt() == null ? now : entity.getCreatedAt());
-        entity.setUpdatedAt(now);
-        tradeOrderRepository.save(entity);
     }
 
     private int submitTimedClose(PendingOrder order, PositionSummary position, Instant now, String reason) {
@@ -1158,14 +1126,15 @@ public class AutoTradeLifecycleService {
                         .findByUserNameAndCloseClOrdIdAndExchangeMode(intentOwner, closeClOrdId, exchangeMode)
                         .or(() -> closePositionRecordRepository
                                 .findByUserNameAndPendingOrderIdOrderByCreatedAtDesc(
-                                        intentOwner, pendingOrderId).stream().findFirst())
+                                        intentOwner, pendingOrderId).stream()
+                                .filter(item -> exchangeMode.equals(item.getExchangeMode())).findFirst())
                         .orElseThrow(() -> collision);
                 if (isUnresolvedCloseIntent(concurrentIntent)) {
                     order.markCloseSubmitted(concurrentIntent.getCloseOrderId(),
                             "MAX_HOLD_CLOSE_RECOVERY_PENDING");
                     return 0;
                 }
-                if (!isRetryableCloseIntent(concurrentIntent)
+                if (!isRetryableCloseIntent(concurrentIntent, intent)
                         || closePositionRecordRepository.claimRetry(concurrentIntent.getId(), now) != 1) {
                     order.markEmergencyAttentionRequired("MAX_HOLD_CLOSE_INTENT_CONFLICT");
                     return 0;
@@ -1174,48 +1143,43 @@ public class AutoTradeLifecycleService {
                 intent = concurrentIntent;
             }
         }
+        String closeOrderId;
         try {
             JsonNode response = okxOrderGateway.closePosition(payload,
                     operationContext(order, TradingOperationType.CLOSE_POSITION));
-            String closeOrderId = closeId(response);
-            order.markCloseSubmitted(closeOrderId, reason + "_CLOSE_SUBMITTED");
-            if (intent != null) {
-                intent.setCloseOrderId(closeOrderId);
-                intent.setStatus("CLOSE_SUBMITTED");
-                intent.setRequestSent(true);
-                intent.setErrorClass(null);
-                intent.setRecoveryResult("ACK_SUBMITTED");
-                intent.setUpdatedAt(Instant.now());
-                closePositionRecordRepository.save(intent);
-            }
-            recordEvent(order, TradeEventType.MAX_HOLD_CLOSE_SUBMITTED, OrderStatus.PROTECTION_SUBMITTED.name(),
-                    OrderStatus.CLOSE_SUBMITTED.name(), "MAX_HOLD_TIMEOUT_CLOSE_SUBMITTED",
-                    reason, closeOrderId, order.clientOrderId(), null);
-            return 1;
+            closeOrderId = OkxCloseReceipt.require(response, payload);
         } catch (RuntimeException ex) {
+            boolean beforeSend = ex instanceof OrderNotSubmittedException;
             if (intent != null) {
-                String error = String.valueOf(ex.getMessage());
-                boolean beforeSend = error.contains("未发送") || error.contains("未向交易所发送")
-                        || error.contains("NOT_CONFIRMED");
-                boolean rejected = error.toLowerCase().contains("okx code=")
-                        || error.toLowerCase().contains("okx http ");
-                intent.setStatus(beforeSend ? "CLOSE_FAILED_BEFORE_SEND"
-                        : rejected ? "CLOSE_REJECTED" : "CLOSE_SUBMIT_UNKNOWN");
+                intent.setStatus(beforeSend ? "CLOSE_FAILED_BEFORE_SEND" : "CLOSE_SUBMIT_UNKNOWN");
                 intent.setRequestSent(!beforeSend);
-                intent.setErrorClass(beforeSend ? "LOCAL_VALIDATION"
-                        : rejected ? "EXCHANGE_REJECTED" : "UNKNOWN_AFTER_SEND");
-                intent.setRecoveryResult(beforeSend ? "NOT_SENT"
-                        : rejected ? "TERMINAL_REJECTED" : "QUERY_REQUIRED");
+                intent.setErrorClass(beforeSend ? "LOCAL_VALIDATION" : "UNKNOWN_AFTER_SEND");
+                intent.setRecoveryResult(beforeSend ? "TIMED_NOT_SENT_CONFIRMED" : "QUERY_REQUIRED");
                 intent.setErrorMessage(ex.getMessage());
                 intent.setUpdatedAt(Instant.now());
                 closePositionRecordRepository.save(intent);
             }
-            order.markEmergencyAttentionRequired("MAX_HOLD_TIMEOUT_CLOSE_FAILED: " + ex.getMessage());
+            if (beforeSend) order.markEmergencyAttentionRequired("MAX_HOLD_TIMEOUT_CLOSE_FAILED: " + ex.getMessage());
+            else order.markCloseSubmitted(null, "MAX_HOLD_CLOSE_RECOVERY_PENDING");
             recordEvent(order, TradeEventType.RECOVERY_FAILED, order.status().name(),
-                    OrderStatus.EMERGENCY_ATTENTION_REQUIRED.name(), "MAX_HOLD_TIMEOUT_CLOSE_FAILED",
+                    order.status().name(), "MAX_HOLD_TIMEOUT_CLOSE_FAILED",
                     ex.getMessage(), null, order.clientOrderId(), null);
             return 0;
         }
+        order.markCloseSubmitted(closeOrderId, reason + "_CLOSE_SUBMITTED");
+        if (intent != null) {
+            intent.setCloseOrderId(closeOrderId);
+            intent.setStatus("CLOSE_SUBMITTED");
+            intent.setRequestSent(true);
+            intent.setErrorClass(null);
+            intent.setRecoveryResult("ACK_SUBMITTED");
+            intent.setUpdatedAt(Instant.now());
+            closePositionRecordRepository.save(intent);
+        }
+        recordEvent(order, TradeEventType.MAX_HOLD_CLOSE_SUBMITTED, OrderStatus.PROTECTION_SUBMITTED.name(),
+                OrderStatus.CLOSE_SUBMITTED.name(), "MAX_HOLD_TIMEOUT_CLOSE_SUBMITTED",
+                reason, closeOrderId, order.clientOrderId(), null);
+        return 1;
     }
 
     private ClosePositionRecordEntity unresolvedCloseIntent(PendingOrder order) {
@@ -1225,6 +1189,7 @@ public class AutoTradeLifecycleService {
         String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
         return closePositionRecordRepository
                 .findByUserNameAndPendingOrderIdOrderByCreatedAtDesc(owner, order.id().toString()).stream()
+                .filter(record -> exchangeMode.equals(record.getExchangeMode()))
                 .filter(record -> Set.of("CLOSE_SUBMITTING", "CLOSE_SUBMIT_UNKNOWN", "CLOSE_SUBMITTED")
                         .contains(record.getStatus()))
                 .findFirst()
@@ -1236,9 +1201,19 @@ public class AutoTradeLifecycleService {
                 .contains(record.getStatus());
     }
 
-    private static boolean isRetryableCloseIntent(ClosePositionRecordEntity record) {
-        return record != null && Set.of("CLOSE_FAILED_BEFORE_SEND", "CLOSE_REJECTED")
-                .contains(record.getStatus());
+    private static boolean isRetryableCloseIntent(ClosePositionRecordEntity record, ClosePositionRecordEntity attempt) {
+        return record != null && "CLOSE_FAILED_BEFORE_SEND".equals(record.getStatus())
+                && Boolean.FALSE.equals(record.getRequestSent()) && record.getCloseOrderId() == null
+                && "LOCAL_VALIDATION".equals(record.getErrorClass())
+                && "TIMED_NOT_SENT_CONFIRMED".equals(record.getRecoveryResult())
+                && attempt.getUserName().equals(record.getUserName())
+                && attempt.getExchangeMode().equals(record.getExchangeMode())
+                && attempt.getPendingOrderId().equals(record.getPendingOrderId())
+                && attempt.getCloseClOrdId().equals(record.getCloseClOrdId())
+                && attempt.getSource().equals(record.getSource())
+                && attempt.getInstId().equals(record.getInstId())
+                && attempt.getPosSide().equalsIgnoreCase(record.getPosSide())
+                && attempt.getMarginMode().equalsIgnoreCase(record.getMarginMode());
     }
 
     private static void resetCloseIntentForRetry(ClosePositionRecordEntity existing,
@@ -1289,7 +1264,7 @@ public class AutoTradeLifecycleService {
             throw new IllegalStateException("POSITION_MIN_SIZE_UNEXPRESSIBLE");
         }
         CanonicalExecutablePlan canonicalPlan = requireCanonicalPlan(order);
-        List<ActiveAlgoProtection> active = activeAlgoProtections(order);
+        List<ActiveAlgoProtection> active = activeStops(order);
         String attachedId = OkxTradeAdapter.attachedStopLossClientOrderId(order);
         boolean attachedActive = active.stream().anyMatch(item -> attachedId.equals(item.clientOrderId()));
         if (attachedStopLossExpected && !attachedActive) {
@@ -1306,14 +1281,14 @@ public class AutoTradeLifecycleService {
                     avgPx, stopSuffix, preserveProtectedStop(order, existingStop, canonicalStop));
             BigDecimal desiredStop = new BigDecimal(stopLoss.get("slTriggerPx"));
             if (existingStop == null || !amendCanonicalStopInPlace(order, existingStop, desiredStop, normalizedSize)) {
-                placeProtection(order, stopLoss, TradingOperationType.PLACE_STOP_LOSS);
-                requireActiveProtection(order, stopLoss.get("algoClOrdId"), "STOP_LOSS");
+                placeProtection(order, stopLoss, TradingOperationType.PLACE_STOP_LOSS, active);
                 if (existingStop != null) {
                     cancelAlgo(order, existingStop.clientOrderId());
                 }
             }
         }
 
+        active = activeAlgoProtections(order);
         boolean rulesChanged = !canonicalPlanCompiler.matchesSnapshot(canonicalPlan, rules);
         ProtectionAllocation allocation = rulesChanged
                 ? canonicalPlanCompiler.allocateProtectionForCurrentRules(canonicalPlan, normalizedSize, rules)
@@ -1343,135 +1318,166 @@ public class AutoTradeLifecycleService {
         return plan;
     }
 
-    private JsonNode placeProtection(PendingOrder order, Map<String, String> payload,
-                                      TradingOperationType operationType) {
-        // Keep the exact identity through unknown ACK/local persistence failures.
-        submittedProtectionIds.computeIfAbsent(order.id(), key -> java.util.concurrent.ConcurrentHashMap.newKeySet())
-                .add(payload.get("algoClOrdId"));
-        JsonNode response = okxOrderGateway.placeAlgoOrder(apiAlgoPayload(payload),
-                operationContext(order, operationType));
-        recordProtectionSubmitted(order, payload, response);
+    private String placeProtection(PendingOrder order, Map<String, String> payload, TradingOperationType operation,
+                                 List<ActiveAlgoProtection> observed) {
         String role = payload.get("orderRole");
-        if (exitLegLedgerService != null && isTakeProfitRole(role)) {
-            exitLegLedgerService.recordSubmitted(currentUsername(), order.id().toString(), role,
-                    payload.get("algoClOrdId"), algoId(response), Instant.now());
+        var intent = protectionIntent(order, payload);
+        var preceding = observed.stream().filter(item -> role.equals(item.role()))
+                .map(ActiveAlgoProtection::clientOrderId).collect(java.util.stream.Collectors.toSet());
+        // Use the unique, exchange-scoped trade_order row as the only right to send. A concurrent
+        // worker must reconcile the winning row even when it observed a different fill quantity.
+        String prefix = protectionPrefix(order);
+        protectionIntents.claim(order, intent, preceding, generation -> prefix + shortHash(role + "|" + generation, 12)
+                + lifecycleTypeCode(role.replace("_", "")));
+        String id = intent.getClOrdId();
+        payload.put("algoClOrdId", id);
+        JsonNode response;
+        try {
+            response = okxOrderGateway.placeAlgoOrder(apiAlgoPayload(payload), operationContext(order, operation));
+        } catch (OrderNotSubmittedException neverSent) {
+            protectionIntents.mark(intent, "NOT_SENT", "REJECTED", null);
+            throw neverSent;
+        } catch (RuntimeException uncertain) {
+            // Lost ACK, a duplicate id or a server error is not permission to send a second order.
+            response = null;
         }
-        return response;
+        String accepted = ProtectionEvidence.acceptedId(response, id);
+        var item = accepted == null || accepted.isBlank() ? null : protectionEvidence.pending(order).get(id);
+        if (item == null) item = protectionEvidence.detail(order, id);
+        ProtectionEvidence.identity(order, id, item);
+        if (accepted != null && !accepted.isBlank() && !accepted.equals(item.path("algoId").asText("")))
+            throw ProtectionEvidence.unresolved();
+        var live = readLive(order, item, role);
+        confirmIntent(order, intent, live);
+        return live.algoId();
     }
 
-    private void requireActiveProtection(PendingOrder order, String clientOrderId, String role) {
-        boolean active = activeAlgoProtections(order).stream()
-                .anyMatch(item -> clientOrderId.equals(item.clientOrderId())
-                        && role.equals(item.role()));
-        if (!active) {
-            throw new IllegalStateException(role + "_NOT_RECONCILED");
+    private void confirmIntent(PendingOrder order, TradeOrderEntity intent, ActiveAlgoProtection live) {
+        if (!hasText(live.algoId()) || !intent.getOrderRole().equals(live.role())
+                || !intent.getPosSide().equalsIgnoreCase(live.posSide())
+                || intent.getSize() == null || intent.getSize().compareTo(live.size()) != 0
+                || intent.getPrice() == null || intent.getPrice().compareTo(live.triggerPrice()) != 0)
+            throw ProtectionEvidence.unresolved();
+        protectionIntents.mark(intent, "live", "PROTECTION_SUBMITTED", live.algoId());
+        if (exitLegLedgerService != null && isTakeProfitRole(live.role()) && !"SIDEWAYS_TP".equals(live.role())) {
+            exitLegLedgerService.recordSubmitted(currentUsername(), order.id().toString(), live.role(),
+                    live.clientOrderId(), live.algoId(), Instant.now());
         }
-    }
-
-    private Set<String> activeAlgoClientOrderIds() {
-        Map<String, String> request = new LinkedHashMap<>();
-        request.put("instType", "SWAP");
-        request.put("ordType", "conditional");
-        JsonNode root = okxOrderGateway.currentAlgoOrders(request);
-        JsonNode data = root == null ? null : root.path("data");
-        if (data == null || !data.isArray()) {
-            return Set.of();
-        }
-        Set<String> ids = new LinkedHashSet<>();
-        for (JsonNode item : data) {
-            String state = item.path("state").asText("");
-            String clientOrderId = item.path("algoClOrdId").asText("");
-            if (hasText(clientOrderId) && (state.isBlank() || "live".equalsIgnoreCase(state))) {
-                ids.add(clientOrderId);
-            }
-        }
-        return ids;
     }
 
     private List<ActiveAlgoProtection> activeAlgoProtections(PendingOrder order) {
-        Map<String, String> request = new LinkedHashMap<>();
-        request.put("instType", "SWAP");
-        request.put("ordType", "conditional");
-        JsonNode root = okxOrderGateway.currentAlgoOrders(request);
-        JsonNode data = root == null ? null : root.path("data");
-        if (data == null || !data.isArray()) {
-            return List.of();
+        return activeAlgoProtections(order, false);
+    }
+
+    private List<ActiveAlgoProtection> activeStops(PendingOrder order) {
+        return activeAlgoProtections(order, true);
+    }
+
+    private List<ActiveAlgoProtection> activeAlgoProtections(PendingOrder order, boolean stopsOnly) {
+        var rows = protectionIntents.rows(currentUsername(), exchangeMode, order);
+        var pending = protectionEvidence.pending(order);
+        Map<String,TradeOrderEntity> owned = new LinkedHashMap<>();
+        for (var row : rows) {
+            if (owned.putIfAbsent(row.getClOrdId(), row) != null) throw ProtectionEvidence.unresolved();
         }
-        Map<String, String> recordedRoles = new LinkedHashMap<>();
-        Set<String> ownedIds = ownedProtectionIds(order, recordedRoles);
-        List<ActiveAlgoProtection> result = new ArrayList<>();
-        for (JsonNode item : data) {
-            String state = item.path("state").asText("");
-            if (!(state.isBlank() || "live".equalsIgnoreCase(state)
-                    || "effective".equalsIgnoreCase(state)
-                    || "partially_effective".equalsIgnoreCase(state))) {
+        var result = new ArrayList<ActiveAlgoProtection>();
+        for (var entry : pending.entrySet()) {
+            var id = entry.getKey();
+            if (owned.containsKey(id)) continue;
+            if (!isLegacyProtectionId(order, id) && !isOrderBoundProfitId(order, id)
+                    && !id.matches(protectionPrefix(order) + "[a-f0-9]{12}(SL|TP1|TP2|TP3|TPF|SWT)")) continue;
+            var item = entry.getValue();
+            String role = protectionRole(id, item, null);
+            if (stopsOnly && !"STOP_LOSS".equals(role)) continue;
+            result.add(readLive(order, item, role));
+        }
+        for (var row : rows) {
+            String id = row.getClOrdId();
+            JsonNode item = pending.get(id);
+            String role = protectionRole(id, item, row.getOrderRole());
+            if (stopsOnly && !"STOP_LOSS".equals(role)) continue;
+            if (ProtectionIntents.settled(row)) {
+                if (item != null) throw ProtectionEvidence.unresolved();
                 continue;
             }
-            String clientId = item.path("algoClOrdId").asText("");
-            if (!hasText(clientId)) {
-                continue;
+            boolean canceling = ProtectionIntents.CANCELING.equals(row.getOkxState());
+            boolean triggered = item != null && (!"live".equals(item.path("state").asText())
+                    || !ProtectionEvidence.untouched(item));
+            if (item == null || canceling || triggered) {
+                item = protectionEvidence.detail(order, id);
+                requireSameAlgo(row, item);
+                if (triggered) throw ProtectionEvidence.unresolved();
+                if (ProtectionEvidence.terminalWithoutTrigger(item)) {
+                    if (pending.containsKey(id)) throw ProtectionEvidence.unresolved();
+                    protectionIntents.mark(row, item.path("state").asText(), "CANCELED", item.path("algoId").asText());
+                    continue;
+                }
             }
-            String itemInstId = item.path("instId").asText("");
-            if (!order.instId().equalsIgnoreCase(itemInstId)
-                    || !closeSide(order).equalsIgnoreCase(item.path("side").asText(""))
-                    || !(order.posSide().equalsIgnoreCase(item.path("posSide").asText(""))
-                         || "net".equalsIgnoreCase(item.path("posSide").asText("")))
-                    || !(ownedIds.contains(clientId) || isOrderBoundProfitId(order, clientId))) {
-                continue;
+            requireSameAlgo(row, item);
+            var live = readLive(order, item, role);
+            if (ProtectionIntents.SENDING.equals(row.getOkxState())) confirmIntent(order, row, live);
+            result.add(live);
+        }
+        if (stopsOnly && result.isEmpty()) {
+            // A just-filled entry can have a live attached SL before the pending list catches up.
+            String attached = OkxTradeAdapter.attachedStopLossClientOrderId(order);
+            if (!owned.containsKey(attached)) {
+                var detail = protectionEvidence.find(order, attached);
+                if (detail != null && !ProtectionEvidence.terminalWithoutTrigger(detail))
+                    result.add(readLive(order, detail, "STOP_LOSS"));
             }
-            String role;
-            if (hasText(item.path("slTriggerPx").asText("")) || clientId.toLowerCase().endsWith("sl")) {
-                role = "STOP_LOSS";
-            } else if (clientId.toLowerCase().endsWith("tp1")) {
-                role = "TP1";
-            } else if (clientId.toLowerCase().endsWith("tp2")) {
-                role = "TP2";
-            } else if (clientId.toLowerCase().endsWith("tp3")) {
-                role = "TP3";
-            } else if (clientId.toLowerCase().endsWith("tpf") || "TP_FINAL".equals(recordedRoles.get(clientId))) {
-                role = "TP_FINAL";
-            } else if (clientId.toLowerCase().endsWith("swt")) {
-                role = "SIDEWAYS_TP";
-            } else {
-                role = "TAKE_PROFIT";
-            }
-            String trigger = item.path("slTriggerPx").asText("");
-            if (!hasText(trigger)) {
-                trigger = item.path("tpTriggerPx").asText("");
-            }
-            BigDecimal activeSize = decimal(item, "actualSz");
-            if (activeSize.signum() <= 0) {
-                activeSize = decimal(item, "sz");
-            }
-            result.add(new ActiveAlgoProtection(clientId, role, activeSize, decimal(trigger), decimal(item, "tpOrdPx"),
-                    state.isBlank() || "live".equalsIgnoreCase(state)));
         }
         return List.copyOf(result);
     }
 
-    private Set<String> ownedProtectionIds(PendingOrder order, Map<String, String> recordedRoles) {
-        Set<String> ids = new LinkedHashSet<>(submittedProtectionIds.getOrDefault(order.id(), Set.of()));
-        ids.add(OkxTradeAdapter.attachedStopLossClientOrderId(order));
+    private static void requireSameAlgo(TradeOrderEntity row, JsonNode item) {
+        if (hasText(row.getOkxOrdId()) && hasText(item.path("algoId").asText(""))
+                && !row.getOkxOrdId().equals(item.path("algoId").asText(""))
+                || !row.getClOrdId().equals(item.path("algoClOrdId").asText(""))
+                || !row.getPosSide().equalsIgnoreCase(item.path("posSide").asText("")))
+            throw ProtectionEvidence.unresolved();
+    }
+
+    private static ActiveAlgoProtection readLive(PendingOrder order, JsonNode item, String role) {
+        var id = item.path("algoClOrdId").asText("");
+        ProtectionEvidence.identity(order, id, item);
+        if (!"live".equals(item.path("state").asText(""))) throw ProtectionEvidence.unresolved();
+        ProtectionEvidence.requireUntouched(item);
+        boolean stop = "STOP_LOSS".equals(role);
+        if (stop && !"-1".equals(item.path("slOrdPx").asText(""))) throw ProtectionEvidence.unresolved();
+        if (hasText(item.path(stop ? "tpTriggerPx" : "slTriggerPx").asText(""))) throw ProtectionEvidence.unresolved();
+        return new ActiveAlgoProtection(id, role, ProtectionEvidence.positive(item,"sz"),
+                ProtectionEvidence.positive(item, stop ? "slTriggerPx" : "tpTriggerPx"), decimal(item, "tpOrdPx"),
+                true, item.path("posSide").asText(), item.path("algoId").asText(""));
+    }
+
+    private static boolean isLegacyProtectionId(PendingOrder order, String id) {
+        if (OkxTradeAdapter.attachedStopLossClientOrderId(order).equals(id)) return true;
         for (String role : List.of("SL", "REPLACE_SL", "SIDEWAYS_TP", "TP1", "TP2", "TP3", "TP_FINAL")) {
-            ids.add(lifecycleAlgoClOrdId(order, role));
+            if (lifecycleAlgoClOrdId(order, role).equals(id)) return true;
         }
-        if (tradeOrderRepository != null) {
-            tradeOrderRepository.findByUserNameAndPendingOrderIdOrderByCreatedAtAsc(currentUsername(), order.id().toString())
-                    .stream().filter(row -> currentUsername().equals(row.getUserName()))
-                    .filter(row -> order.id().toString().equals(row.getPendingOrderId()))
-                    .filter(row -> order.instId().equalsIgnoreCase(row.getInstId()) && row.isReduceOnly())
-                    .filter(row -> closeSide(order).equalsIgnoreCase(row.getSide()))
-                    .filter(row -> order.posSide().equalsIgnoreCase(row.getPosSide()) || "net".equalsIgnoreCase(row.getPosSide()))
-                    .filter(row -> hasText(row.getClOrdId())).forEach(row -> {
-                        ids.add(row.getClOrdId());
-                        recordedRoles.put(row.getClOrdId(), row.getOrderRole());
-                    });
-        }
-        return ids;
+        return false;
+    }
+
+    private static String protectionRole(String id, JsonNode item, String recorded) {
+        if (isTakeProfitRole(recorded) || "STOP_LOSS".equals(recorded)) return recorded;
+        String upper = id.toUpperCase(java.util.Locale.ROOT);
+        if (upper.endsWith("SL") || upper.endsWith("SLR")
+                || item != null && hasText(item.path("slTriggerPx").asText(""))) return "STOP_LOSS";
+        if (upper.endsWith("TP1")) return "TP1";
+        if (upper.endsWith("TP2")) return "TP2";
+        if (upper.endsWith("TP3")) return "TP3";
+        if (upper.endsWith("TPF")) return "TP_FINAL";
+        if (upper.endsWith("SWT")) return "SIDEWAYS_TP";
+        return "TAKE_PROFIT";
     }
 
     private static boolean isOrderBoundProfitId(PendingOrder order, String clientId) {
         return clientId.matches("lc" + shortHash(order.id().toString(), 12) + "[a-f0-9]{12}(TP1|TP2|TP3|TPF|SWT)");
+    }
+
+    private String protectionPrefix(PendingOrder order) {
+        return "lc" + shortHash(currentUsername() + "|" + exchangeMode + "|" + order.id(), 12);
     }
 
     private Map<String, String> stopLossPayload(PendingOrder order, CanonicalExecutablePlan plan,
@@ -1522,7 +1528,7 @@ public class AutoTradeLifecycleService {
         } catch (RuntimeException ex) {
             List<ActiveAlgoProtection> active;
             try {
-                active = activeAlgoProtections(order);
+                active = activeStops(order);
             } catch (RuntimeException queryFailure) {
                 triggerSafetyClose(order, position, "CANONICAL_PLAN_UNAVAILABLE_AFTER_ENTRY", queryFailure);
                 return true;
@@ -1542,7 +1548,7 @@ public class AutoTradeLifecycleService {
         if (size.signum() <= 0) {
             return false;
         }
-        List<ActiveAlgoProtection> active = activeAlgoProtections(order);
+        List<ActiveAlgoProtection> active = activeStops(order);
         boolean changed = false;
         List<ActiveAlgoProtection> stops = active.stream().filter(item -> "STOP_LOSS".equals(item.role())).toList();
         ActiveAlgoProtection stop = stops.stream().filter(item -> item.size().compareTo(size) == 0
@@ -1569,8 +1575,7 @@ public class AutoTradeLifecycleService {
             if (stop == null) {
                 Map<String, String> stopPayload = stopLossPayload(order, plan, rules, size,
                         position.avgPrice(), "RECONCILE_SL", desiredStop);
-                placeProtection(order, stopPayload, TradingOperationType.PLACE_STOP_LOSS);
-                requireActiveProtection(order, stopPayload.get("algoClOrdId"), "STOP_LOSS");
+                placeProtection(order, stopPayload, TradingOperationType.PLACE_STOP_LOSS, active);
                 changed = true;
             } else if (stop.size().compareTo(size) != 0 || priceNeedsFix) {
                 // The gateway exposes OKX's amend-algos endpoint. Prefer an
@@ -1589,8 +1594,7 @@ public class AutoTradeLifecycleService {
                     // order is read back as active.
                     Map<String, String> replacement = stopLossPayload(order, plan, rules, size,
                             position.avgPrice(), "REPLACE_SL", desiredStop);
-                    placeProtection(order, replacement, TradingOperationType.PLACE_STOP_LOSS);
-                    requireActiveProtection(order, replacement.get("algoClOrdId"), "STOP_LOSS");
+                    placeProtection(order, replacement, TradingOperationType.PLACE_STOP_LOSS, active);
                     cancelAlgo(order, stop.clientOrderId());
                     changed = true;
                 }
@@ -1609,6 +1613,7 @@ public class AutoTradeLifecycleService {
             }
             return true;
         }
+        active = activeAlgoProtections(order);
         boolean rulesChanged = !canonicalPlanCompiler.matchesSnapshot(plan, rules);
         ProtectionAllocation allocation = rulesChanged
                 ? canonicalPlanCompiler.allocateProtectionForCurrentRules(plan, size, rules)
@@ -1644,14 +1649,14 @@ public class AutoTradeLifecycleService {
         payload.put("algoClOrdId", stop.clientOrderId());
         payload.put("newSlTriggerPx", value(desiredStop));
         payload.put("newSz", value(desiredSize));
-        payload.put("posSide", positionMode() == OkxPositionMode.NET ? "net" : order.posSide());
+        payload.put("posSide", positionMode(order) == OkxPositionMode.NET ? "net" : order.posSide());
         payload.put("reqId", "amend" + shortHash(order.id() + ":" + value(desiredStop)
                 + ":" + value(desiredSize), 16));
         try {
             JsonNode response = okxOrderGateway.amendAlgoOrder(payload,
                     operationContext(order, TradingOperationType.AMEND_PROTECTION));
             if (response == null) throw new IllegalStateException("AMEND_READBACK_PENDING");
-            boolean confirmed = activeAlgoProtections(order).stream()
+            boolean confirmed = activeStops(order).stream()
                     .filter(item -> stop.clientOrderId().equals(item.clientOrderId()))
                     .anyMatch(item -> item.triggerPrice() != null
                             && item.triggerPrice().compareTo(desiredStop) == 0
@@ -1695,7 +1700,7 @@ public class AutoTradeLifecycleService {
                     if (leg.limitPrice().signum() > 0
                             && improvesOrEquals(leg.limitPrice(), quote.limit(), order.action())) continue;
                     Map<String, String> amend = Map.of("instId", order.instId(), "algoClOrdId", leg.clientOrderId(),
-                            "posSide", positionMode() == OkxPositionMode.NET ? "net" : order.posSide(),
+                            "posSide", positionMode(order) == OkxPositionMode.NET ? "net" : order.posSide(),
                             "newTpTriggerPx", value(quote.trigger()), "newTpOrdPx", value(quote.limit()),
                             "reqId", "tp" + shortHash(leg.clientOrderId() + ":" + value(quote.limit())
                                     + ":" + value(quote.trigger()), 20));
@@ -1733,8 +1738,7 @@ public class AutoTradeLifecycleService {
                     continue;
                 }
             }
-            placeProtection(order, payload, TradingOperationType.PLACE_TAKE_PROFIT);
-            requireActiveProtection(order, payload.get("algoClOrdId"), leg.semanticId());
+            placeProtection(order, payload, TradingOperationType.PLACE_TAKE_PROFIT, active);
             changed = true;
         }
         return changed;
@@ -1760,6 +1764,14 @@ public class AutoTradeLifecycleService {
 
     private boolean triggerSafetyClose(PendingOrder order, PositionSummary position, String reason,
                                        RuntimeException cause) {
+        if (cause != null && position != null) {
+            try {
+                // A missing TP or an unavailable exit ledger cannot invalidate a verified full stop.
+                if (hasValidStop(activeStops(order), decimal(position.size()).abs())) return false;
+            } catch (RuntimeException unverified) {
+                // Missing proof is not a valid stop. Continue with the existing safety-close intent.
+            }
+        }
         if (positionCloseService == null) {
             order.markEmergencyAttentionRequired(reason + ": SAFETY_CLOSE_SERVICE_UNAVAILABLE");
             return false;
@@ -1775,6 +1787,7 @@ public class AutoTradeLifecycleService {
                     null, order.clientOrderId(), null);
             return true;
         } catch (RuntimeException safetyEx) {
+            if (order.status() == OrderStatus.CLOSE_SUBMITTED) return true;
             order.markEmergencyAttentionRequired(reason + ": SAFETY_CLOSE_FAILED: "
                     + compact(safetyEx.getMessage()));
             recordEvent(order, TradeEventType.RECOVERY_FAILED, order.status().name(),
@@ -1812,10 +1825,27 @@ public class AutoTradeLifecycleService {
     }
 
     private void cancelAlgo(PendingOrder order, String clientOrderId) {
+        var prior = protectionIntents.rows(currentUsername(), exchangeMode, order).stream()
+                .filter(row -> clientOrderId.equals(row.getClOrdId())).findFirst().orElse(null);
+        if (prior != null) {
+            if (ProtectionIntents.settled(prior)) throw ProtectionEvidence.unresolved();
+            prior = protectionIntents.mark(prior, ProtectionIntents.CANCELING, "RECONCILING", null);
+        }
         Map<String, String> payload = new LinkedHashMap<>();
         payload.put("instId", order.instId());
         payload.put("algoClOrdId", clientOrderId);
-        OkxCancelAcknowledgement.requireSuccess(okxOrderGateway.cancelAlgoOrder(payload));
+        try {
+            OkxCancelAcknowledgement.requireSuccess(okxOrderGateway.cancelAlgoOrder(payload));
+        } catch (RuntimeException uncertain) {
+            // A lost or rejected cancel can also mean the order has triggered. Always read back.
+            log.warn("Protection cancellation needs readback pendingOrderId={}", order.id());
+        }
+        var detail = protectionEvidence.detail(order, clientOrderId);
+        if (!ProtectionEvidence.terminalWithoutTrigger(detail)) throw ProtectionEvidence.unresolved();
+        if (prior != null) {
+            requireSameAlgo(prior, detail);
+            protectionIntents.mark(prior, detail.path("state").asText(), "CANCELED", detail.path("algoId").asText());
+        }
     }
 
     /**
@@ -1854,7 +1884,7 @@ public class AutoTradeLifecycleService {
         if (stop == null) {
             return null;
         }
-        return new ExchangeStopView(stop.clientOrderId(), null, stop.triggerPrice(), stop.size());
+        return new ExchangeStopView(stop.clientOrderId(), stop.algoId(), stop.triggerPrice(), stop.size());
     }
 
     private static boolean managedProtectionStatus(OrderStatus status) {
@@ -1875,10 +1905,7 @@ public class AutoTradeLifecycleService {
                 order == null || order.tradePlanId() == null ? null : order.tradePlanId().toString()).withDirection(order == null ? null : order.posSide());
     }
 
-    private void recordProtectionSubmitted(PendingOrder order, Map<String, String> payload, JsonNode response) {
-        if (tradeOrderRepository == null) {
-            return;
-        }
+    private TradeOrderEntity protectionIntent(PendingOrder order, Map<String, String> payload) {
         Instant now = Instant.now();
         TradeOrderEntity entity = new TradeOrderEntity();
         entity.setExchangeMode(exchangeMode);
@@ -1888,19 +1915,16 @@ public class AutoTradeLifecycleService {
         entity.setOrderRole(payload.getOrDefault("orderRole", "TAKE_PROFIT"));
         entity.setInstId(order.instId());
         entity.setSide(payload.get("side"));
-        entity.setPosSide(order.posSide());
+        entity.setPosSide(payload.getOrDefault("posSide", "net"));
         entity.setOrdType(payload.get("ordType"));
         entity.setTdMode(order.tdMode());
         entity.setSize(decimal(payload.get("sz")));
         entity.setPrice(triggerPrice(payload));
+        entity.setProtectionTriggerPrice(triggerPrice(payload));
         entity.setReduceOnly(true);
-        entity.setClOrdId(payload.get("algoClOrdId"));
-        entity.setOkxOrdId(algoId(response));
-        entity.setOkxState("live");
-        entity.setStatus("PROTECTION_SUBMITTED");
         entity.setCreatedAt(now);
         entity.setUpdatedAt(now);
-        tradeOrderRepository.save(entity);
+        return entity;
     }
 
     private OkxInstrumentRules instrumentRules(String instId) {
@@ -1921,7 +1945,7 @@ public class AutoTradeLifecycleService {
         payload.put("instId", order.instId());
         payload.put("tdMode", order.tdMode());
         payload.put("side", closeSide(order));
-        if (positionMode() == OkxPositionMode.LONG_SHORT) {
+        if (positionMode(order) == OkxPositionMode.LONG_SHORT) {
             payload.put("posSide", order.posSide());
         }
         payload.put("ordType", "conditional");
@@ -1948,14 +1972,13 @@ public class AutoTradeLifecycleService {
         } else if (hasText(order.clientOrderId())) {
             payload.put("clOrdId", order.clientOrderId());
         }
-        JsonNode item = firstDataItem(okxOrderGateway.queryOrder(payload));
-        if (item == null) {
-            return new EntryFill(BigDecimal.ZERO, BigDecimal.ZERO, "");
-        }
-        return new EntryFill(decimal(item, "avgPx"), decimal(item, "accFillSz"), item.path("state").asText(""));
+        if (hasText(order.clientOrderId())) payload.put("clOrdId",order.clientOrderId());
+        var observed = EntryOrderReconciliation.verified(okxOrderGateway.queryOrder(payload),order,order.externalOrderId());
+        return observed == null ? new EntryFill(BigDecimal.ZERO,BigDecimal.ZERO,"")
+                : new EntryFill(observed.average(),observed.filled(),observed.state());
     }
 
-    private EntryFill cancelEntryOrder(PendingOrder order) {
+    private EntryFill cancelEntryOrder(PendingOrder order, EntryFill before) {
         Map<String, String> payload = new LinkedHashMap<>();
         payload.put("instId", order.instId());
         if (hasText(order.externalOrderId())) {
@@ -1971,7 +1994,25 @@ public class AutoTradeLifecycleService {
             }
         }
         EntryFill reconciled = queryEntryFill(order);
-        return reconciled.complete() || "canceled".equalsIgnoreCase(reconciled.state()) ? reconciled : null;
+        if (!reconciled.complete() && !"canceled".equals(reconciled.state())
+                || reconciled.filledSize().compareTo(before.filledSize())<0) return null;
+        if (tradeOrderRepository != null) {
+            String owner=currentUsername();
+            for (var local:tradeOrderRepository.findByUserNameAndPendingOrderIdOrderByCreatedAtAsc(owner,order.id().toString())) {
+                if (!owner.equals(local.getUserName()) || !exchangeMode.equals(local.getExchangeMode())
+                        || local.isReduceOnly() || !"ENTRY".equals(local.getOrderRole())) continue;
+                if (hasText(local.getOkxOrdId()) && !local.getOkxOrdId().equals(order.externalOrderId())
+                        || hasText(local.getClOrdId()) && !local.getClOrdId().equals(order.clientOrderId())
+                        || local.isFillFactsPending() && reconciled.filledSize().signum()==0
+                        || local.getFilledSize()!=null && reconciled.filledSize().compareTo(local.getFilledSize())<0)
+                    return null;
+            }
+        }
+        if (tradeFillRepository!=null && reconciled.filledSize().signum()==0
+                && tradeFillRepository.findByPendingOrderId(order.id().toString()).stream()
+                        .anyMatch(row -> currentUsername().equals(row.getUserName()) && exchangeMode.equals(row.getExchangeMode())))
+            return null;
+        return reconciled;
     }
 
     private static void requireCancelAcknowledgement(JsonNode response) {
@@ -2041,13 +2082,9 @@ public class AutoTradeLifecycleService {
         }
     }
 
-    private OkxPositionMode positionMode() {
-        try {
-            OkxPositionMode mode = positionModeProvider.positionMode();
-            return mode == null ? OkxPositionMode.NET : mode;
-        } catch (RuntimeException ex) {
-            return OkxPositionMode.NET;
-        }
+    private OkxPositionMode positionMode(PendingOrder order) {
+        return OkxPositionMode.forProtection(positionModeProvider, positionSnapshotService, exchangeMode,
+                order.instId(), PositionSideMatcher.entryDirection(order.posSide(), order.side()), order.tdMode());
     }
 
     private void recordEvent(PendingOrder order, TradeEventType eventType, String oldStatus, String newStatus,
@@ -2167,16 +2204,6 @@ public class AutoTradeLifecycleService {
         return data.get(0);
     }
 
-    private static String closeId(JsonNode response) {
-        JsonNode item = firstDataItem(response);
-        return item == null ? null : item.path("ordId").asText("");
-    }
-
-    private static String algoId(JsonNode response) {
-        JsonNode item = firstDataItem(response);
-        return item == null ? null : item.path("algoId").asText("");
-    }
-
     private static BigDecimal decimal(JsonNode node, String field) {
         if (node == null) {
             return BigDecimal.ZERO;
@@ -2236,7 +2263,8 @@ public class AutoTradeLifecycleService {
     }
 
     private record ActiveAlgoProtection(String clientOrderId, String role, BigDecimal size,
-                                        BigDecimal triggerPrice, BigDecimal limitPrice, boolean live) {
+                                        BigDecimal triggerPrice, BigDecimal limitPrice, boolean live, String posSide,
+                                        String algoId) {
     }
 
     private record PositionSyncResult(boolean available, List<PositionSummary> positions) {

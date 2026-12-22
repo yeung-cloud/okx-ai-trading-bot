@@ -33,6 +33,32 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class OkxWebSocketServiceTest {
+    @Test void pendingHandshakeAndLateCallbacksCannotReplaceTheCurrentOwnerConnection() {
+        var clock = new MutableClock(Instant.parse("2026-08-09T12:00:00Z"));
+        var listeners = new java.util.ArrayList<WebSocket.Listener>();
+        var readiness = new TradingReadinessService();
+        readiness.updateStartup(TradingEngineState.DEGRADED, "PENDING");
+        var service = service((target, listener) -> {
+            listeners.add(listener);
+            return new CompletableFuture<>();
+        }, readiness, clock);
+        service.maintain();
+        service.maintain();
+        assertThat(listeners).hasSize(1);
+        var first = socket();
+        listeners.get(0).onOpen(first);
+        ready(listeners.get(0), first);
+        listeners.get(0).onClose(first, 1006, "lost");
+        clock.advanceSeconds(31);
+        service.maintain();
+        var second = socket();
+        listeners.get(1).onOpen(second);
+        ready(listeners.get(1), second);
+        listeners.get(0).onError(first, new IllegalStateException());
+        assertThat(service.privateStatus()).isEqualTo("READY");
+        assertThat(readiness.ready()).isTrue();
+    }
+
     @Test
     void connectionCannotClearStartupBlockOrItsReason() {
         TradingReadinessService ready = new TradingReadinessService();

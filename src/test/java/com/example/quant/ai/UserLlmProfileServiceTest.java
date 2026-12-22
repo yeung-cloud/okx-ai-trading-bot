@@ -156,6 +156,10 @@ class UserLlmProfileServiceTest {
         var invalid = addProfile("alice", "invalid", true);
         addProfile("alice", "backup", false);
         store.get(0).setApiKeyEncoded("corrupt");
+        assertThat(service.ownsProfile("alice", invalid.id())).isTrue();
+        assertThat(service.ownsProfile("bob", invalid.id())).isFalse();
+        assertThat(service.ownsProfile("alice", null)).isFalse();
+        org.mockito.Mockito.verifyNoInteractions(aiAnalysisService);
         assertThat(service.resolveRuntimeConfigs("alice", invalid.id()))
                 .containsExactly(new LlmRuntimeConfig("https://example.test", "test", "backup"));
         assertThatThrownBy(() -> service.resolveRuntimeConfig("alice", invalid.id()))

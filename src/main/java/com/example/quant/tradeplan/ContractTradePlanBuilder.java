@@ -9,7 +9,6 @@ import com.example.quant.agent.execution.LiveMarketRefreshService;
 import com.example.quant.agent.gate.ContractTradeGate;
 import com.example.quant.agent.plan.TradePlanRecordService;
 import com.example.quant.agent.selection.ContractSelectionDecision;
-import com.example.quant.ai.AiAnalysisService;
 import com.example.quant.config.AgentProperties;
 import com.example.quant.crypto.ContractAnalysisService;
 import com.example.quant.crypto.dto.ContractCandidate;
@@ -25,7 +24,6 @@ import com.example.quant.risk.ContractRiskRequest;
 import com.example.quant.risk.RiskCheckResult;
 import com.example.quant.risk.RiskLevel;
 import com.example.quant.risk.RiskService;
-import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
@@ -46,7 +44,6 @@ public class ContractTradePlanBuilder {
     private static final String STRATEGY_VERSION = "contract-analysis-s1s2-v2";
 
     private final ContractAnalysisService analysisService;
-    private final AiAnalysisService aiAnalysisService;
     private final AccountSnapshotService accountSnapshotService;
     private final PositionSizingService positionSizingService;
     private final LeverageDecisionService leverageDecisionService;
@@ -58,7 +55,6 @@ public class ContractTradePlanBuilder {
 
     public ContractTradePlanBuilder(
             ContractAnalysisService analysisService,
-            AiAnalysisService aiAnalysisService,
             AccountSnapshotService accountSnapshotService,
             PositionSizingService positionSizingService,
             LeverageDecisionService leverageDecisionService,
@@ -67,7 +63,6 @@ public class ContractTradePlanBuilder {
             TradePlanRecordService tradePlanRecordService
     ) {
         this.analysisService = analysisService;
-        this.aiAnalysisService = aiAnalysisService;
         this.accountSnapshotService = accountSnapshotService;
         this.positionSizingService = positionSizingService;
         this.leverageDecisionService = leverageDecisionService;
@@ -83,7 +78,7 @@ public class ContractTradePlanBuilder {
     }
 
     public TradePlan buildPlan(String instId) {
-        return buildRefreshedPlan(requireRequestedCandidate(instId, analysisService.candidates()));
+        return buildRefreshedPlan(requireRequestedCandidate(instId, analysisService.executionSnapshot().candidates()));
     }
 
     private TradePlan buildRefreshedPlan(ContractCandidate candidate) {
@@ -102,7 +97,7 @@ public class ContractTradePlanBuilder {
      * 未指定标的时按已发布候选的顺序选择第一个可交易候选。
      */
     public TradePlan buildTopCandidatePlan() {
-        List<ContractCandidate> candidates = analysisService.candidates();
+        List<ContractCandidate> candidates = analysisService.executionSnapshot().candidates();
         ContractCandidate top = candidates.stream()
                 .filter(candidate -> !watchOnlyCandidate(candidate))
                 .findFirst()
@@ -129,45 +124,63 @@ public class ContractTradePlanBuilder {
     }
 
     public TradePlan buildPlan(ContractCandidate candidate) {
-        return buildPlan(candidate, false, null, false, false, null);
+        return buildPlan(candidate, false, false, null);
     }
 
     public TradePlan buildAutomaticPlan(ContractCandidate candidate) {
-        return buildPlan(candidate, false, null, false, true, null);
+        return buildPlan(candidate, false, true, null);
     }
 
     public TradePlan buildAgentPlan(ContractCandidate candidate, AgentPlanOverrides overrides) {
-        PlanDraft agentDraft = agentRulePlan(candidate, "个人交易 Agent 已完成 AI 决策，由确定性引擎构建交易计划");
-        return buildPlan(candidate, false, agentDraft, true, true, overrides);
+        if (marketRefresh == null || watchOnlyCandidate(candidate)) return buildPlan(candidate, false, true, overrides);
+        var refresh = marketRefresh.refresh(candidate);
+        var next = refresh.candidate();
+        if (!refresh.passed() || next == null || !candidate.instId().equals(next.instId())
+                || candidate.trendDirection() != next.trendDirection()
+                || !java.util.Objects.equals(candidate.stopLossPrice(), next.stopLossPrice())
+                || !java.util.Objects.equals(candidate.takeProfitPrice(), next.takeProfitPrice())) {
+            return rejectPlan(candidate, ContractTradeGate.agentPlanDenyReasons(candidate, agentProperties,
+                    overrides.minTotalScore()), watchDraft(candidate),
+                    refresh.passed() ? "LIVE_REFRESH_PLAN_CHANGED" : String.join("；", refresh.reasons()));
+        }
+        return buildPlan(next, false, true, overrides);
     }
 
     public TradePlan buildNoRiskPlan(ContractCandidate candidate) {
-        return buildPlan(candidate, true, null, false, false, null);
+        return buildPlan(candidate, true, false, null);
     }
 
+    /** 仅兼容历史选币记录的复核。永远不生成可执行计划，不读取账户，也不写下单记录。 */
+    @Deprecated
     public TradePlan buildSelectedPlan(ContractCandidate candidate, ContractSelectionDecision selection) {
         if (selection == null || selection.source() != ContractSelectionDecision.DecisionSource.AI_PRIMARY
                 || !candidate.instId().equals(selection.selectedInstId())) {
             throw new IllegalArgumentException("AI selection does not match candidate");
         }
-        return buildPlan(candidate, false, selectedDraft(candidate, selection), true, true, null);
+        PlanDraft observation = selectedDraft(candidate, selection);
+        BigDecimal stopRate = observation.entryPrice().subtract(observation.stopLossPrice()).abs()
+                .divide(observation.entryPrice(), 8, RoundingMode.HALF_UP);
+        List<String> warnings = finalJavaHardDenyReasons(candidate, observation, stopRate, agentProperties, null);
+        return watchTradePlan(candidate, warnings, "RESEARCH_ONLY", observation);
     }
 
     public TradePlan buildRuleFallbackPlan(ContractCandidate candidate) {
-        return buildPlan(candidate, false, rulePlan(candidate, "AI选币不可用，使用确定性规则保底"), false, true, null);
+        return buildAutomaticPlan(candidate);
     }
 
-    private TradePlan buildPlan(ContractCandidate candidate, boolean noRiskMode, PlanDraft selectedDraft,
-                                boolean aiPrimary, boolean automatic, AgentPlanOverrides overrides) {
-        List<String> gateWarnings = ContractTradeGate.planDenyReasons(candidate, agentProperties);
+    private TradePlan buildPlan(ContractCandidate candidate, boolean noRiskMode, boolean automatic,
+                                AgentPlanOverrides overrides) {
+        List<String> gateWarnings = overrides == null
+                ? ContractTradeGate.planDenyReasons(candidate, agentProperties)
+                : ContractTradeGate.agentPlanDenyReasons(candidate, agentProperties, overrides.minTotalScore());
         if (noRiskMode) {
-            PlanDraft draft = noRiskPlanOrFallback(candidate);
+            PlanDraft draft = rulePlan(candidate, true);
             TradePlan shadowPlan = shadowTradePlan(candidate, gateWarnings, draft);
             tradePlanRecordService.record(shadowPlan, TradePlanStatus.CREATED, "SHADOW_ONLY",
                     auditPayload(candidate, gateWarnings, draft));
             return shadowPlan;
         }
-        if (!noRiskMode && !aiPrimary && watchOnlyCandidate(candidate)) {
+        if (watchOnlyCandidate(candidate)) {
             String reason = gateWarnings.isEmpty()
                     ? "候选动作或信号不允许生成交易方案"
                     : String.join("；", gateWarnings);
@@ -176,10 +189,11 @@ public class ContractTradePlanBuilder {
                     auditPayload(candidate, gateWarnings, watchDraft(candidate)));
             return watchPlan;
         }
-        SmartEntryModeDecision entryDecision = aiPrimary
-                ? new SmartEntryModeDecision(SmartEntryMode.MARKET, true, List.of("AI主选后由规则重建价格与风险参数"))
+        // 个人 Agent 沿用自己的分数门槛。所有执行路径均须通过候选动作、方向和最终硬风控。
+        SmartEntryModeDecision entryDecision = overrides != null
+                ? new SmartEntryModeDecision(SmartEntryMode.MARKET, true, List.of("按个人交易规则确认入场"))
                 : new SmartEntryModeResolver(agentProperties).resolve(candidate);
-        if (!aiPrimary && entryDecision.mode() != SmartEntryMode.MARKET) {
+        if (entryDecision.mode() != SmartEntryMode.MARKET) {
             TradePlan watchPlan = watchTradePlan(candidate, gateWarnings,
                     "智能入场模式" + entryDecision.mode() + "：" + String.join("；", entryDecision.reasons()));
             tradePlanRecordService.record(watchPlan, TradePlanStatus.CREATED, String.join(",", gateWarnings),
@@ -187,10 +201,10 @@ public class ContractTradePlanBuilder {
             return watchPlan;
         }
         List<String> entryReasons = entryDecision.reasons();
-        PlanDraft draft = selectedDraft == null ? aiPlanOrFallback(candidate) : selectedDraft;
+        PlanDraft draft = rulePlan(candidate, false);
         if (draft.action() == TradePlanType.WATCH) {
             TradePlan watchPlan = watchTradePlan(candidate, gateWarnings,
-                    draft.riskList().stream().findFirst().orElse("AI或确定性规则将候选降级为观察"), draft);
+                    draft.riskList().stream().findFirst().orElse("程序规则将候选降级为观察"), draft);
             tradePlanRecordService.record(watchPlan, TradePlanStatus.CREATED, String.join(",", gateWarnings),
                     auditPayload(candidate, gateWarnings, draft));
             return watchPlan;
@@ -209,7 +223,7 @@ public class ContractTradePlanBuilder {
         AccountSummary account = safeAccount();
         if (!verifiedAccount(account)) {
             TradePlan watchPlan = watchTradePlan(candidate, gateWarnings,
-                    "OKX账户权益或可用余额不可用，禁止生成可执行计划：" + account.message());
+                    "OKX账户权益或可用余额不可用，禁止生成可执行计划：" + (account == null ? "" : account.message()));
             tradePlanRecordService.record(watchPlan, TradePlanStatus.CREATED, "ACCOUNT_UNAVAILABLE",
                     auditPayload(candidate, gateWarnings, draft));
             return watchPlan;
@@ -278,7 +292,7 @@ public class ContractTradePlanBuilder {
         );
 
         ContractRiskRequest riskRequest = riskRequestFor(tradePlan, account, leverageDecision.riskLevel(),
-                candidate.createdAt(), aiPrimary || (executionRisk != null && "MARKET".equalsIgnoreCase(draft.orderType())),
+                candidate.createdAt(), executionRisk != null && "MARKET".equalsIgnoreCase(draft.orderType()),
                 overrides);
         RiskCheckResult risk = riskService.check(executionRisk == null
                 ? riskRequest : riskRequest.withSuggestedMargin(BigDecimal.ZERO));
@@ -304,7 +318,7 @@ public class ContractTradePlanBuilder {
                         tradePlan.invalidCondition(), tradePlan.needUserConfirm(), tradePlan.expireTime()
                 );
                 riskRequest = riskRequestFor(tradePlan, account, leverageDecision.riskLevel(),
-                        candidate.createdAt(), aiPrimary || (executionRisk != null && "MARKET".equalsIgnoreCase(draft.orderType())),
+                        candidate.createdAt(), executionRisk != null && "MARKET".equalsIgnoreCase(draft.orderType()),
                         overrides);
                 risk = riskService.check(executionRisk == null
                         ? riskRequest : riskRequest.withSuggestedMargin(BigDecimal.ZERO));
@@ -335,84 +349,7 @@ public class ContractTradePlanBuilder {
         return plan;
     }
 
-    private PlanDraft aiPlanOrFallback(ContractCandidate candidate) {
-        return aiReviewOrFallback(candidate, false);
-    }
-
-    private PlanDraft noRiskPlanOrFallback(ContractCandidate candidate) {
-        return aiReviewOrFallback(candidate, true);
-    }
-
-    private PlanDraft aiReviewOrFallback(ContractCandidate candidate, boolean ignoreWatchOnly) {
-        PlanDraft deterministic = rulePlan(candidate,
-                ignoreWatchOnly ? "观察模式使用确定性本地计划" : "确定性本地计划", ignoreWatchOnly);
-        if (deterministic.action() == TradePlanType.WATCH) {
-            return deterministic;
-        }
-        try {
-            JsonNode plan = aiAnalysisService.completeJson(systemPrompt(), userPrompt(candidate));
-            if (plan == null || !plan.isObject()) {
-                throw new IllegalStateException("AI复核不是JSON对象");
-            }
-            TradePlanType reviewAction = action(plan.path("action").asText(""));
-            if (reviewAction == TradePlanType.WATCH) {
-                return watchDraft(candidate);
-            }
-            List<String> reasons = Stream.concat(
-                            deterministic.reasonList().stream(),
-                            stringList(plan.path("reasonList"), "AI未补充分析理由").stream())
-                    .distinct()
-                    .toList();
-            List<String> risks = new ArrayList<>(deterministic.riskList());
-            risks.addAll(stringList(plan.path("riskList"), "AI未补充额外风险"));
-            if (reviewAction != null && reviewAction != deterministic.action()) {
-                risks.add("AI方向与确定性策略不一致，已忽略AI方向");
-            }
-            return new PlanDraft(
-                    deterministic.action(), deterministic.orderType(), deterministic.direction(),
-                    deterministic.confidence(), deterministic.entryPrice(), deterministic.stopLossPrice(),
-                    deterministic.takeProfitPrice(), deterministic.riskRewardRatio(),
-                    deterministic.suggestedLeverage(), reasons, risks.stream().distinct().toList(),
-                    deterministic.invalidCondition(), "DETERMINISTIC_AI_REVIEW"
-            );
-        } catch (RuntimeException ex) {
-            List<String> risks = Stream.concat(deterministic.riskList().stream(),
-                            Stream.of("AI复核不可用，未改变确定性交易参数：" + compact(ex.getMessage())))
-                    .distinct()
-                    .toList();
-            return new PlanDraft(
-                    deterministic.action(), deterministic.orderType(), deterministic.direction(),
-                    deterministic.confidence(), deterministic.entryPrice(), deterministic.stopLossPrice(),
-                    deterministic.takeProfitPrice(), deterministic.riskRewardRatio(),
-                    deterministic.suggestedLeverage(), deterministic.reasonList(), risks,
-                    deterministic.invalidCondition(), "DETERMINISTIC_AI_UNAVAILABLE"
-            );
-        }
-    }
-
-    private PlanDraft agentRulePlan(ContractCandidate candidate, String fallbackReason) {
-        if (candidate == null
-                || (candidate.trendDirection() != DirectionBias.BULLISH && candidate.trendDirection() != DirectionBias.BEARISH)) {
-            return watchDraft(candidate);
-        }
-        PlanDraft base = rulePlan(candidate, fallbackReason, true);
-        if (base.action() == TradePlanType.WATCH) {
-            return base;
-        }
-        return new PlanDraft(
-                base.action(), "MARKET", base.direction(), base.confidence(),
-                base.entryPrice(), base.stopLossPrice(), base.takeProfitPrice(),
-                base.riskRewardRatio(), base.suggestedLeverage(),
-                base.reasonList(), base.riskList(), base.invalidCondition(),
-                "AGENT_AI_DETERMINISTIC_PLAN"
-        );
-    }
-
-    private PlanDraft rulePlan(ContractCandidate candidate, String fallbackReason) {
-        return rulePlan(candidate, fallbackReason, false);
-    }
-
-    private PlanDraft rulePlan(ContractCandidate candidate, String fallbackReason, boolean ignoreWatchOnly) {
+    private PlanDraft rulePlan(ContractCandidate candidate, boolean ignoreWatchOnly) {
         if (!ignoreWatchOnly && watchOnlyCandidate(candidate)) {
             return watchDraft(candidate);
         }
@@ -441,10 +378,10 @@ public class ContractTradePlanBuilder {
                 .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
         return new PlanDraft(action, entryOrderType(candidate, "LIMIT"), direction, confidence, entry, stopLoss.max(BigDecimal.ZERO),
                 takeProfit.max(BigDecimal.ZERO), riskReward, candidate.suggestedLeverage(),
-                List.of("最高分候选AI计划失败后采用本地规则兜底"),
-                List.of(fallbackReason),
-                "AI计划不可用时的高可用兜底计划；下一轮扫描若评分、方向或风控变化则失效",
-                "LOCAL_FALLBACK");
+                List.of("根据行情信号、入场价与保护价构建交易计划"),
+                List.of(),
+                "下一轮扫描若评分、方向或风控变化则失效",
+                "RULE");
     }
 
     private PlanDraft selectedDraft(ContractCandidate candidate, ContractSelectionDecision selection) {
@@ -483,7 +420,7 @@ public class ContractTradePlanBuilder {
                 action,
                 "MARKET".equals(selection.entryMode()) ? "MARKET" : "LIMIT",
                 direction,
-                selection.confidence(),
+                BigDecimal.ZERO,
                 entry,
                 stopLoss,
                 takeProfit,
@@ -510,6 +447,10 @@ public class ContractTradePlanBuilder {
                 : ContractTradeGate.planDenyReasons(candidate, agentProperties));
         if (candidate == null || candidate.instId() == null || !candidate.instId().endsWith("-USDT-SWAP")) {
             reasons.add("candidate_invalid");
+        }
+        if (candidate != null) {
+            reasons.addAll(ContractTradeGate.hardDenyReasons(candidate, agentProperties));
+            if (!ContractTradeGate.consistentSideAndPrices(candidate)) reasons.add("entry_or_side_geometry_invalid");
         }
         if (draft.entryPrice() == null || draft.entryPrice().signum() <= 0
                 || !validGeometry(draft.action(), draft.entryPrice(), draft.stopLossPrice(), draft.takeProfitPrice())) {
@@ -651,11 +592,7 @@ public class ContractTradePlanBuilder {
 
     private static boolean watchOnlyCandidate(ContractCandidate candidate) {
         return !"AUTO_TRADE_ALLOWED".equals(candidate.action())
-                || !List.of(
-                com.example.quant.crypto.dto.ContractSignalType.STRONG_LONG,
-                com.example.quant.crypto.dto.ContractSignalType.PULLBACK_LONG,
-                com.example.quant.crypto.dto.ContractSignalType.TREND_SHORT
-                ).contains(candidate.signalType())
+                || !ContractTradeGate.isTradableSignal(candidate.signalType())
                 || candidate.newsAnalysis() == null
                 || candidate.newsAnalysis().decision() == null
                 || !candidate.newsAnalysis().decision().allowTrade();
@@ -743,9 +680,9 @@ public class ContractTradePlanBuilder {
         );
     }
 
-    private static int analyzedLeverage(ContractCandidate candidate, int aiLeverage, LeverageDecisionResult leverageDecision) {
+    private static int analyzedLeverage(ContractCandidate candidate, int ruleLeverage, LeverageDecisionResult leverageDecision) {
         int analyzed = Math.max(1, candidate.suggestedLeverage());
-        int requested = Math.max(1, aiLeverage);
+        int requested = Math.max(1, ruleLeverage);
         int decided = Math.max(1, leverageDecision.suggestedLeverage());
         return Math.min(Math.min(analyzed, requested), decided);
     }
@@ -802,118 +739,6 @@ public class ContractTradePlanBuilder {
         payload.put("gateWarnings", gateWarnings);
         payload.put("scoreWeights", ContractScoreBreakdown.weightSummary());
         return payload;
-    }
-
-    private static String systemPrompt() {
-        return """
-                你是OKX USDT永续合约确定性交易计划的只读复核器。
-                只分析输入的这一个合约，不要推荐其他合约。
-                必须输出严格JSON，不要Markdown，不要解释。
-                系统已经确定方向、入场、止损、止盈、杠杆和仓位；你不能修改这些字段。
-                若发现风险或证据不足，输出WAIT；否则原样确认系统方向。
-                禁止为WAIT_RECLAIM、WAIT_OVERHEATED、WAIT_OVERSOLD、NEUTRAL、NO_TRADE、新闻HIGH/CRITICAL候选输出开仓。
-                输出字段：
-                action: OPEN_LONG | OPEN_SHORT | WAIT
-                reasonList: string[]
-                riskList: string[]
-                """;
-    }
-
-    private static String userPrompt(ContractCandidate candidate) {
-        return """
-                本轮自动交易只允许分析这个最高分候选，并为它生成交易计划。
-                合约: %s
-                最新价: %s
-                24h涨跌幅百分比: %s
-                24h成交量USDT: %s
-                趋势方向: %s
-                综合评分: %s
-                因子评分: 趋势=%s 成交量=%s 流动性=%s 波动=%s OI资金=%s 市场=%s 新闻=%s
-                系统建议杠杆上限: %sx
-                系统分析入场价: %s
-                系统分析止损价: %s
-                系统分析止盈价: %s
-                系统分析风险收益比: %s
-                系统信号类型: %s
-                系统候选动作: %s
-                最终排序分: %s
-                结构化子分: %s
-                K线结构: %s
-                新闻风险: %s
-                5m涨跌幅百分比: %s
-                量能放大倍数: %s
-                资金费率: %s
-                持仓量: %s
-                ATR波动率: %s
-                订单簿价差bps: %s
-                买盘深度USDT估算: %s
-                卖盘深度USDT估算: %s
-                BTC趋势: %s
-                ETH趋势: %s
-                市场风险: %s
-                入选理由: %s
-                风险标签: %s
-                """.formatted(
-                candidate.instId(),
-                candidate.lastPrice(),
-                candidate.changePercent24h(),
-                candidate.volume24h(),
-                candidate.trendDirection(),
-                candidate.score(),
-                candidate.factorScore().trendScore(),
-                candidate.factorScore().volumeScore(),
-                candidate.factorScore().liquidityScore(),
-                candidate.factorScore().volatilityScore(),
-                candidate.factorScore().oiFundingScore(),
-                candidate.factorScore().marketEnvScore(),
-                candidate.factorScore().newsRiskScore(),
-                candidate.suggestedLeverage(),
-                candidate.entryPrice(),
-                candidate.stopLossPrice(),
-                candidate.takeProfitPrice(),
-                candidate.riskRewardRatio(),
-                candidate.signalType(),
-                candidate.action(),
-                candidate.finalRankScore(),
-                candidate.scoreBreakdown(),
-                candidate.klineAnalysis(),
-                candidate.newsAnalysis(),
-                candidate.changePercent5m(),
-                candidate.volumeSpikeRatio(),
-                candidate.fundingRate(),
-                candidate.openInterest(),
-                candidate.volatility(),
-                candidate.spreadBps(),
-                candidate.bidDepthUsdt(),
-                candidate.askDepthUsdt(),
-                candidate.btcTrend(),
-                candidate.ethTrend(),
-                candidate.marketRiskLevel(),
-                candidate.candidateReasonList(),
-                candidate.riskTagList()
-        );
-    }
-
-    private static TradePlanType action(String value) {
-        return switch (value) {
-            case "OPEN_LONG" -> TradePlanType.OPEN_LONG;
-            case "OPEN_SHORT" -> TradePlanType.OPEN_SHORT;
-            case "WAIT", "NO_TRADE" -> TradePlanType.WATCH;
-            default -> null;
-        };
-    }
-
-    private static List<String> stringList(JsonNode node, String fallback) {
-        List<String> result = new ArrayList<>();
-        if (node.isArray()) {
-            for (JsonNode item : node) {
-                String value = item.asText("");
-                if (!value.isBlank()) {
-                    result.add(value);
-                }
-            }
-        }
-        return result.isEmpty() ? List.of(fallback) : result;
     }
 
     private static BigDecimal fallbackStop(BigDecimal entry, DirectionBias direction) {

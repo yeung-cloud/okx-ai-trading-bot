@@ -61,6 +61,15 @@ public class AiAnalysisService {
     }
 
     public JsonNode completeJson(LlmRuntimeConfig config, String systemPrompt, String userPrompt) {
+        return complete(config, systemPrompt, userPrompt, false);
+    }
+
+    /** One explicit research reservation permits a single POST, with no compatibility probe or retry. */
+    public JsonNode completeResearchJson(LlmRuntimeConfig config, String systemPrompt, String userPrompt) {
+        return complete(config, systemPrompt, userPrompt, true);
+    }
+
+    private JsonNode complete(LlmRuntimeConfig config, String systemPrompt, String userPrompt, boolean research) {
         if (config == null || !hasText(config.apiKey()) || !hasText(config.baseUrl()) || !hasText(config.modelName())) {
             throw new IllegalStateException("大模型 API 配置不完整，请先配置 Base URL、模型名称与 API Key");
         }
@@ -72,7 +81,7 @@ public class AiAnalysisService {
             boolean useNewOpenAiParams = isOpenAiNewParamModel(config.baseUrl(), model);
             Map<String, Object> payload = new java.util.LinkedHashMap<>();
             payload.put("model", model);
-            if (!useNewOpenAiParams) {
+            if (!research && !useNewOpenAiParams) {
                 payload.put("temperature", 0.1);
             }
             payload.put("response_format", Map.of("type", "json_object"));
@@ -81,10 +90,10 @@ public class AiAnalysisService {
                     Map.of("role", "user", "content", userPrompt)
             ));
             String body = objectMapper.writeValueAsString(payload);
-            log.info("AI request started requestId={} endpoint={} model={} payloadChars={}",
-                    requestId, endpoint, model, body.length());
-            HttpResponse<String> response = sendWithRetry(body, endpoint, config.apiKey().trim());
-            if (response.statusCode() == 400 && response.body() != null
+            log.info("AI request started requestId={} payloadChars={}", requestId, body.length());
+            HttpResponse<String> response = research ? send(body, endpoint, config.apiKey().trim(), 1)
+                    : sendWithRetry(body, endpoint, config.apiKey().trim());
+            if (!research && response.statusCode() == 400 && response.body() != null
                     && response.body().contains("temperature") && payload.containsKey("temperature")) {
                 payload.remove("temperature");
                 body = objectMapper.writeValueAsString(payload);
@@ -93,7 +102,7 @@ public class AiAnalysisService {
             log.info("AI response received requestId={} httpStatus={} responseChars={} elapsedMs={}",
                     requestId, response.statusCode(), response.body() == null ? 0 : response.body().length(),
                     elapsedMs(startedAt));
-            JsonNode result = parseAiJson(response);
+            JsonNode result = research ? parseResearch(response) : parseAiJson(response);
             log.info("AI request completed requestId={} httpStatus={} elapsedMs={}",
                     requestId, response.statusCode(), elapsedMs(startedAt));
             return result;
@@ -104,12 +113,12 @@ public class AiAnalysisService {
             throw new IllegalStateException("AI request interrupted", ex);
         } catch (IllegalStateException ex) {
             log.warn("AI request failed requestId={} stage=HTTP_OR_PARSE reason={} elapsedMs={}",
-                    requestId, compact(ex.getMessage()), elapsedMs(startedAt));
+                    requestId, ex.getClass().getSimpleName(), elapsedMs(startedAt));
             throw ex;
         } catch (Exception ex) {
             log.warn("AI request failed requestId={} stage=SERIALIZE_OR_HTTP reason={} elapsedMs={}",
-                    requestId, compact(ex.getMessage()), elapsedMs(startedAt));
-            throw new IllegalStateException("AI request failed: " + ex.getMessage(), ex);
+                    requestId, ex.getClass().getSimpleName(), elapsedMs(startedAt));
+            throw new IllegalStateException("AI request failed: " + ex.getClass().getSimpleName(), ex);
         }
     }
 
@@ -255,7 +264,10 @@ public class AiAnalysisService {
     }
 
     private HttpResponse<String> sendWithRetry(String body, URI endpoint, String apiKey) throws Exception {
-        int maxAttempts = aiProperties.effectiveMaxRetries() + 1;
+        return send(body, endpoint, apiKey, aiProperties.effectiveMaxRetries() + 1);
+    }
+
+    private HttpResponse<String> send(String body, URI endpoint, String apiKey, int maxAttempts) throws Exception {
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             HttpRequest request = HttpRequest.newBuilder(endpoint)
                     .timeout(Duration.ofSeconds(aiProperties.effectiveRequestTimeoutSeconds()))
@@ -278,6 +290,30 @@ public class AiAnalysisService {
 
     private static long elapsedMs(long startedAt) {
         return Duration.ofNanos(System.nanoTime() - startedAt).toMillis();
+    }
+
+    private JsonNode parseResearch(HttpResponse<String> response) {
+        if (response.statusCode() < 200 || response.statusCode() >= 300)
+            throw new IllegalStateException("Research request HTTP " + response.statusCode());
+        var reader = objectMapper.readerFor(JsonNode.class)
+                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+        if (response.body() != null && response.body().length() <= 131072) {
+            try {
+                JsonNode root = reader.readValue(response.body());
+                var choices = root.path("choices");
+                var message = choices.path(0).path("message");
+                var content = message.get("content");
+                if (choices.isArray() && choices.size() == 1 && !message.hasNonNull("tool_calls")
+                        && content != null && content.isTextual() && content.asText().length() <= 8192) {
+                    JsonNode result = reader.readValue(content.asText());
+                    if (result.isObject()) return result;
+                }
+            } catch (JsonProcessingException invalid) {
+                // Never include raw responses or parser excerpts in research errors.
+            }
+        }
+        throw new InvalidAiResponse("Invalid research response", null);
     }
 
     private JsonNode parseAiJson(HttpResponse<String> response) throws Exception {

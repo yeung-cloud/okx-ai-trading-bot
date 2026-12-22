@@ -163,6 +163,26 @@ public class SingleSymbolTradeRecordEntity {
     private BigDecimal tp2Price;
     @Column(name = "protection_stage", nullable = false)
     private int protectionStage;
+    @Column(name = "journal_open_mode", length = 12)
+    private String journalOpenMode;
+    @Column(name = "journal_open", columnDefinition = "TEXT")
+    private String journalOpen;
+
+    public void queueOpenReceipt(String mode, String body) {
+        journalOpenMode = body == null ? null : mode;
+        journalOpen = body;
+    }
+
+    @Column(name = "journal_exit_mode", length = 12)
+    private String journalExitMode;
+    @Column(name = "journal_exit", columnDefinition = "TEXT")
+    private String journalExit;
+
+    public void queueExitReceipt(String mode, String body) {
+        journalExitMode = body == null ? null : mode;
+        journalExit = body;
+    }
+
     @Column(name = "entry_client_id", length = 32)
     private String entryClientId;
 

@@ -125,10 +125,12 @@ class ClosePositionRecoveryServiceTest {
         when(snapshots.positions()).thenReturn(List.of(), List.of(position));
         var gateway = mock(OkxOrderGateway.class);
         var json = new ObjectMapper();
-        var live = json.createObjectNode();
-        live.putArray("data").addObject().put("state", "partially_filled");
+        var live = json.createObjectNode().put("code","0");
+        live.putArray("data").addObject().put("state", "partially_filled").put("ordId","entry")
+                .put("instId",order.instId()).put("clOrdId",order.clientOrderId()).put("accFillSz","1").put("avgPx","100");
         var cancelled = json.createObjectNode().put("code", "0");
-        cancelled.putArray("data").addObject().put("sCode", "0").put("state", "canceled");
+        cancelled.putArray("data").addObject().put("sCode", "0").put("state", "canceled").put("ordId","entry")
+                .put("instId",order.instId()).put("clOrdId",order.clientOrderId()).put("accFillSz","2").put("avgPx","100");
         when(gateway.queryOrder(any())).thenReturn(live, cancelled);
         when(gateway.cancelOrder(any())).thenReturn(cancelled);
         var service = new ClosePositionRecoveryService(repository, mock(TradeOrderRepository.class),
@@ -203,7 +205,7 @@ class ClosePositionRecoveryServiceTest {
         var gateway = mock(OkxOrderGateway.class);
         ObjectMapper json = new ObjectMapper();
         JsonNode detail = json.readTree("""
-                {"data":[{"instId":"BTC-USDT-SWAP","ordId":"close-1","clOrdId":"CLOSE123",
+                {"code":"0","data":[{"instId":"BTC-USDT-SWAP","ordId":"close-1","clOrdId":"CLOSE123",
                           "state":"filled","sz":"2","accFillSz":"2","avgPx":"101"}]}
                 """);
         JsonNode first = json.readTree("""
@@ -224,7 +226,8 @@ class ClosePositionRecoveryServiceTest {
         when(gateway.queryOrder(Map.of("instId", order.instId(), "ordId", "close-1", "clOrdId", "CLOSE123")))
                 .thenReturn(detail);
         when(gateway.fills(Map.of("instType", "SWAP", "instId", order.instId(), "ordId", "close-1")))
-                .thenReturn(incompletePage, completePage);
+                .thenReturn(incompletePage, completePage.deepCopy(), completePage);
+        for (var row : completePage.path("data")) ((ObjectNode) row).put("fillTime", row.path("ts").asLong()-1);
         var ledger = mock(TradeFillLedgerService.class);
         var risk = mock(DailyRiskService.class);
         var service = new ClosePositionRecoveryService(repository, mock(TradeOrderRepository.class),
@@ -242,6 +245,11 @@ class ClosePositionRecoveryServiceTest {
                 .isEqualTo(BudgetReservationStatus.USED);
         verifyNoInteractions(ledger, risk);
 
+        // Even a full-size page with record timestamps only cannot establish the settlement day.
+        assertThat(service.runOnce(now.plusSeconds(15)).closed()).isZero();
+        assertThat(record.getStatus()).isEqualTo("CLOSE_SUBMITTED");
+        assertThat(record.getPnlCompleteness()).isEqualTo("PARTIAL");
+        verifyNoInteractions(ledger, risk);
         assertThat(service.runOnce(now.plusSeconds(30)).closed()).isEqualTo(1);
         assertThat(record.getStatus()).isEqualTo("CLOSED");
         assertThat(record.getPnlCompleteness()).isEqualTo("COMPLETE");
@@ -532,6 +540,32 @@ class ClosePositionRecoveryServiceTest {
         assertThat(oppositeProtection.getStatus()).isEqualTo("PROTECTION_SUBMITTED");
         assertThat(entry.getStatus()).isEqualTo("INACTIVE");
         assertThat(entry.getErrorMessage()).isEqualTo("POSITION_CLOSED");
+    }
+
+    @Test
+    void closureAndBudgetReleaseRequireSeparateEvidence() {
+        var closes = mock(ClosePositionRecordRepository.class);
+        var pending = new PendingOrderService(120);
+        var budget = new AutoTradeBudgetService(new AgentProperties()) {
+            @Override public BudgetReservation release(UUID id, String reason) {
+                return reservation(id).orElseThrow();
+            }
+        };
+        var order = autoOrder(pending, budget);
+        order.markCloseSubmitted("close-1", "MAX_HOLD_TIMEOUT_CLOSE_SUBMITTED");
+        var close = closeRecord(order);
+        var events = mock(com.example.quant.agent.event.TradeEventService.class);
+        when(closes.findByUserNameAndStatus("local-admin", "CLOSE_SUBMITTED")).thenReturn(List.of(close));
+        when(closes.save(any(ClosePositionRecordEntity.class))).thenAnswer(call -> call.getArgument(0));
+        var recovery = new ClosePositionRecoveryService(closes, mock(TradeOrderRepository.class), pending, budget,
+                new FixedPositionSnapshotService(List.of()), new CapturingOkxGateway(), null, events);
+        assertThat(recovery.runOnce(Instant.parse("2026-06-18T00:10:00Z")).closed()).isOne();
+        assertThat(order.status()).isEqualTo(OrderStatus.CLOSED);
+        assertThat(budget.usedBudget()).isPositive();
+        verify(events).record(org.mockito.ArgumentMatchers.argThat(
+                event -> "BUDGET_RELEASE_UNCONFIRMED".equals(event.reasonCode())));
+        verify(events, never()).record(org.mockito.ArgumentMatchers.argThat(
+                event -> event.eventType() == com.example.quant.agent.event.TradeEventType.BUDGET_RELEASED));
     }
 
     @Test
@@ -856,8 +890,9 @@ class ClosePositionRecoveryServiceTest {
 
         @Override
         public JsonNode queryOrder(Map<String, String> payload) {
-            var result = new ObjectMapper().createObjectNode();
-            result.putArray("data").addObject().put("state", "filled");
+            var result = new ObjectMapper().createObjectNode().put("code","0");
+            result.putArray("data").addObject().put("state", "filled").put("ordId","entry").put("instId",payload.get("instId"))
+                    .put("clOrdId",payload.get("clOrdId")).put("accFillSz","1").put("avgPx","100");
             return result;
         }
 

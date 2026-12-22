@@ -7,7 +7,6 @@ import com.example.quant.account.PositionSnapshotService;
 import com.example.quant.account.dto.AccountSummary;
 import com.example.quant.account.dto.PositionSummary;
 import com.example.quant.agent.gate.ContractTradeGate;
-import com.example.quant.agent.selection.AiContractSelectionService;
 import com.example.quant.agent.selection.ContractSelectionDecision;
 import com.example.quant.config.AgentProperties;
 import com.example.quant.config.TradingProperties;
@@ -46,8 +45,6 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.mockito.Mockito;
-import org.mockito.ArgumentCaptor;
 
 class AutoTradeServiceTest {
 
@@ -63,35 +60,26 @@ class AutoTradeServiceTest {
     }
 
     @Test
-    void preservesScannerCandidateOrderWhenPassingEligibleCandidatesToAi() {
+    void preservesScannerSnapshotOrderForActualProgramAttempts() {
         AgentProperties properties = new AgentProperties();
         properties.score().setMinTrendScore(0);
         properties.score().setMinVolumeScore(0);
         properties.score().setMinLiquidityScore(0);
         SystemControlService controls = new SystemControlService(tradingProperties());
         controls.enableAutoTrade(BigDecimal.valueOf(20));
+        var plans = new WatchSelectedTradePlanService();
         AutoTradeService service = new AutoTradeService(
                 properties, controls, new FakeTradeOrderRecordService(false), new FakeAutoTradeRecordService(),
-                new CandidateTradePlanService(), new PendingOrderService(120), new CapturingOrderConfirmService(),
+                plans, new PendingOrderService(120), new CapturingOrderConfirmService(),
                 new FixedAccountSnapshotService(BigDecimal.valueOf(1000)), new FixedPositionSnapshotService(List.of()));
-        AiContractSelectionService selector = Mockito.mock(AiContractSelectionService.class);
         ContractCandidate v2FirstButLowerV1 = candidate("ETH-USDT-SWAP", 70);
         ContractCandidate v2SecondButHigherV1 = candidate("BTC-USDT-SWAP", 95);
         Map<String, V2SelectionScoreResult> v2Scores = Map.of(
                 v2FirstButLowerV1.instId(), selectionScore("92"),
                 v2SecondButHigherV1.instId(), selectionScore("71"));
-        Mockito.when(selector.select(Mockito.anyList(), Mockito.eq(v2Scores)))
-                .thenReturn(new ContractSelectionDecision(
-                        ContractSelectionDecision.DecisionSource.RULE_FALLBACK,
-                        ContractSelectionDecision.SelectionAction.WAIT,
-                        "", null, "WAIT", BigDecimal.ZERO, List.of(), List.of(), List.of(), "test-only"));
-        service.configureAiContractSelection(selector);
         service.evaluateAndExecute(List.of(v2SecondButHigherV1, v2FirstButLowerV1), Map.of(), v2Scores);
 
-        @SuppressWarnings("unchecked")
-        ArgumentCaptor<List<ContractCandidate>> pool = ArgumentCaptor.forClass(List.class);
-        Mockito.verify(selector).select(pool.capture(), Mockito.eq(v2Scores));
-        assertThat(pool.getValue()).extracting(ContractCandidate::instId)
+        assertThat(plans.attempts)
                 .containsExactly("ETH-USDT-SWAP", "BTC-USDT-SWAP");
     }
 
@@ -112,29 +100,22 @@ class AutoTradeServiceTest {
         AutoTradeService service = new AutoTradeService(properties, controls, new FakeTradeOrderRecordService(false), records,
                 plans, new PendingOrderService(120), confirm, new FixedAccountSnapshotService(BigDecimal.valueOf(1000)),
                 new FixedPositionSnapshotService(List.of()));
-        AiContractSelectionService selector = Mockito.mock(AiContractSelectionService.class);
-        ContractSelectionDecision selection = new ContractSelectionDecision(
-                ContractSelectionDecision.DecisionSource.AI_PRIMARY, ContractSelectionDecision.SelectionAction.TRADE,
-                "HYPE-USDT-SWAP", DirectionBias.BULLISH, "MARKET",
-                new BigDecimal("0.90"), List.of(
-                new ContractSelectionDecision.RankedCandidate("HYPE-USDT-SWAP", 1, DirectionBias.BULLISH, "MARKET", new BigDecimal("0.90"),
-                        List.of("HYPE三周期上涨", "RSI 65.41", "OI +3.17%"), List.of("HYPE波动风险")),
-                new ContractSelectionDecision.RankedCandidate("BTC-USDT-SWAP", 2, DirectionBias.BEARISH, "MARKET", new BigDecimal("0.82"),
-                        List.of("BTC下行"), List.of("BTC超卖"))), List.of("全局理由"), List.of("全局风险"), "");
-        Mockito.when(selector.select(Mockito.anyList())).thenReturn(selection);
-        service.configureAiContractSelection(selector);
 
         AutoTradeService.AutoTradeResult result = service.evaluateAndExecute(
                 List.of(candidateWithAction("HYPE-USDT-SWAP", 95, "WATCH_ONLY"),
-                        candidate("BTC-USDT-SWAP", 90, RiskLevel.LOW, DirectionBias.BEARISH, DirectionBias.BEARISH)), Map.of());
+                        bearishCandidate("BTC-USDT-SWAP")), Map.of());
 
         assertThat(plans.capturedPlan.instId()).isEqualTo("BTC-USDT-SWAP");
         assertThat(plans.capturedPlan.reasonList()).containsExactly("BTC下行");
         assertThat(plans.capturedPlan.riskList()).containsExactly("BTC超卖");
+        assertThat(plans.capturedPlan.action()).isEqualTo(TradePlanType.OPEN_SHORT);
+        assertThat(result.status()).isEqualTo("EXECUTED");
+        assertThat(records.selection).isNull();
+        assertThat(records.candidate.instId()).isEqualTo("BTC-USDT-SWAP");
     }
 
     @Test
-    void selectedAiWaitSkipsTheRoundWithoutQueuingOrSubmitting() {
+    void programWaitSkipsTheRoundWithoutQueuingOrSubmitting() {
         AgentProperties properties = new AgentProperties();
         SystemControlService controls = new SystemControlService(tradingProperties());
         controls.enableAutoTrade(BigDecimal.valueOf(20));
@@ -147,26 +128,20 @@ class AutoTradeServiceTest {
                 new FixedAccountSnapshotService(BigDecimal.valueOf(1000)), new FixedPositionSnapshotService(List.of()));
         ContractCandidate candidate = candidateWithClosedCandle("ETH-USDT-SWAP", Instant.parse("2026-08-12T08:00:00Z"),
                 "WAIT_PULLBACK", "100");
-        ContractSelectionDecision wait = selectedDecision(
-                ContractSelectionDecision.DecisionSource.AI_WAIT, candidate.instId(), DirectionBias.BULLISH,
-                "WAIT_PULLBACK");
-        AiContractSelectionService selector = Mockito.mock(AiContractSelectionService.class);
-        Mockito.when(selector.select(Mockito.anyList())).thenReturn(wait);
-        service.configureAiContractSelection(selector);
 
         AutoTradeService.AutoTradeResult result = service.evaluateAndExecute(
                 List.of(candidate), Map.of(candidate.instId(), "qd-current"));
 
         assertThat(result.status()).isEqualTo("SKIPPED");
-        assertThat(result.message()).isEqualTo("AI_WAIT_SKIPPED");
+        assertThat(result.message()).contains("entry_timing_WAIT_PULLBACK");
         assertThat(records.candidate).isEqualTo(candidate);
-        assertThat(records.selection).isEqualTo(wait);
+        assertThat(records.selection).isNull();
         assertThat(pendingOrders.capturedClientOrderId).isNull();
         assertThat(confirmService.confirmCount).isZero();
     }
 
     @Test
-    void currentAiTradeUsesTheCurrentDecisionClientOrderIdInTheSameRound() {
+    void programTradeUsesTheCurrentDecisionClientOrderIdInTheSameRound() {
         AgentProperties properties = new AgentProperties();
         SystemControlService controls = new SystemControlService(tradingProperties());
         controls.enableAutoTrade(BigDecimal.valueOf(20));
@@ -178,22 +153,18 @@ class AutoTradeServiceTest {
                 new FixedAccountSnapshotService(BigDecimal.valueOf(1000)), new FixedPositionSnapshotService(List.of()));
         ContractCandidate candidate = candidateWithClosedCandle("ETH-USDT-SWAP", Instant.parse("2026-08-12T08:05:00Z"),
                 "READY", "99.8");
-        AiContractSelectionService selector = Mockito.mock(AiContractSelectionService.class);
-        Mockito.when(selector.select(List.of(candidate))).thenReturn(selectedDecision(
-                ContractSelectionDecision.DecisionSource.AI_PRIMARY, candidate.instId(), DirectionBias.BULLISH,
-                "MARKET"));
-        service.configureAiContractSelection(selector);
 
         AutoTradeService.AutoTradeResult result = service.evaluateAndExecute(
                 List.of(candidate), Map.of(candidate.instId(), "qd-current"));
 
         assertThat(result.status()).isEqualTo("EXECUTED");
         assertThat(pendingOrders.capturedClientOrderId).isEqualTo("qd-current");
+        assertThat(pendingOrders.capturedPlan.entryPrice()).isEqualByComparingTo("99.8");
         assertThat(confirmService.confirmCount).isEqualTo(1);
     }
 
     @Test
-    void executesAiSelectedCandidateInsteadOfRuleFirstCandidate() {
+    void executesTheProgramWinnerWithoutAnyModelSelection() {
         AgentProperties properties = new AgentProperties();
         properties.autoTrade().setMinOpenPositions(1);
         properties.autoTrade().setMaxOpenPositions(1);
@@ -206,28 +177,22 @@ class AutoTradeServiceTest {
                 new CandidateTradePlanService(), new PendingOrderService(120), confirmService,
                 new FixedAccountSnapshotService(BigDecimal.valueOf(1000)), new FixedPositionSnapshotService(List.of())
         );
-        AiContractSelectionService selector = Mockito.mock(AiContractSelectionService.class);
-        Mockito.when(selector.select(Mockito.anyList())).thenReturn(new ContractSelectionDecision(
-                ContractSelectionDecision.DecisionSource.AI_PRIMARY,
-                ContractSelectionDecision.SelectionAction.TRADE,
-                "ETH-USDT-SWAP", DirectionBias.BEARISH, "MARKET", new BigDecimal("0.8"),
-                List.of(new ContractSelectionDecision.RankedCandidate(
-                        "ETH-USDT-SWAP", 1, DirectionBias.BEARISH, "MARKET", new BigDecimal("0.8"))),
-                List.of(), List.of(), ""));
-        service.configureAiContractSelection(selector);
 
         AutoTradeService.AutoTradeResult result = service.evaluateAndExecute(List.of(
                 candidate("BTC-USDT-SWAP", 95), candidate("ETH-USDT-SWAP", 85)));
 
         assertThat(result.status()).isEqualTo("EXECUTED");
-        assertThat(result.instId()).isEqualTo("ETH-USDT-SWAP");
+        assertThat(result.instId()).isEqualTo("BTC-USDT-SWAP");
         assertThat(confirmService.confirmCount).isEqualTo(1);
-        assertThat(recordService.selection.source())
-                .isEqualTo(ContractSelectionDecision.DecisionSource.AI_PRIMARY);
+        assertThat(recordService.selection).isNull();
+        assertThat(recordService.candidate.instId()).isEqualTo("BTC-USDT-SWAP");
+        assertThat(AutoTradeService.class.getDeclaredFields()).noneMatch(field ->
+                field.getType().getPackageName().equals("com.example.quant.agent.selection")
+                        || field.getType().getPackageName().equals("com.example.quant.ai"));
     }
 
     @Test
-    void recordsAiSelectedCandidateAndWaitReasonWhenPlanDoesNotEnter() {
+    void recordsProgramWinnerAndWaitReasonWhenPlanDoesNotEnter() {
         AgentProperties properties = new AgentProperties();
         properties.autoTrade().setMinOpenPositions(1);
         properties.autoTrade().setMaxOpenPositions(1);
@@ -240,22 +205,14 @@ class AutoTradeServiceTest {
                 new CapturingOrderConfirmService(), new FixedAccountSnapshotService(BigDecimal.valueOf(1000)),
                 new FixedPositionSnapshotService(List.of())
         );
-        AiContractSelectionService selector = Mockito.mock(AiContractSelectionService.class);
-        Mockito.when(selector.select(Mockito.anyList())).thenReturn(new ContractSelectionDecision(
-                ContractSelectionDecision.DecisionSource.AI_PRIMARY,
-                ContractSelectionDecision.SelectionAction.TRADE,
-                "ETH-USDT-SWAP", DirectionBias.BEARISH, "WAIT_RETEST", new BigDecimal("0.8"),
-                List.of(new ContractSelectionDecision.RankedCandidate(
-                        "ETH-USDT-SWAP", 1, DirectionBias.BEARISH, "WAIT_RETEST", new BigDecimal("0.8"))),
-                List.of("等待回踩确认"), List.of(), ""));
-        service.configureAiContractSelection(selector);
 
         AutoTradeService.AutoTradeResult result = service.evaluateAndExecute(List.of(
                 candidate("BTC-USDT-SWAP", 95), candidate("ETH-USDT-SWAP", 79)));
 
         assertThat(result.status()).isEqualTo("SKIPPED");
-        assertThat(result.message()).startsWith("no_order_submitted:");
-        assertThat(recordService.candidate.instId()).isEqualTo("ETH-USDT-SWAP");
+        assertThat(result.message()).startsWith("no_candidate_passed_auto_gate:").contains("PLAN_NOT_EXECUTABLE");
+        assertThat(recordService.candidate.instId()).isEqualTo("BTC-USDT-SWAP");
+        assertThat(recordService.selection).isNull();
     }
 
     @Test
@@ -273,18 +230,6 @@ class AutoTradeServiceTest {
                 new FirstExecutableThenWatchTradePlanService(), new PendingOrderService(120), confirmService,
                 new FixedAccountSnapshotService(BigDecimal.valueOf(1000)), new FixedPositionSnapshotService(List.of())
         );
-        AiContractSelectionService selector = Mockito.mock(AiContractSelectionService.class);
-        Mockito.when(selector.select(Mockito.anyList())).thenReturn(new ContractSelectionDecision(
-                ContractSelectionDecision.DecisionSource.AI_PRIMARY,
-                ContractSelectionDecision.SelectionAction.TRADE,
-                "BTC-USDT-SWAP", DirectionBias.BULLISH, "MARKET", new BigDecimal("0.8"),
-                List.of(
-                        new ContractSelectionDecision.RankedCandidate(
-                                "BTC-USDT-SWAP", 1, DirectionBias.BULLISH, "MARKET", new BigDecimal("0.8")),
-                        new ContractSelectionDecision.RankedCandidate(
-                                "ETH-USDT-SWAP", 2, DirectionBias.BULLISH, "MARKET", new BigDecimal("0.75"))
-                ), List.of(), List.of(), ""));
-        service.configureAiContractSelection(selector);
 
         AutoTradeService.AutoTradeResult result = service.evaluateAndExecute(List.of(
                 candidate("BTC-USDT-SWAP", 90), candidate("ETH-USDT-SWAP", 89)));
@@ -292,6 +237,36 @@ class AutoTradeServiceTest {
         assertThat(result.status()).isEqualTo("REJECTED");
         assertThat(result.message()).contains("LOSS_COOLDOWN_ACTIVE");
         assertThat(confirmService.confirmCount).isEqualTo(1);
+    }
+
+    @Test
+    void rejectedEntryDoesNotReportAnUnconfirmedBudgetRelease() {
+        var properties = new AgentProperties();
+        var controls = new SystemControlService(tradingProperties());
+        controls.enableAutoTrade(BigDecimal.valueOf(20));
+        var pending = new PendingOrderService(120);
+        var budget = new com.example.quant.agent.budget.AutoTradeBudgetService(properties) {
+            @Override public com.example.quant.agent.budget.BudgetReservation release(UUID id, String reason) {
+                return reservation(id).orElseThrow();
+            }
+        };
+        var confirm = new CapturingOrderConfirmService() {
+            @Override public OrderExecutionResult confirmAuto(UUID id, BigDecimal margin) {
+                pending.get(id).markRejected("LOSS_COOLDOWN_ACTIVE");
+                return OrderExecutionResult.rejected("LOSS_COOLDOWN_ACTIVE");
+            }
+        };
+        var events = org.mockito.Mockito.mock(com.example.quant.agent.event.TradeEventService.class);
+        var service = new AutoTradeService(properties, controls, new FakeTradeOrderRecordService(false),
+                new FakeAutoTradeRecordService(), new CandidateTradePlanService(), pending, confirm,
+                new FixedAccountSnapshotService(BigDecimal.valueOf(1000)), new FixedPositionSnapshotService(List.of()),
+                budget, null, events);
+        assertThat(service.evaluateAndExecute(List.of(candidate("BTC-USDT-SWAP", 95))).status()).isEqualTo("REJECTED");
+        assertThat(budget.reservedBudget()).isPositive();
+        org.mockito.Mockito.verify(events).record(org.mockito.ArgumentMatchers.argThat(
+                event -> "BUDGET_RELEASE_UNCONFIRMED".equals(event.reasonCode())));
+        org.mockito.Mockito.verify(events, org.mockito.Mockito.never()).record(org.mockito.ArgumentMatchers.argThat(
+                event -> event.eventType() == com.example.quant.agent.event.TradeEventType.BUDGET_RELEASED));
     }
 
     @Test
@@ -376,6 +351,37 @@ class AutoTradeServiceTest {
 
         assertThat(result.status()).isEqualTo("EXECUTED");
         assertThat(confirmService.capturedMargin).isEqualByComparingTo("13761.4678899");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"symbol", "side", "action", "entry", "stop", "target", "expired"})
+    void refusesAPlanThatNoLongerMatchesTheProgramCandidate(String field) {
+        TradePlan base = samplePlan();
+        TradePlan changed = new TradePlan(
+                base.id(), field.equals("symbol") ? "SOL-USDT-SWAP" : base.instId(),
+                field.equals("action") ? TradePlanType.CLOSE_LONG : base.action(), base.orderType(),
+                field.equals("side") ? DirectionBias.BEARISH : base.directionBias(), base.confidence(),
+                field.equals("entry") ? new BigDecimal("99.8") : base.entryPrice(),
+                field.equals("stop") ? new BigDecimal("94") : base.stopLossPrice(),
+                field.equals("target") ? new BigDecimal("100.01") : base.takeProfitPrice(),
+                base.suggestedLeverage(), base.suggestedSize(), base.suggestedMargin(), base.maxLossAmount(),
+                base.riskRewardRatio(), base.signalScore(), base.fundingRate(), base.volatility(), base.volume24h(),
+                base.tdMode(), base.reasonList(), base.riskList(), base.invalidCondition(), base.needUserConfirm(),
+                field.equals("expired") ? Instant.EPOCH : base.expireTime());
+        var controls = new SystemControlService(tradingProperties());
+        controls.enableAutoTrade(BigDecimal.valueOf(50));
+        var confirm = new CapturingOrderConfirmService();
+        var orders = new PendingOrderService(120);
+        var service = new AutoTradeService(new AgentProperties(), controls, new FakeTradeOrderRecordService(false),
+                new FakeAutoTradeRecordService(), new FixedTradePlanService(changed), orders, confirm,
+                new FixedAccountSnapshotService(new BigDecimal("1000")), new FixedPositionSnapshotService(List.of()));
+
+        var result = service.evaluateAndExecute(List.of(candidate()));
+
+        assertThat(result.status()).isEqualTo("SKIPPED");
+        assertThat(result.message()).contains("PLAN_NOT_EXECUTABLE", "PROGRAM_PLAN_MISMATCH");
+        assertThat(orders.allOrders()).isEmpty();
+        assertThat(confirm.confirmCount).isZero();
     }
 
     @Test
@@ -1018,12 +1024,23 @@ class AutoTradeServiceTest {
                 new FixedPositionSnapshotService(List.of())
         );
 
+        var journal = com.example.quant.agent.journal.JournalFixture.create();
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"journal",journal);
         AutoTradeService.AutoTradeResult result = service.evaluateAndExecute(
                 List.of(candidate("BTC-USDT-SWAP", 95), candidate("ETH-USDT-SWAP", 94)));
 
         assertThat(result.status()).isEqualTo("EXECUTED");
         assertThat(result.instId()).isEqualTo("ETH-USDT-SWAP");
         assertThat(confirmService.confirmCount).isEqualTo(2);
+        com.example.quant.auth.AuthUserContext.runAs(systemControlService.autoTradeOwnerUsername(), () -> {
+            assertThat(journal.search(null, "BTC-USDT-SWAP", "REJECTED", null, 50)).singleElement().satisfies(event -> {
+                assertThat(event.reason()).isEqualTo("CONFIRM_LIQUIDITY_REJECTED");
+                assertThat(event.facts().path("pendingId").asText()).isNotBlank();
+                assertThat(event.facts().at("/signal/symbol").asText()).isEqualTo("BTC-USDT-SWAP");
+                assertThat(event.decisionId()).isNotBlank();
+            });
+            assertThat(journal.search(null, "ETH-USDT-SWAP","PASSED",null,50)).hasSize(1);
+        });
     }
 
     @Test
@@ -1059,12 +1076,6 @@ class AutoTradeServiceTest {
                 new CandidateTradePlanService(), new PendingOrderService(120), confirmService,
                 new FixedAccountSnapshotService(BigDecimal.valueOf(1000)), new FixedPositionSnapshotService(List.of())
         );
-        AiContractSelectionService selector = Mockito.mock(AiContractSelectionService.class);
-        Mockito.when(selector.select(Mockito.anyList())).thenReturn(new ContractSelectionDecision(
-                ContractSelectionDecision.DecisionSource.RULE_FALLBACK,
-                ContractSelectionDecision.SelectionAction.TRADE,
-                null, null, null, null, List.of(), List.of(), List.of(), ""));
-        service.configureAiContractSelection(selector);
 
         AutoTradeService.AutoTradeResult result = service.evaluateAndExecute(List.of(
                 candidateWithActionAndFinalRankScore("ETH-USDT-SWAP", 71, "WAIT", BigDecimal.valueOf(60)),
@@ -1667,20 +1678,16 @@ class AutoTradeServiceTest {
         );
     }
 
-    private static ContractSelectionDecision selectedDecision(
-            ContractSelectionDecision.DecisionSource source, String instId, DirectionBias direction, String entryMode) {
-        return new ContractSelectionDecision(
-                source,
-                source == ContractSelectionDecision.DecisionSource.AI_WAIT
-                        ? ContractSelectionDecision.SelectionAction.WAIT
-                        : ContractSelectionDecision.SelectionAction.TRADE,
-                instId,
-                direction,
-                entryMode,
-                new BigDecimal("0.75"),
-                List.of(new ContractSelectionDecision.RankedCandidate(
-                        instId, 1, direction, entryMode, new BigDecimal("0.75"))),
-                List.of(), List.of(), "");
+    private static ContractCandidate bearishCandidate(String instId) {
+        var base = candidate(instId, 90, RiskLevel.LOW, DirectionBias.BEARISH, DirectionBias.BEARISH);
+        return new ContractCandidate(base.marketType(), base.instId(), base.baseCurrency(), base.quoteCurrency(),
+                base.lastPrice(), base.changePercent24h().negate(), base.changePercent5m().negate(), base.volume24h(),
+                base.volumeSpikeRatio(), base.fundingRate(), base.openInterest(), base.openInterestChange(),
+                DirectionBias.BEARISH, base.volatility(), base.score(), base.factorScore(), base.entryPrice(),
+                BigDecimal.valueOf(101), BigDecimal.valueOf(98), base.suggestedLeverage(), BigDecimal.valueOf(2),
+                base.spreadBps(), base.bidDepthUsdt(), base.askDepthUsdt(), base.estimatedSlippageBps(),
+                base.btcTrend(), base.ethTrend(), base.marketRiskLevel(), List.of(base.baseCurrency() + "下行"),
+                List.of(base.baseCurrency() + "超卖"), base.createdAt());
     }
 
     private static ContractCandidate candidateWithClosedCandle(String instId, Instant candle,
@@ -1812,6 +1819,10 @@ class AutoTradeServiceTest {
     }
 
     private static TradePlan samplePlan(String instId) {
+        return samplePlan(instId, BigDecimal.valueOf(100));
+    }
+
+    private static TradePlan samplePlan(String instId, BigDecimal entry) {
         return new TradePlan(
                 UUID.randomUUID(),
                 instId,
@@ -1819,7 +1830,7 @@ class AutoTradeServiceTest {
                 "LIMIT",
                 DirectionBias.BULLISH,
                 BigDecimal.valueOf(0.8),
-                BigDecimal.valueOf(100),
+                entry,
                 BigDecimal.valueOf(98),
                 BigDecimal.valueOf(105),
                 2,
@@ -1905,6 +1916,11 @@ class AutoTradeServiceTest {
         private ContractCandidate candidate;
 
         @Override
+        public void record(AutoTradeService.AutoTradeResult result, int candidateCount, ContractCandidate candidate) {
+            this.candidate = candidate;
+        }
+
+        @Override
         public void record(AutoTradeService.AutoTradeResult result, int candidateCount,
                            ContractCandidate candidate, ContractSelectionDecision selection) {
             this.selection = selection;
@@ -1968,36 +1984,34 @@ class AutoTradeServiceTest {
 
         @Override
         public TradePlan createContractPlan(ContractCandidate candidate) {
-            return samplePlan(candidate.instId());
+            return samplePlan(candidate.instId(), candidate.entryPrice());
         }
 
-        @Override
-        public TradePlan createSelectedContractPlan(ContractCandidate candidate, ContractSelectionDecision selection) {
-            return samplePlan(candidate.instId());
-        }
     }
 
     private static class MetadataTradePlanService extends CandidateTradePlanService {
         private TradePlan capturedPlan;
         @Override
-        public TradePlan createSelectedContractPlan(ContractCandidate candidate, ContractSelectionDecision selection) {
-            if ("HYPE-USDT-SWAP".equals(candidate.instId())) {
-                return new TradePlan(UUID.randomUUID(), candidate.instId(), TradePlanType.WATCH, "NO_ENTRY",
-                        DirectionBias.NEUTRAL, selection.confidence(), BigDecimal.ONE, BigDecimal.ONE, BigDecimal.ONE,
-                        1, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, 0, BigDecimal.ZERO,
-                        BigDecimal.ZERO, BigDecimal.ZERO, "cross", selection.reasonList(), selection.riskList(), "reject", false, Instant.now());
-            }
-            capturedPlan = new TradePlan(UUID.randomUUID(), candidate.instId(), TradePlanType.OPEN_SHORT, "MARKET",
-                    DirectionBias.BEARISH, selection.confidence(), BigDecimal.valueOf(100), BigDecimal.valueOf(101), BigDecimal.valueOf(98),
-                    1, BigDecimal.ONE, BigDecimal.TEN, BigDecimal.ONE, BigDecimal.valueOf(2), 90, BigDecimal.ZERO,
-                    BigDecimal.ZERO, BigDecimal.valueOf(1000000), "cross", selection.reasonList(), selection.riskList(), "", false, Instant.now());
+        public TradePlan createContractPlan(ContractCandidate candidate) {
+            assertThat(candidate.instId()).isNotEqualTo("HYPE-USDT-SWAP");
+            var base = samplePlan(candidate.instId());
+            assertThat(candidate.trendDirection()).isEqualTo(DirectionBias.BEARISH);
+            capturedPlan = new TradePlan(base.id(), base.instId(), TradePlanType.OPEN_SHORT, "MARKET",
+                    candidate.trendDirection(), base.confidence(), candidate.entryPrice(), candidate.stopLossPrice(),
+                    candidate.takeProfitPrice(), base.suggestedLeverage(), base.suggestedSize(), base.suggestedMargin(),
+                    base.maxLossAmount(), candidate.riskRewardRatio(), candidate.score(), base.fundingRate(), base.volatility(),
+                    base.volume24h(), base.tdMode(), candidate.candidateReasonList(),
+                    candidate.riskTagList(), base.invalidCondition(), base.needUserConfirm(), base.expireTime());
             return capturedPlan;
         }
     }
 
     private static class WatchSelectedTradePlanService extends CandidateTradePlanService {
+        private final List<String> attempts = new ArrayList<>();
+
         @Override
-        public TradePlan createSelectedContractPlan(ContractCandidate candidate, ContractSelectionDecision selection) {
+        public TradePlan createContractPlan(ContractCandidate candidate) {
+            attempts.add(candidate.instId());
             TradePlan base = samplePlan(candidate.instId());
             return new TradePlan(
                     base.id(), base.instId(), TradePlanType.WATCH, "NO_ENTRY", base.directionBias(), base.confidence(),
@@ -2010,7 +2024,7 @@ class AutoTradeServiceTest {
 
     private static class FirstExecutableThenWatchTradePlanService extends CandidateTradePlanService {
         @Override
-        public TradePlan createSelectedContractPlan(ContractCandidate candidate, ContractSelectionDecision selection) {
+        public TradePlan createContractPlan(ContractCandidate candidate) {
             if ("BTC-USDT-SWAP".equals(candidate.instId())) {
                 return samplePlan(candidate.instId());
             }
@@ -2083,6 +2097,7 @@ class AutoTradeServiceTest {
 
     private static class CapturingPendingOrderService extends PendingOrderService {
         private String capturedClientOrderId;
+        private TradePlan capturedPlan;
 
         CapturingPendingOrderService() {
             super(120);
@@ -2096,6 +2111,7 @@ class AutoTradeServiceTest {
                                                                            com.example.quant.agent.budget.BudgetAllocation allocation,
                                                                            String clientOrderId) {
             this.capturedClientOrderId = clientOrderId;
+            this.capturedPlan = plan;
             return super.createAutoPendingOrder(marketType, plan, pendingOrderId, orderMarginUsdt,
                     budgetReservationId, allocation, clientOrderId);
         }

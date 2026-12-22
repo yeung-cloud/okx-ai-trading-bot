@@ -38,6 +38,8 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class OrderConfirmService {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.quant.latency.ExecutionPulse pulse;
     private static final Logger log = LoggerFactory.getLogger(OrderConfirmService.class);
 
     /**
@@ -59,6 +61,8 @@ public class OrderConfirmService {
     private final Clock clock;
     @Autowired
     private SingleSymbolAccountLock accountLock;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.example.quant.account.JpaOkxCredentialRepository bindingVersions;
     private com.example.quant.observability.QuantObservabilityService observabilityService;
 
     @Autowired(required = false)
@@ -150,7 +154,9 @@ public class OrderConfirmService {
     }
 
     public OrderExecutionResult confirmAuto(UUID orderId, BigDecimal marginAmount) {
-        return confirm(orderId, marginAmount, null, true, false, null, null, null);
+        try (var ignored = systemControlService == null ? null : systemControlService.autoEntryPermit().activate()) {
+            return confirm(orderId, marginAmount, null, true, false, null, null, null);
+        }
     }
 
     public OrderExecutionResult confirmAgentAuto(
@@ -209,7 +215,27 @@ public class OrderConfirmService {
                                          Integer maxLeverageOverride, BigDecimal maxSingleLossPctOverride,
                                          BigDecimal maxDailyLossPctOverride) {
         PendingOrder order = pendingOrderService.get(orderId);
-        synchronized (order) {
+        try (var timing = com.example.quant.latency.ExecutionSpan.enter(pulse,
+                AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER),
+                null, order.instId(), autoFixedMargin ? "AUTO" : "MANUAL")) {
+            com.example.quant.latency.ExecutionSpan.pendingIntent(order.instId(), order.createdAt(), order.expireAt());
+            com.example.quant.latency.ExecutionSpan.evaluated();
+            long wait = System.nanoTime();
+            synchronized (order) {
+                com.example.quant.latency.ExecutionSpan.stage("lock_wait",System.nanoTime()-wait);
+                try (var fence = new com.example.quant.okxtrade.EntryObservation(pulse,order.instId(),order.expireAt(),clock);
+                     var registration = pendingOrderService.beginConfirmation(order)) {
+                    return confirmLocked(order, marginAmount,
+                            providedRiskRequest, autoFixedMargin, agentManagedAuto, maxLeverageOverride,
+                            maxSingleLossPctOverride, maxDailyLossPctOverride);
+                }
+            }
+        }
+    }
+
+    private OrderExecutionResult confirmLocked(PendingOrder order, BigDecimal marginAmount,
+            ContractRiskRequest providedRiskRequest, boolean autoFixedMargin, boolean agentManagedAuto,
+            Integer maxLeverageOverride, BigDecimal maxSingleLossPctOverride, BigDecimal maxDailyLossPctOverride) {
             Instant now = clock.instant();
             log.info("Confirm order requested id={} instId={} status={} marginAmount={}",
                     order.id(), order.instId(), order.status(), marginAmount);
@@ -236,6 +262,18 @@ public class OrderConfirmService {
                 log.warn("Confirm order rejected id={} instId={} reason=shadow_mode_no_exchange_write",
                         order.id(), order.instId());
                 return OrderExecutionResult.rejected(reason);
+            }
+            String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
+            java.util.List<Long> expectedBindings;
+            try {
+                expectedBindings = bindingVersions == null ? java.util.List.of()
+                        : java.util.List.copyOf(bindingVersions.activeBindingIds(owner));
+                if (expectedBindings.size() > 1) throw new IllegalStateException("MULTIPLE_BINDINGS");
+                if (!com.example.quant.agent.platform.AgentEntryGuard.matchesBinding(owner,expectedBindings))
+                    throw new IllegalStateException("ENTRY_BINDING_CHANGED");
+            } catch (RuntimeException unavailable) {
+                rejectBeforeSubmit(order,"ENTRY_BINDING_UNVERIFIED",autoFixedMargin,"ENTRY_BINDING_UNVERIFIED");
+                return OrderExecutionResult.rejected("ENTRY_BINDING_UNVERIFIED");
             }
             if (!order.transitionFromAny(OrderStatus.CONFIRMING, OrderStatus.PENDING_CONFIRM, OrderStatus.BUDGET_RESERVED)) {
                 log.warn("Confirm order rejected id={} instId={} reason=confirming_or_submitted status={}",
@@ -343,7 +381,6 @@ public class OrderConfirmService {
                 releaseBudget(order, "ORDER_EXPIRED");
                 return OrderExecutionResult.rejected("待确认订单已过期");
             }
-            String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
             if (dailyRiskService != null) {
                 DailyRiskService.Decision dailyRisk;
                 try {
@@ -367,9 +404,17 @@ public class OrderConfirmService {
                     return OrderExecutionResult.rejected(dailyRisk.reason());
                 }
             }
-            order.markConfirmed(now);
-            if (!order.transition(OrderStatus.CONFIRMED, OrderStatus.SUBMITTING)) {
-                return OrderExecutionResult.rejected("订单状态已变化，等待对账");
+            try {
+                order.markConfirmed(now);
+                if (!order.transition(OrderStatus.CONFIRMED, OrderStatus.SUBMITTING)) {
+                    if (pendingOrderService.beforeSubmission(order)) releaseDailyRiskClaim(owner,order);
+                    return OrderExecutionResult.rejected("订单状态已变化，等待对账");
+                }
+            } catch (RuntimeException stateFailure) {
+                try {
+                    if (pendingOrderService.beforeSubmission(order)) releaseDailyRiskClaim(owner,order);
+                } catch (RuntimeException uncertain) { stateFailure.addSuppressed(uncertain); }
+                throw stateFailure;
             }
             log.info("Risk passed, submitting OKX order id={} instId={} side={} posSide={} ordType={} tdMode={} size={} px={}",
                     order.id(), order.instId(), order.side(), order.posSide(), order.orderType(), order.tdMode(),
@@ -377,7 +422,8 @@ public class OrderConfirmService {
             OrderExecutionResult acceptedResult = null;
             Instant orderSentTime = clock.instant();
             try {
-                OrderExecutionResult result = submitUnderAccountLock(owner, order, autoFixedMargin && !agentManagedAuto);
+                OrderExecutionResult result = submitUnderAccountLock(owner, order, autoFixedMargin && !agentManagedAuto,
+                        expectedBindings, agentManagedAuto ? marginAmount : null);
                 Instant ackTime = clock.instant();
                 if (result.submitted()) acceptedResult = result;
                 if (result.submitted()) {
@@ -390,8 +436,9 @@ public class OrderConfirmService {
                     }
                     if (observabilityService != null) {
                         String currentScanId = org.slf4j.MDC.get("coverageScanId");
-                        BigDecimal fillPx = result.filled() ? order.price() : null;
-                        Instant fillAt = result.filled() ? ackTime : null;
+                        // A submission acknowledgement does not contain the executed price or execution time.
+                        BigDecimal fillPx = null;
+                        Instant fillAt = null;
                         observabilityService.recordOrderSubmission(
                                 order.id().toString(),
                                 currentScanId,
@@ -400,7 +447,7 @@ public class OrderConfirmService {
                                 order.instId(),
                                 order.posSide() != null && !order.posSide().isBlank() ? order.posSide() : order.side(),
                                 agentManagedAuto ? "AGENT_PLATFORM" : (autoFixedMargin ? "AUTO_TRADE_V1" : "MANUAL"),
-                                "v1",
+                                com.example.quant.agent.journal.DecisionJournal.VERSION,
                                 order.createdAt(),
                                 order.price(),
                                 orderSentTime,
@@ -444,17 +491,40 @@ public class OrderConfirmService {
                 // Do not release the reservation or risk claim after an uncertain send.
                 throw new OrderSubmitStatusUnknownException(ex.getMessage(), ex);
             }
-        }
     }
 
-    private OrderExecutionResult submitUnderAccountLock(String owner, PendingOrder order, boolean runtimeSwitchRequired) {
+    private OrderExecutionResult submitUnderAccountLock(String owner, PendingOrder order, boolean runtimeSwitchRequired,
+                                                       java.util.List<Long> expectedBindings, BigDecimal reservedAgentMargin) {
         if (accountLock == null) return okxTradeAdapter.placeOrder(order);
         var entered = new java.util.concurrent.atomic.AtomicBoolean();
         OrderExecutionResult result;
         try {
             result = accountLock.run(owner, () -> {
-                if (runtimeSwitchRequired && systemControlService != null && !systemControlService.autoTradeEnabled())
-                    throw new OrderNotSubmittedException("AUTO_TRADE_STOPPED", null);
+                // Binding changes acquire the same per-account lock. Revalidate after waiting, before
+                // changing leverage, and keep the original binding for the entire final decision.
+                if (!owner.equals(AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER))
+                        || bindingVersions != null && !expectedBindings.equals(bindingVersions.activeBindingIds(owner)))
+                    throw new OrderNotSubmittedException("ENTRY_BINDING_CHANGED", null);
+                if (runtimeSwitchRequired && systemControlService != null) {
+                    if (!systemControlService.autoTradeEnabled())
+                        throw new OrderNotSubmittedException("AUTO_TRADE_STOPPED", null);
+                    try { SystemControlService.requireCurrentAutoEntry(); }
+                    catch (RuntimeException changed) {
+                        throw new OrderNotSubmittedException("AUTO_TRADE_AUTHORIZATION_CHANGED", changed);
+                    }
+                }
+                if (reservedAgentMargin!=null) {
+                    Long agent = com.example.quant.agent.platform.AgentEntryGuard.currentAgentId();
+                    if (agent==null || budgetService==null || !budgetService.matchesReserved(order.budgetReservationId(),
+                            order.id(),agent,order.instId(),reservedAgentMargin))
+                        throw new OrderNotSubmittedException("ENTRY_RESERVATION_CHANGED",null);
+                } else if (runtimeSwitchRequired && order.budgetReservationId()!=null
+                        && (budgetService==null || !budgetService.isReserved(order.budgetReservationId(),order.id()))) {
+                    throw new OrderNotSubmittedException("ENTRY_RESERVATION_CHANGED",null);
+                }
+                pendingOrderService.requireCurrentSubmission(order);
+                com.example.quant.okxtrade.EntryObservation.requireCurrent(order.instId());
+                if (order.isExpired(clock.instant())) throw new OrderNotSubmittedException("ENTRY_SIGNAL_EXPIRED", null);
                 entered.set(true);
                 return okxTradeAdapter.placeOrder(order);
             });

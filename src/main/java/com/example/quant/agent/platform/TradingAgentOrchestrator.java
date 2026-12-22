@@ -1,4 +1,7 @@
 package com.example.quant.agent.platform;
+import com.example.quant.agent.journal.DecisionTrace;
+import com.example.quant.agent.journal.DecisionJournal;
+
 
 import com.example.quant.account.OkxCredentialStore;
 import com.example.quant.account.PositionSnapshotService;
@@ -6,8 +9,9 @@ import com.example.quant.account.dto.PositionSummary;
 import com.example.quant.agent.budget.AutoTradeBudgetService;
 import com.example.quant.agent.budget.BudgetReservation;
 import com.example.quant.agent.execution.AutoTradeRecordService;
-import com.example.quant.ai.AiAnalysisService;
-import com.example.quant.ai.UserLlmProfileService;
+import com.example.quant.agent.gate.ContractTradeGate;
+import com.example.quant.config.AgentProperties;
+import com.example.quant.crypto.selection.V2SelectionScoreCalculator;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.config.TradingProperties;
 import com.example.quant.crypto.ContractAnalysisService;
@@ -25,7 +29,6 @@ import com.example.quant.order.PendingOrderService;
 import com.example.quant.system.SystemControlService;
 import com.example.quant.tradeplan.TradePlan;
 import com.example.quant.tradeplan.TradePlanService;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -33,17 +36,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,15 +53,15 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class TradingAgentOrchestrator {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.quant.latency.ExecutionPulse pulse;
+    @org.springframework.beans.factory.annotation.Autowired private DecisionJournal journal;
     private static final Logger log = LoggerFactory.getLogger(TradingAgentOrchestrator.class);
-    private static final int TOP_LLM_CANDIDATES = 3;
-    private static final int MAX_READ_ONLY_TOOL_STEPS = 2;
 
     private final TradingAgentRepository agentRepository;
     private final AgentRunRepository runRepository;
     private final TradingAgentService agentService;
-    private final UserLlmProfileService llmProfileService;
-    private final AiAnalysisService aiAnalysisService;
+    private final AgentProperties agentProperties;
     private final OkxCredentialStore okxCredentialStore;
     private final ContractAnalysisService contractAnalysisService;
     private final TradePlanService tradePlanService;
@@ -68,7 +70,6 @@ public class TradingAgentOrchestrator {
     private OrderConfirmService orderConfirmService;
     private TradingProperties tradingProperties;
     private SystemControlService systemControlService;
-    private AgentMemoryService memoryService;
     private AutoTradeRecordService autoTradeRecordService;
     private PositionSnapshotService positionSnapshotService;
     private OkxCurrentOrderService okxCurrentOrderService;
@@ -78,6 +79,7 @@ public class TradingAgentOrchestrator {
             OrderStatus.PENDING_CONFIRM,
             OrderStatus.BUDGET_RESERVED,
             OrderStatus.CONFIRMING,
+            OrderStatus.CONFIRMED,
             OrderStatus.SUBMITTING,
             OrderStatus.UNKNOWN_SUBMIT_STATUS,
             OrderStatus.SUBMITTED,
@@ -87,11 +89,15 @@ public class TradingAgentOrchestrator {
             OrderStatus.SIDEWAYS_TIMEOUT_TP_ADJUSTED
     );
 
-    private static final ExecutorService AGENT_DISPATCH_POOL = Executors.newFixedThreadPool(6, runnable -> {
-        Thread thread = new Thread(runnable, "agent-dispatch-worker");
-        thread.setDaemon(true);
-        return thread;
-    });
+    @org.springframework.beans.factory.annotation.Autowired
+    private SingleSymbolAccountLock entryLock;
+
+    private final MultiAgentDispatch decisions = new MultiAgentDispatch(6,256);
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.quant.account.JpaOkxCredentialRepository bindingVersions;
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() { decisions.close(); }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void configureAutoExecution(
@@ -102,11 +108,6 @@ public class TradingAgentOrchestrator {
         this.orderConfirmService = orderConfirmService;
         this.tradingProperties = tradingProperties;
         this.systemControlService = systemControlService;
-    }
-
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    void configureMemoryService(AgentMemoryService memoryService) {
-        this.memoryService = memoryService;
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -129,8 +130,7 @@ public class TradingAgentOrchestrator {
             TradingAgentRepository agentRepository,
             AgentRunRepository runRepository,
             TradingAgentService agentService,
-            UserLlmProfileService llmProfileService,
-            AiAnalysisService aiAnalysisService,
+            AgentProperties agentProperties,
             OkxCredentialStore okxCredentialStore,
             ContractAnalysisService contractAnalysisService,
             TradePlanService tradePlanService,
@@ -140,8 +140,7 @@ public class TradingAgentOrchestrator {
         this.agentRepository = agentRepository;
         this.runRepository = runRepository;
         this.agentService = agentService;
-        this.llmProfileService = llmProfileService;
-        this.aiAnalysisService = aiAnalysisService;
+        this.agentProperties = agentProperties;
         this.okxCredentialStore = okxCredentialStore;
         this.contractAnalysisService = contractAnalysisService;
         this.tradePlanService = tradePlanService;
@@ -154,6 +153,15 @@ public class TradingAgentOrchestrator {
             List<ContractCandidate> candidates,
             Map<String, V2SelectionScoreResult> v2Scores
     ) {
+        return dispatch(scanId,candidates,v2Scores,true);
+    }
+
+    public int scheduleScan(String scanId,List<ContractCandidate> candidates,Map<String,V2SelectionScoreResult> scores) {
+        return dispatch(scanId,candidates,scores,false);
+    }
+
+    private int dispatch(String scanId,List<ContractCandidate> candidates,Map<String,V2SelectionScoreResult> v2Scores,
+                         boolean await) {
         List<TradingAgentEntity> runningAgents = agentRepository.findByStatusOrderByUpdatedAtAsc(TradingAgentStatus.RUNNING)
                 .stream()
                 // P3: 单币模式 Agent 由快层事件驱动，不再参与全量候选筛选
@@ -171,37 +179,72 @@ public class TradingAgentOrchestrator {
         }
         List<ContractCandidate> safeCandidates = candidates == null ? List.of() : List.copyOf(candidates);
         Map<String, V2SelectionScoreResult> safeV2Scores = v2Scores == null ? Map.of() : Map.copyOf(v2Scores);
-        Map<String, Set<String>> claimedSymbolsByUser = new ConcurrentHashMap<>();
-        AtomicInteger executed = new AtomicInteger(0);
-
-        if (dueAgents.size() == 1) {
-            TradingAgentEntity single = dueAgents.get(0);
-            Set<String> userClaimed = claimedSymbolsByUser.computeIfAbsent(single.getUserName(), k -> ConcurrentHashMap.newKeySet());
-            try {
-                executeAgentRound(single, scanId, safeCandidates, safeV2Scores, userClaimed);
-                executed.incrementAndGet();
-            } catch (Exception ex) {
-                log.warn("Agent dispatch failed agentId={} user={} scanId={} error={}",
-                        single.getId(), single.getUserName(), scanId, ex.getMessage());
+        // 同一账户按上次更新顺序领取候选，同一时间用主键打破并列。账户间可并行。
+        Map<String, List<TradingAgentEntity>> byOwner = dueAgents.stream()
+                .sorted(Comparator.comparing(TradingAgentEntity::getUpdatedAt, Comparator.nullsFirst(Comparator.naturalOrder()))
+                        .thenComparing(TradingAgentEntity::getId))
+                .collect(Collectors.groupingBy(TradingAgentEntity::getUserName, LinkedHashMap::new, Collectors.toList()));
+        decisions.observe(pulse);
+        Map<String,List<Long>> versions = new LinkedHashMap<>();
+        if (bindingVersions != null) {
+            for (var row : bindingVersions.activeBindingsFor(byOwner.keySet())) {
+                if (byOwner.containsKey(row[0]))
+                    versions.computeIfAbsent((String)row[0], key -> new ArrayList<>()).add((Long)row[1]);
             }
-            return executed.get();
         }
+        int accepted = 0;
+        var futures = new ArrayList<CompletableFuture<Integer>>();
+        for (var entry:byOwner.entrySet()) {
+            var owner = entry.getKey();
+            var group = entry.getValue().stream().map(agent -> new QueuedAgent(agent,
+                    AgentEntryGuard.capture(agent,false).queued(bindingVersions==null ? null
+                            : versions.getOrDefault(owner,List.of()),decisions))).toList();
+            long queued = System.nanoTime();
+            try {
+                var future = decisions.submit(owner,() -> dispatchOwner(group,scanId,safeCandidates,safeV2Scores,queued));
+                futures.add(future);
+                accepted += group.size();
+            } catch (RejectedExecutionException full) {
+                for (var row:group) discarded(row.agent(),scanId,"MULTI_AGENT_QUEUE_FULL");
+            }
+        }
+        return await ? futures.stream().mapToInt(CompletableFuture::join).sum() : accepted;
+    }
 
-        List<CompletableFuture<Void>> futures = dueAgents.stream()
-                .map(agent -> CompletableFuture.runAsync(() -> {
-                    Set<String> userClaimed = claimedSymbolsByUser.computeIfAbsent(
-                            agent.getUserName(), k -> ConcurrentHashMap.newKeySet());
-                    try {
-                        executeAgentRound(agent, scanId, safeCandidates, safeV2Scores, userClaimed);
-                        executed.incrementAndGet();
-                    } catch (Exception ex) {
-                        log.warn("Agent dispatch failed agentId={} user={} scanId={} error={}",
-                                agent.getId(), agent.getUserName(), scanId, ex.getMessage());
-                    }
-                }, AGENT_DISPATCH_POOL))
-                .toList();
-        CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
-        return executed.get();
+    private record QueuedAgent(TradingAgentEntity agent,AgentEntryGuard guard) {}
+
+    private int dispatchOwner(List<QueuedAgent> agents, String scanId, List<ContractCandidate> candidates,
+                              Map<String, V2SelectionScoreResult> scores,long queued) {
+        Set<String> claimed = new HashSet<>();
+        int executed = 0;
+        for (var row : agents) {
+            var agent = row.agent();
+            try {
+                if (decisions.closed() || !current(row)) {
+                    discarded(agent,scanId,"AGENT_AUTHORIZATION_CHANGED");
+                    continue;
+                }
+                executeGuarded(agent,scanId,candidates,scores,claimed,row.guard(),queued);
+                executed++;
+            } catch (Exception ex) {
+                discarded(agent,scanId,"AGENT_EXECUTION_UNAVAILABLE");
+                log.warn("Agent dispatch failed agentId={} scanId={} error={}",
+                        agent.getId(), scanId, ex.getClass().getSimpleName());
+            }
+        }
+        return executed;
+    }
+
+    private boolean current(QueuedAgent row) {
+        var token = row.guard();
+        if (token.mode()==TradingAgentRunMode.PAPER || bindingVersions==null) return true;
+        return token.binding().equals(bindingVersions.activeBindingIds(token.owner())) && token.revisionMatches(agentRepository);
+    }
+
+    private void discarded(TradingAgentEntity agent,String scanId,String reason) {
+        if (pulse != null) pulse.count("multi_agent_rejected");
+        if (journal != null) journal.observe(agent.getUserName(),null,scanId,agent.getId(),null,null,
+                "REJECTED",reason,null,Map.of("runMode",agent.getRunMode().name(),"agentRevision",agent.getRevision()));
     }
 
     private static boolean isWithinEvalCooldown(TradingAgentEntity agent, Instant now) {
@@ -217,9 +260,13 @@ public class TradingAgentOrchestrator {
     public AgentRunView runSingleAgentNow(Long agentId) {
         String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
         TradingAgentEntity agent = agentService.requireOwned(owner, agentId);
-        List<ContractCandidate> candidates = contractAnalysisService.candidates();
-        String scanId = "manual-" + UUID.randomUUID().toString().substring(0, 8);
-        AgentRunEntity run = executeAgentRound(agent, scanId, candidates == null ? List.of() : candidates, Map.of(), new HashSet<>());
+        var snapshot = contractAnalysisService.executionSnapshot();
+        String scanId = snapshot.scanId() == null ? "manual-" + UUID.randomUUID() : snapshot.scanId();
+        var guard = AgentEntryGuard.capture(agent,true).queued(
+                bindingVersions==null ? null : bindingVersions.activeBindingIds(owner),decisions);
+        long queued = System.nanoTime();
+        AgentRunEntity run = decisions.submit(owner,() -> executeGuarded(agent,scanId,snapshot.candidates(),
+                snapshot.v2Scores(),new HashSet<>(),guard,queued)).join();
         return agentService.toRunView(run);
     }
 
@@ -230,13 +277,34 @@ public class TradingAgentOrchestrator {
             Map<String, V2SelectionScoreResult> v2Scores,
             Set<String> userClaimedSymbols
     ) {
+        return executeAgentRound(agent, scanId, candidates, v2Scores, userClaimedSymbols, false);
+    }
+
+    private AgentRunEntity executeAgentRound(TradingAgentEntity agent, String scanId, List<ContractCandidate> candidates,
+            Map<String, V2SelectionScoreResult> v2Scores, Set<String> userClaimedSymbols, boolean manual) {
+        return executeGuarded(agent,scanId,candidates,v2Scores,userClaimedSymbols,
+                AgentEntryGuard.capture(agent,manual),System.nanoTime());
+    }
+
+    private AgentRunEntity executeGuarded(TradingAgentEntity agent,String scanId,List<ContractCandidate> candidates,
+            Map<String,V2SelectionScoreResult> v2Scores,Set<String> userClaimedSymbols,AgentEntryGuard guard,long queued) {
+        try (var timing = com.example.quant.latency.ExecutionSpan.enter(pulse,
+                agent.getUserName(),agent.getId(),null,"SCAN",queued);
+             var scope = DecisionTrace.begin(scanId, agent.getId())) {
+            com.example.quant.latency.ExecutionSpan.roundStarted();
+            if (agent.getRunMode()==TradingAgentRunMode.PAPER) com.example.quant.latency.ExecutionSpan.paper();
+            return executeTraced(agent, scanId, candidates, v2Scores, userClaimedSymbols, guard);
+        }
+    }
+
+    private AgentRunEntity executeTraced(TradingAgentEntity agent, String scanId, List<ContractCandidate> candidates,
+            Map<String, V2SelectionScoreResult> v2Scores, Set<String> userClaimedSymbols, AgentEntryGuard authorization) {
         long startedAt = System.nanoTime();
         List<AgentRunStep> steps = new ArrayList<>();
         int stepNo = 1;
         String decision = "SKIP";
         String selectedInstId = null;
         String selectedDirection = null;
-        String llmModel = null;
         String summaryReason = "";
         String errorCode = null;
         ContractCandidate chosenCandidate = null;
@@ -247,7 +315,8 @@ public class TradingAgentOrchestrator {
         try {
             // Step 1: Deterministic Filter + Symbol Exclusivity Lock
             long filterStart = System.nanoTime();
-            List<ContractCandidate> filtered = filterCandidates(agent, candidates, userClaimedSymbols);
+            List<ContractCandidate> filtered = filterCandidates(agent, candidates, userClaimedSymbols, v2Scores);
+            com.example.quant.latency.ExecutionSpan.stage("selection",System.nanoTime()-filterStart);
             steps.add(new AgentRunStep(
                     stepNo++,
                     "FILTER",
@@ -264,111 +333,22 @@ public class TradingAgentOrchestrator {
                 return persistRun(agent, scanId, decision, null, null, null, summaryReason, null, steps, elapsedMs(startedAt));
             }
 
-            // Step 2: Resolve User BYOK LLM Profile & Structured Decision
-            long llmStart = System.nanoTime();
-            var models = AgentLlmFailover.resolve(llmProfileService, agent.getUserName(), agent.getLlmProfileId(), agent.getId());
-            if (models.isEmpty()) {
-                decision = "BLOCKED";
-                errorCode = "LLM_PROFILE_MISSING";
-                summaryReason = "未配置个人大模型 API Key（BYOK），已拦截本轮决策";
-                steps.add(new AgentRunStep(stepNo++, "LLM_DECISION", "BLOCKED", summaryReason, elapsedMs(llmStart)));
-                return persistRun(agent, scanId, decision, null, null, null, summaryReason, errorCode, steps, elapsedMs(startedAt));
-            }
-
-            llmModel = models.modelName();
-            String memoryContext = memoryService == null
-                    ? ""
-                    : memoryService.buildMemoryContext(agent.getId(), agent.getUserName());
-            String systemPrompt = buildSystemPrompt(agent, agent.isToolCallingEnabled());
-            StringBuilder promptBuilder = new StringBuilder(buildCandidateDigestPrompt(agent, filtered, v2Scores, memoryContext));
-
-            JsonNode llmJson = models.attempt("scan", runtime ->
-                    aiAnalysisService.completeJson(runtime, systemPrompt, promptBuilder.toString()));
-            llmModel = models.modelName();
-            int toolCallsUsed = 0;
-            while (agent.isToolCallingEnabled()
-                    && toolCallsUsed < MAX_READ_ONLY_TOOL_STEPS
-                    && "TOOL_CALL".equalsIgnoreCase(llmJson.path("action").asText("").trim())) {
-                long toolStart = System.nanoTime();
-                String toolName = llmJson.path("tool").asText("").trim();
-                String targetInst = llmJson.path("instId").asText("").trim().toUpperCase();
-                String toolResult = executeReadOnlyTool(agent, filtered, toolName, targetInst);
-                toolCallsUsed++;
-                steps.add(new AgentRunStep(
-                        stepNo++,
-                        "TOOL_CALL",
-                        "PASSED",
-                        toolName + "(" + (targetInst.isEmpty() ? "-" : targetInst) + ") → " + truncate(toolResult, 260),
-                        elapsedMs(toolStart)
-                ));
-                promptBuilder.append("\n\n[只读工具返回 #").append(toolCallsUsed).append("] ")
-                        .append(toolName).append("(").append(targetInst).append("): ")
-                        .append(toolResult)
-                        .append(toolCallsUsed >= MAX_READ_ONLY_TOOL_STEPS
-                                ? "\n（已达工具调用上限，请立即给出最终 TRADE 或 SKIP JSON 决策）"
-                                : "\n请继续给出最终 TRADE 或 SKIP JSON 决策（或最多再查 1 次）。");
-                llmJson = models.attempt(targetInst, runtime ->
-                        aiAnalysisService.completeJson(runtime, systemPrompt, promptBuilder.toString()));
-                llmModel = models.modelName();
-            }
-
-            String action = llmJson.path("action").asText("SKIP").trim().toUpperCase();
-            String pickedInstId = llmJson.path("instId").asText("").trim().toUpperCase();
-            String backupInstId = llmJson.path("backupInstId").asText("").trim().toUpperCase();
-            String llmReason = llmJson.path("reason").asText("模型未提供说明").trim();
-
-            if (!"TRADE".equals(action) || pickedInstId.isEmpty()) {
-                decision = "SKIP";
-                summaryReason = "AI 本轮观望：" + truncate(llmReason, 400);
-                steps.add(new AgentRunStep(stepNo++, "LLM_DECISION", "SKIPPED",
-                        "模型 " + llmModel + " 判定 SKIP: " + truncate(llmReason, 300), elapsedMs(llmStart)));
-                return persistRun(agent, scanId, decision, null, null, llmModel, summaryReason, null, steps, elapsedMs(startedAt));
-            }
-
-            ContractCandidate chosen = filtered.stream()
-                    .filter(c -> pickedInstId.equalsIgnoreCase(c.instId()))
-                    .findFirst()
-                    .orElse(null);
+            long gateStart = System.nanoTime();
+            ContractCandidate chosen = claimFirstAvailable(filtered, userClaimedSymbols, Set.of());
             if (chosen == null) {
                 decision = "BLOCKED";
-                errorCode = "LLM_HALLUCINATED_SYMBOL";
-                summaryReason = "模型返回了不在合格候选池中的标的 " + pickedInstId + "，已被确定性护栏拦截";
-                steps.add(new AgentRunStep(stepNo++, "LLM_DECISION", "BLOCKED", summaryReason, elapsedMs(llmStart)));
-                return persistRun(agent, scanId, decision, pickedInstId, null, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+                errorCode = "SKIPPED_SYMBOL_OWNED_BY_OTHER_AGENT";
+                summaryReason = "同账户其他 Agent 已占用全部合格候选";
+                steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
+                return persistRun(agent, scanId, decision, null, null, null, summaryReason, errorCode, steps, elapsedMs(startedAt));
             }
-
-            selectedInstId = chosen.instId();
-            selectedDirection = chosen.trendDirection() == DirectionBias.BEARISH ? "SHORT" : "LONG";
             chosenCandidate = chosen;
-            recordedLeverage = agent.getMaxLeverage();
-            steps.add(new AgentRunStep(stepNo++, "LLM_DECISION", "PASSED",
-                    "模型 " + llmModel + " 选择 " + selectedInstId + " (" + selectedDirection + "): " + truncate(llmReason, 280),
-                    elapsedMs(llmStart)));
-
-            // Step 3: Deterministic Risk Gate + Same-Account Symbol Exclusivity (with backupInstId fallback)
-            long gateStart = System.nanoTime();
-            if (!userClaimedSymbols.add(selectedInstId)) {
-                ContractCandidate backupCandidate = (!backupInstId.isEmpty() && !backupInstId.equalsIgnoreCase(selectedInstId))
-                        ? filtered.stream().filter(c -> backupInstId.equalsIgnoreCase(c.instId())).findFirst().orElse(null)
-                        : null;
-                if (backupCandidate != null && userClaimedSymbols.add(backupCandidate.instId())) {
-                    String originalInstId = selectedInstId;
-                    chosen = backupCandidate;
-                    chosenCandidate = backupCandidate;
-                    selectedInstId = backupCandidate.instId();
-                    selectedDirection = backupCandidate.trendDirection() == DirectionBias.BEARISH ? "SHORT" : "LONG";
-                    steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "PASSED",
-                            "首选标的 " + originalInstId + " 已被同账户其他 Agent 占用，已自动切换至备选标的 "
-                                    + selectedInstId + " (" + selectedDirection + ")",
-                            elapsedMs(gateStart)));
-                } else {
-                    decision = "BLOCKED";
-                    errorCode = "SKIPPED_SYMBOL_OWNED_BY_OTHER_AGENT";
-                    summaryReason = "同账户已有其他 Agent 占用 " + selectedInstId + "，触发币种排他锁跳过";
-                    steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
-                    return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
-                }
-            }
+            selectedInstId = chosen.instId();
+            DecisionTrace.candidate(chosen);
+            selectedDirection = chosen.trendDirection() == DirectionBias.BEARISH ? "SHORT" : "LONG";
+            steps.add(new AgentRunStep(stepNo++, "RULE_DECISION", "PASSED",
+                    "按扫描快照排序选择 " + selectedInstId + " (" + selectedDirection + ")，评分 " + chosen.score(),
+                    elapsedMs(gateStart)));
 
             if (agent.getRunMode() != TradingAgentRunMode.PAPER
                     && okxCredentialStore.findActive(agent.getUserName()).isEmpty()) {
@@ -376,11 +356,19 @@ public class TradingAgentOrchestrator {
                 errorCode = "OKX_CREDENTIAL_UNBOUND";
                 summaryReason = "未绑定个人 OKX 密钥，无法进入 " + agent.getRunMode() + " 执行";
                 steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
-                return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+                return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, null, summaryReason, errorCode, steps, elapsedMs(startedAt));
             }
 
             // P0: 非 PAPER 模式跨轮持仓/挂单同币种去重 + maxOpenPositions 硬校验
             if (agent.getRunMode() != TradingAgentRunMode.PAPER) {
+                if (positionSnapshotService == null || okxCurrentOrderService == null || pendingOrderService == null
+                        || (agent.getRunMode() == TradingAgentRunMode.AUTO && budgetService == null)) {
+                    errorCode = "POSITION_ORDER_OR_BUDGET_GUARD_UNAVAILABLE";
+                    summaryReason = "持仓、挂单或预算检查不可用，拒绝开仓";
+                    steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
+                    return persistRun(agent, scanId, "BLOCKED", selectedInstId, selectedDirection, null,
+                            summaryReason, errorCode, steps, elapsedMs(startedAt));
+                }
                 Set<String> heldOrPendingSymbols;
                 try {
                     heldOrPendingSymbols = collectHeldOrPendingSymbols(agent.getUserName());
@@ -389,7 +377,7 @@ public class TradingAgentOrchestrator {
                     errorCode = "POSITION_OR_ORDER_SNAPSHOT_UNAVAILABLE";
                     summaryReason = "下单前查询持仓/挂单失败，已拒绝开仓：" + truncate(ex.getMessage(), 200);
                     steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
-                    return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+                    return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, null, summaryReason, errorCode, steps, elapsedMs(startedAt));
                 }
 
                 int maxOpen = Math.max(1, agent.getMaxOpenPositions());
@@ -399,20 +387,19 @@ public class TradingAgentOrchestrator {
                     summaryReason = "当前活跃持仓/挂单数 (" + heldOrPendingSymbols.size()
                             + ") 已达该 Agent 上限 (" + maxOpen + ")，禁止继续开仓";
                     steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
-                    return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+                    return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, null, summaryReason, errorCode, steps, elapsedMs(startedAt));
                 }
 
-                if (heldOrPendingSymbols.contains(selectedInstId.toUpperCase())) {
-                    ContractCandidate backupCandidate = (!backupInstId.isEmpty() && !backupInstId.equalsIgnoreCase(selectedInstId))
-                            ? filtered.stream().filter(c -> backupInstId.equalsIgnoreCase(c.instId())).findFirst().orElse(null)
-                            : null;
-                    if (backupCandidate != null
-                            && !heldOrPendingSymbols.contains(backupCandidate.instId().toUpperCase())
-                            && userClaimedSymbols.add(backupCandidate.instId())) {
+                if (heldOrPendingSymbols.contains(selectedInstId.toUpperCase(Locale.ROOT))) {
+                    ContractCandidate backupCandidate = claimFirstAvailable(filtered, userClaimedSymbols, heldOrPendingSymbols);
+                    if (backupCandidate != null) {
                         String originalInstId = selectedInstId;
+                        if (journal != null) journal.filters(agent.getUserName(), scanId, agent.getId(), agent.getRunMode().name(),
+                                Map.of(chosen, "SYMBOL_ALREADY_HELD_OR_PENDING"));
                         chosen = backupCandidate;
                         chosenCandidate = backupCandidate;
                         selectedInstId = backupCandidate.instId();
+                        DecisionTrace.candidate(backupCandidate);
                         selectedDirection = backupCandidate.trendDirection() == DirectionBias.BEARISH ? "SHORT" : "LONG";
                         steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "PASSED",
                                 "首选标的 " + originalInstId + " 已有持仓或活跃挂单，已切换至备选标的 "
@@ -423,7 +410,7 @@ public class TradingAgentOrchestrator {
                         errorCode = "SYMBOL_ALREADY_HELD_OR_PENDING";
                         summaryReason = "账户已持有 " + selectedInstId + " 仓位或存在活跃挂单，禁止跨轮重复开仓/合仓";
                         steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
-                        return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+                        return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, null, summaryReason, errorCode, steps, elapsedMs(startedAt));
                     }
                 }
             }
@@ -441,28 +428,40 @@ public class TradingAgentOrchestrator {
                 summaryReason = "[PAPER 模拟] " + selectedInstId + " " + selectedDirection
                         + " @ " + formatNum(chosen.entryPrice())
                         + " (SL " + formatNum(chosen.stopLossPrice()) + " / TP " + formatNum(chosen.takeProfitPrice()) + ") · "
-                        + truncate(llmReason, 220);
+                        + "程序评分 " + chosen.score();
                 steps.add(new AgentRunStep(stepNo++, "EXECUTION", "PASSED", summaryReason, elapsedMs(execStart)));
             } else if (agent.getRunMode() == TradingAgentRunMode.MANUAL_CONFIRM) {
                 ContractCandidate candidateForPlan = chosen;
                 var planOverrides = new com.example.quant.tradeplan.ContractTradePlanBuilder.AgentPlanOverrides(
                         agent.getMaxLeverage(), agent.getMinTotalScore());
-                TradePlan plan = AuthUserContext.callAs(agent.getUserName(),
+                TradePlan plan = AuthUserContext.withBoundOkxAccount(agent.getUserName(),
                         () -> tradePlanService.createAgentContractPlan(candidateForPlan, planOverrides));
                 if (plan == null || plan.action() == com.example.quant.tradeplan.TradePlanType.WATCH) {
                     decision = "BLOCKED";
                     errorCode = "PLAN_DOWNGRADED_TO_WATCH";
                     summaryReason = "交易计划未通过实时风控校验（降级为观察）：" + summarizeWatchPlan(plan);
                     steps.add(new AgentRunStep(stepNo++, "EXECUTION", "BLOCKED", summaryReason, elapsedMs(execStart)));
+                } else if (!matchesAgentPlan(agent, chosen, plan)) {
+                    decision = "BLOCKED";
+                    errorCode = "PROGRAM_PLAN_MISMATCH";
+                    summaryReason = "待确认计划与程序候选或风险限额不符，拒绝创建订单";
+                    steps.add(new AgentRunStep(stepNo++, "EXECUTION", "BLOCKED", summaryReason, elapsedMs(execStart)));
                 } else {
-                    PendingOrder pending = AuthUserContext.callAs(agent.getUserName(),
-                            () -> pendingOrderService.createPendingOrder(MarketType.OKX_SWAP, plan));
+                    PendingOrder pending = authorization.withCapacity(this::checkExposure).execute(agentRepository,
+                            () -> createUnderOwner(authorization,plan.instId(),true,
+                                    () -> pendingOrderService.createPendingOrder(MarketType.OKX_SWAP,plan)));
+                    DecisionTrace.linkPending(pending.clientOrderId(), pending.id().toString());
                     decision = "MANUAL_ORDER_CREATED";
                     summaryReason = "已生成待确认订单 " + pending.id() + " (" + selectedInstId + " " + selectedDirection + ")，请前往「待确认订单」复核下单";
                     steps.add(new AgentRunStep(stepNo++, "EXECUTION", "PASSED", summaryReason, elapsedMs(execStart)));
                 }
             } else {
-                if (systemControlService != null && systemControlService.emergencyStopEnabled()) {
+                if (systemControlService == null) {
+                    decision = "BLOCKED";
+                    errorCode = "PLATFORM_CONTROL_UNAVAILABLE";
+                    summaryReason = "无法确认平台紧急停止状态，拒绝自动下单";
+                    steps.add(new AgentRunStep(stepNo++, "EXECUTION", "BLOCKED", summaryReason, elapsedMs(execStart)));
+                } else if (systemControlService.emergencyStopEnabled()) {
                     decision = "BLOCKED";
                     errorCode = "PLATFORM_EMERGENCY_STOPPED";
                     summaryReason = "平台已触发全局紧急停止，所有 AUTO 自动下单已暂停";
@@ -481,48 +480,52 @@ public class TradingAgentOrchestrator {
                     ContractCandidate candidateForPlan = chosen;
                     var planOverrides = new com.example.quant.tradeplan.ContractTradePlanBuilder.AgentPlanOverrides(
                             agent.getMaxLeverage(), agent.getMinTotalScore());
-                    BigDecimal perTradeMargin = agent.getAllocatedBudgetUsdt()
-                            .divide(BigDecimal.valueOf(Math.max(1, agent.getMaxOpenPositions())), 2, RoundingMode.DOWN)
-                            .max(BigDecimal.ONE);
-                    TradePlan plan = AuthUserContext.callAs(agent.getUserName(),
+                    TradePlan plan = AuthUserContext.withBoundOkxAccount(agent.getUserName(),
                             () -> tradePlanService.createAgentContractPlan(candidateForPlan, planOverrides));
                     if (plan == null || plan.action() == com.example.quant.tradeplan.TradePlanType.WATCH) {
                         decision = "BLOCKED";
                         errorCode = "PLAN_DOWNGRADED_TO_WATCH";
                         summaryReason = "AUTO 交易计划被风控拦截（降级为观察）：" + summarizeWatchPlan(plan);
                         steps.add(new AgentRunStep(stepNo++, "EXECUTION", "BLOCKED", summaryReason, elapsedMs(execStart)));
+                    } else if (!matchesAgentPlan(agent, chosen, plan)) {
+                        decision = "BLOCKED";
+                        errorCode = "PROGRAM_PLAN_MISMATCH";
+                        summaryReason = "自动交易计划与程序候选或风险限额不符，拒绝创建订单";
+                        steps.add(new AgentRunStep(stepNo++, "EXECUTION", "BLOCKED", summaryReason, elapsedMs(execStart)));
                     } else {
+                        BigDecimal perTradeMargin = agent.getAllocatedBudgetUsdt()
+                                .divide(BigDecimal.valueOf(agent.getMaxOpenPositions()), 2, RoundingMode.DOWN)
+                                .min(plan.suggestedMargin());
                         PendingOrder[] createdOrderRef = new PendingOrder[1];
                         String[] budgetBlockReasonRef = new String[1];
                         String finalSelectedInstId = selectedInstId;
-                        OrderExecutionResult execResult = AuthUserContext.callAs(agent.getUserName(), () -> {
+                        Instant decisionBar = chosen.klineAnalysis()==null ? null
+                                : chosen.klineAnalysis().decisionCandleTimestamp();
+                        String intent = com.example.quant.strategydecision.StrategyDecisionService.multiAgentClientId(
+                                agent.getUserName(),tradingProperties.mode().name(),selectedInstId,
+                                decisionBar,chosen.createdAt());
+                        OrderExecutionResult execResult = authorization.withCapacity(this::checkExposure).execute(agentRepository, () -> {
                             UUID pendingOrderId = UUID.randomUUID();
-                            BudgetReservation reservation = null;
-                            if (budgetService != null) {
-                                reservation = budgetService.reserveAgentBudget(
-                                        agent.getId(), plan.id(), pendingOrderId, finalSelectedInstId,
-                                        perTradeMargin, agent.getAllocatedBudgetUsdt());
-                                if (!reservation.reserved()) {
-                                    budgetBlockReasonRef[0] = reservation.reason();
-                                    return OrderExecutionResult.rejected("Agent 预算不足：" + reservation.reason());
-                                }
+                            BudgetReservation reservation = budgetService.reserveAgentBudget(
+                                    agent.getId(), plan.id(), pendingOrderId, finalSelectedInstId,
+                                    perTradeMargin, agent.getAllocatedBudgetUsdt(), agent.getMaxOpenPositions());
+                            if (!reservation.reserved()) {
+                                budgetBlockReasonRef[0] = reservation.reason();
+                                return OrderExecutionResult.rejected("Agent 预算不足：" + reservation.reason());
                             }
                             PendingOrder pending;
                             try {
-                                pending = reservation != null
-                                        ? pendingOrderService.createAutoPendingOrder(
-                                                MarketType.OKX_SWAP, plan, pendingOrderId,
-                                                perTradeMargin, reservation.reservationId(), null, null)
-                                        : pendingOrderService.createPendingOrder(MarketType.OKX_SWAP, plan);
+                                pending = createUnderOwner(authorization,finalSelectedInstId,false,
+                                        () -> pendingOrderService.createAutoPendingOrder(MarketType.OKX_SWAP, plan,
+                                                pendingOrderId,perTradeMargin,reservation.reservationId(),null,intent));
                             } catch (RuntimeException ex) {
-                                if (reservation != null && budgetService != null) {
-                                    budgetService.release(reservation.reservationId(), "AGENT_ORDER_CREATE_FAILED");
-                                }
+                                budgetService.release(reservation.reservationId(), "AGENT_ORDER_CREATE_FAILED");
                                 throw ex;
                             }
                             // After creation only the order lifecycle can release this reservation.
                             // A timeout or a lost local ACK may still represent a live exchange order.
                             createdOrderRef[0] = pending;
+                            DecisionTrace.linkPending(pending.clientOrderId(), pending.id().toString());
                             return orderConfirmService.confirmAgentAuto(
                                     pending.id(), perTradeMargin, agent.getMaxLeverage(),
                                     null, agent.getMaxDailyLossPct());
@@ -557,10 +560,10 @@ public class TradingAgentOrchestrator {
                 autoTradeRecordService.recordAgentExecution(
                         agent, scanId, decision, selectedInstId, selectedDirection,
                         candidates.size(), chosenCandidate, recordedMargin, recordedLeverage,
-                        recordedOkxOrderId, llmModel, summaryReason, errorCode
+                        recordedOkxOrderId, null, summaryReason, errorCode
                 );
             }
-            return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+            return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, null, summaryReason, errorCode, steps, elapsedMs(startedAt));
         } catch (Exception ex) {
             decision = "ERROR";
             errorCode = ex.getClass().getSimpleName();
@@ -570,32 +573,53 @@ public class TradingAgentOrchestrator {
                 autoTradeRecordService.recordAgentExecution(
                         agent, scanId, decision, selectedInstId, selectedDirection,
                         candidates.size(), chosenCandidate, recordedMargin, recordedLeverage,
-                        recordedOkxOrderId, llmModel, summaryReason, errorCode
+                        recordedOkxOrderId, null, summaryReason, errorCode
                 );
             }
-            return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+            return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, null, summaryReason, errorCode, steps, elapsedMs(startedAt));
         }
+    }
+
+    private static ContractCandidate claimFirstAvailable(List<ContractCandidate> ranked, Set<String> claimed, Set<String> held) {
+        for (ContractCandidate candidate : ranked) {
+            String symbol = safeUpper(candidate.instId());
+            if (!held.contains(symbol) && claimed.add(symbol)) return candidate;
+        }
+        return null;
     }
 
     private List<ContractCandidate> filterCandidates(
             TradingAgentEntity agent,
             List<ContractCandidate> candidates,
-            Set<String> userClaimedSymbols
+            Set<String> userClaimedSymbols,
+            Map<String, V2SelectionScoreResult> scores
     ) {
         Set<String> whitelist = parseSymbols(agent.getSymbolWhitelist());
         Set<String> blacklist = parseSymbols(agent.getSymbolBlacklist());
         BigDecimal minRank = BigDecimal.valueOf(agent.getMinFinalRankScore());
 
-        return candidates.stream()
-                .filter(c -> c != null && c.instId() != null)
-                .filter(c -> !userClaimedSymbols.contains(c.instId().toUpperCase()))
-                .filter(c -> whitelist.isEmpty() || whitelist.contains(c.instId().toUpperCase()) || whitelist.contains(safeUpper(c.baseCurrency())))
-                .filter(c -> !blacklist.contains(c.instId().toUpperCase()) && !blacklist.contains(safeUpper(c.baseCurrency())))
-                .filter(c -> c.score() >= agent.getMinTotalScore())
-                .filter(c -> c.finalRankScore() == null || c.finalRankScore().compareTo(minRank) >= 0)
-                .filter(c -> matchesDirection(agent.getDirectionPreference(), c.trendDirection()))
-                .limit(TOP_LLM_CANDIDATES)
-                .toList();
+        var accepted = new ArrayList<ContractCandidate>();
+        var rejected = new LinkedHashMap<ContractCandidate, String>();
+        for (var c : candidates) {
+            if (c == null || c.instId() == null) continue;
+            String symbol = c.instId().toUpperCase(Locale.ROOT);
+            String base = safeUpper(c.baseCurrency());
+            String reason;
+            if (userClaimedSymbols.contains(symbol)) reason = "SYMBOL_CLAIMED";
+            else if (!whitelist.isEmpty() && !(whitelist.contains(symbol) || whitelist.contains(base))) reason = "NOT_WHITELISTED";
+            else if (blacklist.contains(symbol) || blacklist.contains(base)) reason = "BLACKLIST";
+            else if (c.score() < agent.getMinTotalScore()) reason = "SCORE_TOO_LOW";
+            else if (c.finalRankScore() != null && c.finalRankScore().compareTo(minRank) < 0) reason = "RANK_TOO_LOW";
+            else if (!matchesDirection(agent.getDirectionPreference(), c.trendDirection())) reason = "DIRECTION_RESTRICTED";
+            else reason = ContractTradeGate.agentPlanDenyReasons(c, agentProperties, agent.getMinTotalScore())
+                        .stream().findFirst().orElse(null);
+            if (reason == null) accepted.add(c);
+            else rejected.put(c, reason);
+        }
+        if (journal != null && !rejected.isEmpty() && DecisionTrace.current() != null)
+            journal.filters(agent.getUserName(), DecisionTrace.current().scan(), agent.getId(), agent.getRunMode().name(), rejected);
+        accepted.sort((left, right) -> V2SelectionScoreCalculator.compareForRanking(left, right, scores));
+        return accepted;
     }
 
     private static boolean matchesDirection(TradingAgentDirection pref, DirectionBias bias) {
@@ -606,88 +630,6 @@ public class TradingAgentOrchestrator {
             return bias == DirectionBias.BULLISH;
         }
         return bias == DirectionBias.BEARISH;
-    }
-
-    private String executeReadOnlyTool(
-            TradingAgentEntity agent,
-            List<ContractCandidate> filtered,
-            String toolName,
-            String instId
-    ) {
-        if ("inspect_candidate_detail".equalsIgnoreCase(toolName)) {
-            ContractCandidate c = filtered.stream()
-                    .filter(item -> instId.equalsIgnoreCase(item.instId()))
-                    .findFirst()
-                    .orElse(null);
-            if (c == null) {
-                return "标的 " + instId + " 不在本轮合格候选池中。";
-            }
-            return "instId=" + c.instId()
-                    + ", 24hChg=" + formatNum(c.changePercent24h()) + "%"
-                    + ", 5mChg=" + formatNum(c.changePercent5m()) + "%"
-                    + ", funding=" + formatNum(c.fundingRate())
-                    + ", oiChg=" + formatNum(c.openInterestChange())
-                    + ", bidDepth=" + formatNum(c.bidDepthUsdt())
-                    + ", askDepth=" + formatNum(c.askDepthUsdt())
-                    + ", atr20m=" + formatNum(c.atrPct20m()) + "%"
-                    + ", slPct=" + formatNum(c.stopLossPct()) + "%"
-                    + ", reasons=" + (c.candidateReasonList() == null ? "[]" : c.candidateReasonList())
-                    + ", riskTags=" + (c.riskTagList() == null ? "[]" : c.riskTagList());
-        }
-        if ("inspect_symbol_history".equalsIgnoreCase(toolName)) {
-            if (memoryService == null) {
-                return "历史记忆服务未启用。";
-            }
-            return memoryService.inspectSymbolHistory(agent.getId(), agent.getUserName(), instId);
-        }
-        return "不支持的只读工具：" + toolName + "（仅支持 inspect_candidate_detail / inspect_symbol_history）。";
-    }
-
-    private static String buildSystemPrompt(TradingAgentEntity agent, boolean toolCallingEnabled) {
-        String base = agent.getSystemPrompt()
-                + "\n\n【强制输出协议】你必须且只能输出严格 JSON 对象，不要包含 Markdown 代码块或多余文字："
-                + "\n最终决策格式：{\"action\":\"TRADE\"|\"SKIP\",\"instId\":\"首选合约ID或空字符串\",\"backupInstId\":\"备选合约ID或空字符串(多候选时强烈建议填写防撞单)\",\"reason\":\"简明中文理由(80字以内)\"}";
-        if (toolCallingEnabled) {
-            base += "\n在最终决策前，你最多可调用 2 次只读查证工具（严禁下单工具），格式："
-                    + "{\"action\":\"TOOL_CALL\",\"tool\":\"inspect_candidate_detail\"|\"inspect_symbol_history\",\"instId\":\"候选中的合约ID\",\"reason\":\"查证目的\"}";
-        }
-        return base + "\n你只能从用户消息提供的候选列表中选择 instId；如果没有高把握机会，必须返回 action=\"SKIP\"。";
-    }
-
-    private static String buildCandidateDigestPrompt(
-            TradingAgentEntity agent,
-            List<ContractCandidate> candidates,
-            Map<String, V2SelectionScoreResult> v2Scores,
-            String memoryContext
-    ) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("Agent=").append(agent.getName())
-                .append(", Mode=").append(agent.getRunMode())
-                .append(", BudgetUSDT=").append(agent.getAllocatedBudgetUsdt())
-                .append(", MaxLeverage=").append(agent.getMaxLeverage()).append("x\n");
-        if (memoryContext != null && !memoryContext.isBlank()) {
-            sb.append("【该 Agent 历史复盘与长期记忆】\n").append(memoryContext).append("\n\n");
-        }
-        sb.append("合格候选列表（按评分排序，最多 3 个）：\n");
-        for (int i = 0; i < candidates.size(); i++) {
-            ContractCandidate c = candidates.get(i);
-            V2SelectionScoreResult v2 = v2Scores.get(c.instId());
-            sb.append(i + 1).append(". ")
-                    .append(c.instId())
-                    .append(" | dir=").append(c.trendDirection())
-                    .append(" | score=").append(c.score())
-                    .append(" | rank=").append(formatNum(c.finalRankScore()))
-                    .append(v2 != null ? " | v2Rank=" + formatNum(v2.rankingScore()) : "")
-                    .append(" | price=").append(formatNum(c.lastPrice()))
-                    .append(" | sl=").append(formatNum(c.stopLossPrice()))
-                    .append(" | tp=").append(formatNum(c.takeProfitPrice()))
-                    .append(" | rr=").append(formatNum(c.riskRewardRatio()))
-                    .append(" | spreadBps=").append(formatNum(c.spreadBps()))
-                    .append(" | signal=").append(c.signalType())
-                    .append("\n");
-        }
-        sb.append("请基于上述客观数据做出本轮唯一 JSON 决策。");
-        return sb.toString();
     }
 
     private AgentRunEntity persistRun(
@@ -722,6 +664,7 @@ public class TradingAgentOrchestrator {
             run.setStepsJson("[]");
         }
         AgentRunEntity savedRun = runRepository.save(run);
+        if (journal != null) journal.agentRun(run, errorCode, steps);
 
         agent.setLastDecision(decision);
         agent.setLastSummary(truncate(summaryReason, 500));
@@ -740,58 +683,85 @@ public class TradingAgentOrchestrator {
         return Arrays.stream(raw.split(","))
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
-                .map(String::toUpperCase)
+                .map(TradingAgentOrchestrator::safeUpper)
                 .collect(Collectors.toSet());
     }
 
+    private static boolean matchesAgentPlan(TradingAgentEntity agent, ContractCandidate candidate, TradePlan plan) {
+        return ContractTradeGate.matchesProgramPlan(candidate, plan, Instant.now())
+                && plan.suggestedLeverage() <= agent.getMaxLeverage() && agent.getMaxOpenPositions() > 0
+                && plan.suggestedMargin() != null && plan.suggestedMargin().signum() > 0;
+    }
+
+    private PendingOrder createUnderOwner(AgentEntryGuard token,String symbol,boolean manual,
+                                          java.util.function.Supplier<PendingOrder> create) {
+        java.util.function.Supplier<PendingOrder> task=() -> {
+            if (manual) checkExposure(token.owner(),symbol,token.maximum(),null,positionSnapshotService.verifiedPositions());
+            else requireCapacity(localSymbols(null),symbol,token.maximum());
+            if (bindingVersions!=null && !AgentEntryGuard.matchesBinding(token.owner(),bindingVersions.activeBindingIds(token.owner())))
+                throw new IllegalStateException("ENTRY_BINDING_CHANGED");
+            AgentEntryGuard.requireUnchanged(agentRepository);
+            return create.get();
+        };
+        PendingOrder created = entryLock == null ? task.get() : entryLock.runWaiting(token.owner(),1,task);
+        if (created==null) throw new IllegalStateException("ACCOUNT_ENTRY_BUSY");
+        return created;
+    }
+
+    private Set<String> localSymbols(String exclude) {
+        return pendingOrderService.activeSymbols(ACTIVE_LOCAL_ORDER_STATUSES,exclude);
+    }
+
+    private static void requireCapacity(Set<String> active,String symbol,int maximum) {
+        if (active.contains(safeUpper(symbol))) throw new IllegalStateException("SYMBOL_ALREADY_HELD_OR_PENDING");
+        if (active.size()>=maximum) throw new IllegalStateException("AGENT_MAX_OPEN_POSITIONS_REACHED");
+    }
+
+    // Called under the owner lock, reusing the exact positions verified in the final risk round.
+    private void checkExposure(String owner,String symbol,int maximum,String exclude,List<PositionSummary> positions) {
+        if (AuthUserContext.currentUsername().filter(owner::equals).isEmpty())
+            throw new IllegalStateException("ENTRY_OWNER_CHANGED");
+        Set<String> active=new HashSet<>(okxCurrentOrderService.verifiedOpenSymbols());
+        for (var pos:positions) {
+            if (pos==null || pos.instId()==null || pos.instId().isBlank() || pos.size()==null)
+                throw new IllegalStateException("ENTRY_POSITION_UNVERIFIED");
+            if (new BigDecimal(pos.size().trim()).signum()!=0) active.add(safeUpper(pos.instId().trim()));
+        }
+        active.addAll(localSymbols(exclude));
+        requireCapacity(active,symbol,maximum);
+    }
+
     private Set<String> collectHeldOrPendingSymbols(String userName) {
-        return AuthUserContext.callAs(userName, () -> {
+        return AuthUserContext.withBoundOkxAccount(userName, () -> {
             Set<String> symbols = new HashSet<>();
-            if (positionSnapshotService != null) {
-                List<PositionSummary> positions = positionSnapshotService.positions();
-                if (positions != null) {
-                    for (PositionSummary pos : positions) {
-                        if (pos != null && pos.instId() != null && !pos.instId().isBlank()
-                                && isNonZeroSize(pos.size())) {
-                            symbols.add(pos.instId().trim().toUpperCase());
-                        }
-                    }
-                }
+            List<PositionSummary> positions = positionSnapshotService.positions();
+            if (positions == null) throw new IllegalStateException("持仓快照缺失");
+            for (PositionSummary pos : positions) {
+                if (pos == null || pos.instId() == null || pos.instId().isBlank() || pos.size() == null
+                        || pos.size().isBlank()) throw new IllegalStateException("持仓币种或数量缺失");
+                if (new BigDecimal(pos.size().trim()).signum() != 0) symbols.add(safeUpper(pos.instId().trim()));
             }
-            if (okxCurrentOrderService != null) {
-                List<OkxCurrentOrderView> openOrders = okxCurrentOrderService.currentOrders();
-                if (openOrders != null) {
-                    for (OkxCurrentOrderView ord : openOrders) {
-                        if (ord != null && ord.instId() != null && !ord.instId().isBlank()) {
-                            symbols.add(ord.instId().trim().toUpperCase());
-                        }
-                    }
-                }
+            List<OkxCurrentOrderView> openOrders = okxCurrentOrderService.currentOrders();
+            if (openOrders == null) throw new IllegalStateException("交易所挂单快照缺失");
+            for (OkxCurrentOrderView order : openOrders) {
+                if (order == null || order.instId() == null || order.instId().isBlank())
+                    throw new IllegalStateException("交易所挂单币种缺失");
+                symbols.add(safeUpper(order.instId().trim()));
             }
-            if (pendingOrderService != null) {
-                List<PendingOrder> localOrders = pendingOrderService.allOrders();
-                if (localOrders != null) {
-                    for (PendingOrder order : localOrders) {
-                        if (order != null && order.instId() != null && !order.instId().isBlank()
-                                && order.status() != null && ACTIVE_LOCAL_ORDER_STATUSES.contains(order.status())) {
-                            symbols.add(order.instId().trim().toUpperCase());
-                        }
-                    }
-                }
+            if (entryLock!=null) {
+                symbols.addAll(localSymbols(null));
+                return symbols;
+            }
+            List<PendingOrder> localOrders = pendingOrderService.allOrders();
+            if (localOrders == null) throw new IllegalStateException("本地订单快照缺失");
+            for (PendingOrder order : localOrders) {
+                if (order == null || order.status() == null) throw new IllegalStateException("本地订单状态缺失");
+                if (!ACTIVE_LOCAL_ORDER_STATUSES.contains(order.status())) continue;
+                if (order.instId() == null || order.instId().isBlank()) throw new IllegalStateException("活跃订单币种缺失");
+                symbols.add(safeUpper(order.instId().trim()));
             }
             return symbols;
         });
-    }
-
-    private static boolean isNonZeroSize(String rawSize) {
-        if (rawSize == null || rawSize.isBlank()) {
-            return false;
-        }
-        try {
-            return new BigDecimal(rawSize.trim()).signum() != 0;
-        } catch (NumberFormatException ex) {
-            return false;
-        }
     }
 
     private static boolean containsCandleChangedReason(TradePlan plan) {
@@ -820,7 +790,7 @@ public class TradingAgentOrchestrator {
     }
 
     private static String safeUpper(String value) {
-        return value == null ? "" : value.trim().toUpperCase();
+        return value == null ? "" : value.trim().toUpperCase(Locale.ROOT);
     }
 
     private static String formatNum(BigDecimal value) {

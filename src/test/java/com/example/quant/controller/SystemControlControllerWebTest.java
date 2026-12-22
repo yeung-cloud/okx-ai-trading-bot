@@ -63,6 +63,8 @@ class SystemControlControllerWebTest {
         mockMvc.perform(get("/api/quant/system/runtime-status")
                         .header("Authorization", "Bearer " + TOKEN))
                 .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("X-Quant-Environment", "LIVE"))
                 .andExpect(jsonPath("$.tradingMode").value("LIVE"))
                 .andExpect(jsonPath("$.okxRest").value("CONNECTED"))
                 .andExpect(jsonPath("$.publicWebSocket").value("NOT_IMPLEMENTED"))
@@ -72,11 +74,22 @@ class SystemControlControllerWebTest {
     @TestConfiguration
     static class TestBeans {
         @Bean
+        org.springframework.jdbc.core.JdbcTemplate environmentStorage() {
+            var ds = new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                    "jdbc:h2:mem:terminal_web_" + java.util.UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                    new org.springframework.core.io.ClassPathResource("db/migration/V86__terminal_environment.sql"))
+                    .execute(ds);
+            return new org.springframework.jdbc.core.JdbcTemplate(ds);
+        }
+
+        @Bean
         SystemControlService systemControlService() {
             return new SystemControlService(tradingProperties());
         }
 
         @Bean
+        @org.springframework.context.annotation.Primary
         TradingProperties tradingProperties() {
             return new TradingProperties("SEMI_AUTO", true, true, 120, false);
         }

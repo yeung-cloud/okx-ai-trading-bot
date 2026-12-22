@@ -20,6 +20,7 @@ public class TradeOrderEntity extends com.example.quant.common.ExchangeScoped {
     @Version
     @Column(name = "state_version", nullable = false)
     private Long stateVersion;
+    public Long stateVersion() { return stateVersion; }
 
     @Column(name = "user_name", nullable = false, length = 128)
     private String userName = "local-admin";
@@ -53,6 +54,8 @@ public class TradeOrderEntity extends com.example.quant.common.ExchangeScoped {
 
     @Column(name = "price", precision = 30, scale = 12)
     private BigDecimal price;
+    @Column(name = "protection_trigger_price", precision = 38, scale = 18)
+    private BigDecimal protectionTriggerPrice;
 
     @Column(name = "filled_size", precision = 30, scale = 12)
     private BigDecimal filledSize;
@@ -80,6 +83,13 @@ public class TradeOrderEntity extends com.example.quant.common.ExchangeScoped {
 
     @Column(name = "pnl_completeness", nullable = false, length = 16)
     private String pnlCompleteness = "UNKNOWN";
+
+    @Column(name = "fill_facts_pending")
+    private Boolean fillFactsPending;
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public boolean isFillFactsPending() { return Boolean.TRUE.equals(fillFactsPending); }
+    public void setFillFactsPending(boolean pending) { fillFactsPending = pending ? Boolean.TRUE : null; }
 
     @Column(name = "okx_state", length = 64)
     private String okxState;
@@ -179,6 +189,11 @@ public class TradeOrderEntity extends com.example.quant.common.ExchangeScoped {
     public BigDecimal getSize() {
         return size;
     }
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public BigDecimal getProtectionTriggerPrice() { return protectionTriggerPrice; }
+
+    public void setProtectionTriggerPrice(BigDecimal trigger) { protectionTriggerPrice = trigger; }
 
     public void setPrice(BigDecimal price) {
         this.price = price;

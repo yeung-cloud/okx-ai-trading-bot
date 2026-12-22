@@ -256,6 +256,12 @@ class ContractCandidateDeliveryRankingTest {
     }
 
     @Test
+    void oldAiWaitsCannotSupplyPinnedSymbolsToTheProgramScanner() {
+        assertThat(com.example.quant.crypto.scan.ActiveEntryIntentInstIds.class
+                .isAssignableFrom(com.example.quant.agent.entry.WaitingEntryIntentService.class)).isFalse();
+    }
+
+    @Test
     @DisplayName("已存在等待意图的合约必定进入交付列表，否则它永远得不到触发评估")
     void pinnedWaitingIntentInstIdIsAlwaysDelivered() {
         AgentProperties properties = new AgentProperties();

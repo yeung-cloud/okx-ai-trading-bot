@@ -13,6 +13,7 @@ import com.example.quant.agent.execution.TradeOrderRepository;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.config.TradingMode;
 import com.example.quant.ledger.TradeFillEntity;
+import com.example.quant.ledger.FillAttribution;
 import com.example.quant.ledger.TradeFillRepository;
 import com.example.quant.okxtrade.OkxInstrumentRules;
 import com.example.quant.okxtrade.OkxInstrumentRulesProvider;
@@ -229,7 +230,7 @@ public class TelegramMessageRenderer {
                 : tradeOrders.findByPendingOrderIdOrderByCreatedAtAsc(event.getPendingOrderId()).stream()
                         .filter(row -> owner.equals(row.getUserName())).toList();
         List<TradeFillEntity> fillRows = fills == null ? List.of()
-                : fills.findByUserNameAndExchangeMode(owner, exchangeMode).stream()
+                : FillAttribution.forOwner(fills, owner, exchangeMode).stream()
                         .filter(row -> event.getPendingOrderId() != null
                                 && event.getPendingOrderId().equals(row.getPendingOrderId()))
                         .sorted(Comparator.comparing(TradeFillEntity::getFillTime,

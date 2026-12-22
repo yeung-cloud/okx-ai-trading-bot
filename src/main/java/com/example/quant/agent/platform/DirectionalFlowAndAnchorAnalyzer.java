@@ -10,6 +10,7 @@ import com.example.quant.crypto.provider.dto.OIDirection;
 import com.example.quant.crypto.provider.dto.OpenInterestHistorySnapshot;
 import com.example.quant.crypto.provider.okx.OkxFundingHistoryProvider;
 import com.example.quant.crypto.provider.okx.OkxOpenInterestHistoryProvider;
+import com.example.quant.pit.Visibility;
 import com.example.quant.realtime.event.MarketEvent.CandleEvent;
 import com.example.quant.realtime.state.InMemoryMarketStateStore;
 import com.example.quant.realtime.state.InMemoryMarketStateStore.SymbolMarketView;
@@ -26,11 +27,34 @@ public class DirectionalFlowAndAnchorAnalyzer {
     private static final Duration REQUEST_LIMIT = Duration.ofSeconds(3);
     private final DirectionCandles candles;
     private final InMemoryMarketStateStore store;
-    private final ShortTermOpenInterest localOi = new ShortTermOpenInterest();
-    private final ProviderCache<String, OpenInterestHistorySnapshot> oiCache =
-            new ProviderCache<>("direction-oi", Duration.ofMinutes(5), Duration.ofMinutes(5));
-    private final ProviderCache<String, FundingHistorySnapshot> fundingCache =
-            new ProviderCache<>("direction-funding", Duration.ofMinutes(15), Duration.ofMinutes(15));
+    private static final class Sources {
+        final ShortTermOpenInterest localOi = new ShortTermOpenInterest();
+        final ProviderCache<String, OpenInterestHistorySnapshot> oi =
+                new ProviderCache<>("direction-oi", Duration.ofMinutes(5), Duration.ofMinutes(5));
+        final ProviderCache<String, FundingHistorySnapshot> funding =
+                new ProviderCache<>("direction-funding", Duration.ofMinutes(15), Duration.ofMinutes(15));
+    }
+    private final java.util.Map<DirectionCandles.Instrument,Sources> windows =
+            new java.util.LinkedHashMap<>(32,0.75f,true);
+
+    private synchronized Sources sources(DirectionCandles.Instrument key) {
+        var sources = windows.computeIfAbsent(key, ignored -> new Sources());
+        if (windows.size() > DirectionCandles.LIMIT) windows.remove(windows.keySet().iterator().next());
+        return sources;
+    }
+
+    @org.springframework.context.event.EventListener
+    synchronized void rebound(com.example.quant.account.OkxAccountBoundEvent event) {
+        windows.keySet().removeIf(k -> k != null && event.username().equals(k.owner()));
+    }
+
+    boolean prepareOi(DirectionCandles.Instrument key) {
+        return oi != null && sources(key).oi.prepare(key.symbol(), symbol -> oi.fetch(symbol,REQUEST_LIMIT));
+    }
+
+    boolean prepareFunding(DirectionCandles.Instrument key) {
+        return funding != null && sources(key).funding.prepare(key.symbol(), symbol -> funding.fetch(symbol,REQUEST_LIMIT));
+    }
 
     @Autowired(required = false) private OpenInterestSnapshotRepository snapshots;
     @Autowired(required = false) private OkxOpenInterestHistoryProvider oi;
@@ -118,13 +142,18 @@ public class DirectionalFlowAndAnchorAnalyzer {
             relativeBear = relativeReturn < 0;
         }
         int breakout = self ? 0 : volumeBreak(btc15);
-        List<CandleEvent> liveBtc = self ? recent : recentMinutes(store == null ? null : store.snapshot(BTC), now);
+        // 仅急涨急跌保护允许使用已到达的盘中振幅，不能混入晚到数据或丢掉已知的收盘冲击。
+        List<CandleEvent> closedBtc = self ? recent : recentMinutes(store == null ? null : store.decisionSnapshot(BTC, now), now);
+        List<CandleEvent> liveBtc = store == null ? List.of() : recentMinutes(store.intrabarMinutesAt(BTC, now), now);
+        if (liveBtc.isEmpty() && self) liveBtc = recent;
         var currentMinute = now.truncatedTo(java.time.temporal.ChronoUnit.MINUTES);
         var forming = liveBtc.stream().filter(c -> c.openTime().equals(currentMinute)).toList();
         double oneMinuteRange = Math.max(range(candles.get(BTC, "1m", now)), liveRange(forming, 1));
-        double fiveMinuteRange = Math.max(range(candles.get(BTC, "5m", now)), liveRange(liveBtc, 5));
-        OIDirection quadrant = oiQuadrant(symbol, targetHour, recent, now);
-        BigDecimal rate = fundingRate(symbol, now);
+        double fiveMinuteRange = Math.max(range(candles.get(BTC, "5m", now)),
+                Math.max(liveRange(liveBtc, 5), liveRange(closedBtc, 5)));
+        var context = sources(candles.instrument(symbol));
+        OIDirection quadrant = oiQuadrant(context, symbol, targetHour, recent, now);
+        BigDecimal rate = fundingRate(context, symbol, now);
         Result longSide = new Result(delta > 0.10, priceMove > 0 && delta < -0.10, quadrant,
                 rate == null ? null : rate.doubleValue() < 0.003,
                 btcBull, relativeBull,
@@ -142,8 +171,13 @@ public class DirectionalFlowAndAnchorAnalyzer {
     }
 
     private static List<CandleEvent> recentMinutes(SymbolMarketView view, Instant now) {
-        if (view == null || view.candles1m() == null) return List.of();
-        return view.candles1m().stream().filter(c -> c.openTime() != null && !c.openTime().isAfter(now)
+        return view == null ? List.of() : recentMinutes(view.candles1m(), now);
+    }
+
+    private static List<CandleEvent> recentMinutes(List<CandleEvent> bars, Instant now) {
+        if (bars == null) return List.of();
+        return bars.stream().filter(c -> c != null && c.eventTime() != null
+                && !Visibility.availableAt(c).isAfter(now) && c.openTime() != null && !c.openTime().isAfter(now)
                 && c.openTime().isAfter(now.minusSeconds(300)) && c.open() != null && c.open().signum() > 0
                 && c.high() != null && c.low() != null && c.close() != null && c.volume() != null).toList();
     }
@@ -160,18 +194,20 @@ public class DirectionalFlowAndAnchorAnalyzer {
             volume += size;
         }
         double estimate = volume > 0 ? signed / volume : 0;
-        if (view == null || view.lastUpdateAt() == null || view.lastUpdateAt().isBefore(now.minusSeconds(60))
+        if (view == null || view.lastUpdateAt() == null || view.lastUpdateAt().isAfter(now)
+                || view.lastUpdateAt().isBefore(now.minusSeconds(60))
                 || view.buyTradeVolume60s() == null || view.sellTradeVolume60s() == null
                 || view.buyTradeVolume60s().add(view.sellTradeVolume60s()).signum() <= 0) return estimate;
         double tape = 2 * view.tradeBuyImbalance().doubleValue() - 1;
         return volume > 0 ? 0.6 * tape + 0.4 * estimate : tape;
     }
 
-    private OIDirection oiQuadrant(String symbol, List<ContractCandle> hours, List<CandleEvent> minutes, Instant now) {
+    private OIDirection oiQuadrant(Sources context, String symbol, List<ContractCandle> hours, List<CandleEvent> minutes, Instant now) {
         if (oi != null && !hours.isEmpty()) {
-            var response = oiCache.get(symbol, key -> oi.fetch(key, REQUEST_LIMIT));
+            var response = context.oi.get(symbol, key -> oi.fetch(key, REQUEST_LIMIT));
             var point = response.data();
             if (response.isUsable() && point != null && point.oiChange1h() != null
+                    && visible(response.fetchedAt(), now) && visible(point.fetchedAt(), now)
                     && fresh(point.snapshotAt(), now, Duration.ofMinutes(75))) {
                 var matched = hours.stream().filter(c -> Math.abs(Duration.between(
                         c.timestamp().plusSeconds(3600), point.snapshotAt()).toMinutes()) <= 5).reduce((a, b) -> b);
@@ -184,8 +220,8 @@ public class DirectionalFlowAndAnchorAnalyzer {
         if (snapshots == null || minutes.size() < 4) return null;
         try {
             var sample = snapshots.findById(symbol).orElse(null);
-            if (sample == null || sample.getObservedAt() == null) return null;
-            var previous = localOi.previous(symbol, sample.getObservedAt().toEpochMilli(),
+            if (sample == null || !visible(sample.getObservedAt(), now) || sample.getOpenInterest() == null) return null;
+            var previous = context.localOi.previous(symbol, sample.getObservedAt().toEpochMilli(),
                     sample.getOpenInterest(), now.toEpochMilli());
             return previous == null ? null : OIDirection.classify(
                     minutes.get(minutes.size() - 1).close().subtract(minutes.get(0).open()),
@@ -195,13 +231,18 @@ public class DirectionalFlowAndAnchorAnalyzer {
         }
     }
 
-    private BigDecimal fundingRate(String symbol, Instant now) {
+    private BigDecimal fundingRate(Sources context, String symbol, Instant now) {
         if (funding == null) return null;
-        var response = fundingCache.get(symbol, key -> funding.fetch(key, REQUEST_LIMIT));
+        var response = context.funding.get(symbol, key -> funding.fetch(key, REQUEST_LIMIT));
         var point = response.data();
         if (!response.isUsable() || point == null || point.currentRate() == null
+                || !visible(response.fetchedAt(), now) || !visible(point.fetchedAt(), now)
                 || !fresh(point.snapshotAt(), now, Duration.ofHours(9))) return null;
         return point.currentRate();
+    }
+
+    private static boolean visible(Instant fetchedAt, Instant now) {
+        return fetchedAt != null && !fetchedAt.isAfter(now);
     }
 
     private static boolean fresh(Instant at, Instant now, Duration maxAge) {

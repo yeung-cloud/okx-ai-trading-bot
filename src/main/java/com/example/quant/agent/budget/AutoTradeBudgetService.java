@@ -3,6 +3,7 @@ package com.example.quant.agent.budget;
 import com.example.quant.account.OkxCredentialStore;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.config.AgentProperties;
+import com.example.quant.config.TradingProperties;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
@@ -10,8 +11,11 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -20,35 +24,44 @@ public class AutoTradeBudgetService {
     private final AgentProperties agentProperties;
     private final Map<UUID, BudgetReservation> reservations = new LinkedHashMap<>();
     private final Map<UUID, Long> reservationAgentIds = new LinkedHashMap<>();
+    // Only the in-memory adapter keeps recent release receipts for idempotent callers.
+    private final Map<UUID, BudgetReservation> receipts = new LinkedHashMap<>();
     private final BudgetReservationRepository repository;
+    private final BudgetReservationTransactions transactions;
+    private final String exchangeMode;
 
     public AutoTradeBudgetService(AgentProperties agentProperties) {
         this(agentProperties, null);
     }
 
-    private final String exchangeMode;
-
     public AutoTradeBudgetService(AgentProperties agentProperties, BudgetReservationRepository repository) {
         this(agentProperties, repository, null);
     }
 
-    @Autowired
     public AutoTradeBudgetService(AgentProperties agentProperties, BudgetReservationRepository repository,
-                                  com.example.quant.config.TradingProperties trading) {
+                                  TradingProperties trading) {
+        this(agentProperties, repository, trading, null);
+    }
+
+    @Autowired
+    AutoTradeBudgetService(AgentProperties agentProperties, BudgetReservationRepository repository,
+                           TradingProperties trading, BudgetReservationTransactions transactions) {
+        this.transactions = transactions;
         this.exchangeMode = trading == null ? "UNKNOWN" : trading.mode().name();
         this.agentProperties = agentProperties == null ? new AgentProperties() : agentProperties;
         this.repository = repository;
-        loadActiveReservations();
     }
 
-    public synchronized BudgetAllocation allocate(BudgetAllocationRequest request) {
+    public BudgetAllocation allocate(BudgetAllocationRequest request) {
         AgentProperties.Budget config = agentProperties.budget();
         BigDecimal totalBudget = money(request.totalBudgetUsdt());
         BigDecimal target = pctAmount(totalBudget, config.targetUtilizationPct());
         BigDecimal minTarget = pctAmount(totalBudget, config.minTargetUtilizationPct());
         BigDecimal maxUtilization = pctAmount(totalBudget, config.maxUtilizationPct());
-        BigDecimal usedBefore = usedBudget();
-        BigDecimal reservedBefore = config.reserveInflightBudget() ? reservedBudget() : BigDecimal.ZERO;
+        List<BudgetReservation> active = activeReservations(null);
+        BigDecimal usedBefore = sum(active, BudgetReservationStatus.USED);
+        BigDecimal reservedBefore = config.reserveInflightBudget()
+                ? sum(active, BudgetReservationStatus.RESERVED) : BigDecimal.ZERO;
         BigDecimal remaining = totalBudget.subtract(usedBefore).subtract(reservedBefore).max(BigDecimal.ZERO);
         BigDecimal slotWeight = config.slotWeight(request.slotIndex());
         BigDecimal slotBudget = totalBudget.multiply(slotWeight).setScale(8, RoundingMode.HALF_UP);
@@ -99,148 +112,191 @@ public class AutoTradeBudgetService {
         );
     }
 
-    public synchronized BudgetReservation reserveBudget(UUID planId, UUID pendingOrderId, String symbol,
-                                                        BigDecimal amount, BigDecimal totalBudgetUsdt) {
+    public BudgetReservation reserveBudget(UUID planId, UUID pendingOrderId, String symbol,
+                                           BigDecimal amount, BigDecimal totalBudgetUsdt) {
+        return reserve(null, planId, pendingOrderId, symbol, amount, totalBudgetUsdt, Integer.MAX_VALUE);
+    }
+
+    public BudgetReservation reserveAgentBudget(Long agentId, UUID planId, UUID pendingOrderId,
+                                                String symbol, BigDecimal amount, BigDecimal agentTotalBudgetUsdt) {
+        return reserveAgentBudget(agentId, planId, pendingOrderId, symbol, amount, agentTotalBudgetUsdt, Integer.MAX_VALUE);
+    }
+
+    public BudgetReservation reserveAgentBudget(Long agentId, UUID planId, UUID pendingOrderId, String symbol,
+                                                BigDecimal amount, BigDecimal agentTotalBudgetUsdt,
+                                                int maxOpenPositions) {
+        return reserve(agentId, planId, pendingOrderId, symbol, amount, agentTotalBudgetUsdt, maxOpenPositions);
+    }
+
+    private BudgetReservation reserve(Long agentId, UUID planId, UUID pendingOrderId, String symbol,
+                                      BigDecimal amount, BigDecimal totalBudgetUsdt, int maxOpenPositions) {
         BigDecimal normalized = money(amount);
         if (normalized.signum() <= 0) {
             return rejected(planId, pendingOrderId, symbol, normalized, "BUDGET_ORDER_MARGIN_BELOW_MIN");
         }
-        BigDecimal totalBudget = money(totalBudgetUsdt);
-        BigDecimal remaining = totalBudget.subtract(usedBudget()).subtract(reservedBudget());
-        if (remaining.compareTo(normalized) < 0) {
-            return rejected(planId, pendingOrderId, symbol, normalized, "TOTAL_BUDGET_EXHAUSTED");
-        }
-        UUID id = UUID.randomUUID();
-        Instant now = Instant.now();
-        BudgetReservation reservation = new BudgetReservation(id, planId, pendingOrderId, currentUserName(), symbol, normalized,
-                BudgetReservationStatus.RESERVED, now, now, "RESERVED");
-        reservations.put(id, reservation);
-        save(reservation);
-        return reservation;
-    }
-
-    /**
-     * 按 Agent 维度预占预算（复用 {@code auto_trade_budget_reservation.agent_id} 列）。
-     */
-    public synchronized BudgetReservation reserveAgentBudget(Long agentId, UUID planId, UUID pendingOrderId,
-                                                             String symbol, BigDecimal amount,
-                                                             BigDecimal agentTotalBudgetUsdt) {
-        BigDecimal normalized = money(amount);
-        if (normalized.signum() <= 0) {
-            return rejected(planId, pendingOrderId, symbol, normalized, "BUDGET_ORDER_MARGIN_BELOW_MIN");
-        }
-        BigDecimal totalBudget = money(agentTotalBudgetUsdt);
-        BigDecimal occupied = activeAgentBudget(agentId);
-        BigDecimal remaining = totalBudget.subtract(occupied);
-        if (remaining.compareTo(normalized) < 0) {
-            return rejected(planId, pendingOrderId, symbol, normalized, "AGENT_BUDGET_EXHAUSTED");
-        }
-        UUID id = UUID.randomUUID();
-        Instant now = Instant.now();
-        BudgetReservation reservation = new BudgetReservation(id, planId, pendingOrderId, currentUserName(), symbol, normalized,
-                BudgetReservationStatus.RESERVED, now, now, "AGENT_RESERVED");
-        reservations.put(id, reservation);
-        if (agentId != null) {
-            reservationAgentIds.put(id, agentId);
-        }
-        save(reservation);
-        return reservation;
-    }
-
-    public synchronized BigDecimal activeAgentBudget(Long agentId) {
-        if (agentId == null) {
-            return usedBudget().add(reservedBudget());
-        }
-        List<BudgetReservation> agentActive = activeAgentReservations(agentId);
-        return agentActive.stream()
-                .map(BudgetReservation::amount)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-    }
-
-    private List<BudgetReservation> activeAgentReservations(Long agentId) {
-        if (repository == null) {
-            return new ArrayList<>(reservations.values()).stream()
-                    .filter(item -> currentUserName().equals(item.userName()))
-                    .filter(AutoTradeBudgetService::active)
-                    .filter(item -> agentId.equals(reservationAgentIds.get(item.reservationId())))
-                    .toList();
-        }
-        List<BudgetReservationEntity> rows = repository.findByUserNameAndAgentIdAndStatusIn(
-                currentUserName(), agentId, List.of("RESERVED", "USED"));
-        if (rows == null) {
-            return List.of();
-        }
-        return rows.stream().filter(row -> exchangeMode.equals(row.getExchangeMode())).map(this::fromEntity).toList();
-    }
-
-    public synchronized Optional<BudgetReservation> reservation(UUID reservationId) {
-        if (reservationId == null) {
-            return Optional.empty();
-        }
-        BudgetReservation current = reservations.get(reservationId);
-        if (current != null) {
-            return Optional.of(current);
-        }
-        if (repository == null) {
-            return Optional.empty();
-        }
-        return findEntity(reservationId).map(this::fromEntity);
-    }
-
-    public synchronized Optional<BudgetReservation> reservationByPendingOrder(UUID pendingOrderId) {
         if (pendingOrderId == null) {
-            return Optional.empty();
+            return rejected(planId, null, symbol, normalized, "BUDGET_PENDING_ORDER_REQUIRED");
         }
-        if (repository != null) {
-            Optional<BudgetReservationEntity> row = repository.findFirstByUserNameAndPendingOrderId(
-                    currentUserName(), pendingOrderId.toString());
-            return row == null ? Optional.empty() : row.filter(r -> exchangeMode.equals(r.getExchangeMode())).map(this::fromEntity);
-        }
-        return reservations.values().stream()
-                .filter(item -> currentUserName().equals(item.userName()))
-                .filter(item -> pendingOrderId != null && pendingOrderId.equals(item.pendingOrderId()))
-                .findFirst();
+        String owner = currentUserName();
+        Supplier<BudgetReservation> claim = () -> {
+            if (!byPending(pendingOrderId).isEmpty()) {
+                return rejected(planId, pendingOrderId, symbol, normalized, "BUDGET_PENDING_ORDER_DUPLICATE");
+            }
+            List<BudgetReservation> active = activeReservations(agentId);
+            BigDecimal remaining = money(totalBudgetUsdt).subtract(sum(active, null));
+            if (remaining.compareTo(normalized) < 0) {
+                return rejected(planId, pendingOrderId, symbol, normalized,
+                        agentId == null ? "TOTAL_BUDGET_EXHAUSTED" : "AGENT_BUDGET_EXHAUSTED");
+            }
+            if (active.size() >= maxOpenPositions) {
+                return rejected(planId, pendingOrderId, symbol, normalized, "AGENT_MAX_OPEN_POSITIONS");
+            }
+            Instant now = Instant.now();
+            var reservation = new BudgetReservation(UUID.randomUUID(), planId, pendingOrderId, owner, symbol, normalized,
+                    BudgetReservationStatus.RESERVED, now, now, agentId == null ? "RESERVED" : "AGENT_RESERVED");
+            insert(reservation, agentId);
+            return reservation;
+        };
+        if (transactions == null) return local(claim);
+        BudgetReservation result = transactions.claim(owner, claim);
+        return result != null ? result : rejected(planId, pendingOrderId, symbol, normalized, "BUDGET_ACCOUNT_BUSY");
     }
 
-    public synchronized boolean isReserved(UUID reservationId, UUID pendingOrderId) {
+    public BigDecimal activeAgentBudget(Long agentId) {
+        return sum(activeReservations(agentId), null);
+    }
+
+    public Optional<BudgetReservation> reservation(UUID reservationId) {
+        if (reservationId == null) return Optional.empty();
+        if (repository != null) return findEntity(reservationId).map(this::fromEntity);
+        return local(() -> Optional.ofNullable(reservations.getOrDefault(reservationId, receipts.get(reservationId)))
+                .filter(item -> currentUserName().equals(item.userName())));
+    }
+
+    public Optional<BudgetReservation> reservationByPendingOrder(UUID pendingOrderId) {
+        if (pendingOrderId == null) return Optional.empty();
+        List<BudgetReservation> found = byPending(pendingOrderId);
+        return found.size() == 1 ? Optional.of(found.get(0)) : Optional.empty();
+    }
+
+    private List<BudgetReservation> byPending(UUID pendingOrderId) {
+        String owner = currentUserName();
+        if (repository == null) {
+            return local(() -> Stream.concat(reservations.values().stream(), receipts.values().stream())
+                    .filter(item -> owner.equals(item.userName()) && pendingOrderId.equals(item.pendingOrderId()))
+                    .limit(2).toList());
+        }
+        if (transactions != null) {
+            return transactions.byPending(owner, exchangeMode, pendingOrderId).stream().map(this::fromEntity).toList();
+        }
+        return repository.findFirstByUserNameAndPendingOrderId(owner, pendingOrderId.toString())
+                .filter(this::inScope).filter(row -> pendingOrderId.toString().equals(row.getPendingOrderId()))
+                .map(this::fromEntity).stream().toList();
+    }
+
+    public boolean isReserved(UUID reservationId, UUID pendingOrderId) {
+        if (transactions != null && pendingOrderId != null) {
+            return transactions.fresh(() -> reservationByPendingOrder(pendingOrderId)
+                    .filter(BudgetReservation::reserved)
+                    .filter(item -> item.reservationId().equals(reservationId)).isPresent());
+        }
         return reservation(reservationId)
-                .filter(item -> item.status() == BudgetReservationStatus.RESERVED)
+                .filter(BudgetReservation::reserved)
                 .filter(item -> pendingOrderId == null || pendingOrderId.equals(item.pendingOrderId()))
                 .isPresent();
     }
 
-    public synchronized BudgetReservation markUsed(UUID reservationId) {
-        BudgetReservation current = reservation(reservationId).orElse(null);
-        if (current == null || current.status() == BudgetReservationStatus.USED) {
-            return current;
-        }
-        if (current.status() != BudgetReservationStatus.RESERVED) {
-            return current;
-        }
-        BudgetReservation updated = withStatus(current, BudgetReservationStatus.USED, "USED");
-        reservations.put(reservationId, updated);
-        save(updated);
-        return updated;
+    /** Compare the original claim before an automatic send. The caller holds the account lock through submission. */
+    public boolean matchesReserved(UUID reservationId, UUID pendingOrderId, Long agentId, String symbol,
+                                   BigDecimal expectedBudget) {
+        if (reservationId == null || pendingOrderId == null || symbol == null || symbol.isBlank()
+                || expectedBudget == null || expectedBudget.signum() <= 0) return false;
+        Supplier<Boolean> check = () -> {
+            if (repository != null) {
+                if (transactions != null) {
+                    var rows = transactions.byPending(currentUserName(), exchangeMode, pendingOrderId);
+                    return rows.size() == 1 && Objects.equals(agentId, rows.get(0).getAgentId())
+                            && matches(fromEntity(rows.get(0)), reservationId, pendingOrderId, symbol, expectedBudget);
+                }
+                return findEntity(reservationId).filter(row -> Objects.equals(agentId, row.getAgentId()))
+                        .map(this::fromEntity).filter(item -> matches(item, reservationId, pendingOrderId,
+                                symbol, expectedBudget)).isPresent();
+            }
+            return Objects.equals(agentId, reservationAgentIds.get(reservationId)) && reservation(reservationId)
+                    .filter(item -> matches(item, reservationId, pendingOrderId, symbol, expectedBudget)).isPresent();
+        };
+        return transactions == null ? local(check) : transactions.fresh(check);
     }
 
-    public synchronized BudgetReservation release(UUID reservationId, String reason) {
-        BudgetReservation current = reservation(reservationId).orElse(null);
-        if (current == null || current.status() == BudgetReservationStatus.RELEASED) {
-            return current;
-        }
-        BudgetReservation updated = withStatus(current, BudgetReservationStatus.RELEASED,
+    private static boolean matches(BudgetReservation item, UUID reservationId, UUID pendingOrderId,
+                                   String symbol, BigDecimal expectedBudget) {
+        return item.reserved() && reservationId.equals(item.reservationId()) && pendingOrderId.equals(item.pendingOrderId())
+                && symbol.equals(item.symbol()) && item.amount().compareTo(money(expectedBudget)) == 0;
+    }
+
+    public BudgetReservation markUsed(UUID reservationId) {
+        return change(reservationId, BudgetReservationStatus.USED, "USED");
+    }
+
+    public BudgetReservation release(UUID reservationId, String reason) {
+        return change(reservationId, BudgetReservationStatus.RELEASED,
                 reason == null || reason.isBlank() ? "RELEASED" : reason);
-        reservations.put(reservationId, updated);
-        save(updated);
-        return updated;
     }
 
-    public synchronized BudgetStatusSnapshot snapshot(BigDecimal totalBudgetUsdt, int allowedSlots,
-                                                      List<String> underUtilizedReasons) {
+    /** A terminal order and a confirmed release are separate facts. Never report an unrelated receipt. */
+    public boolean releaseForOrder(UUID reservationId, UUID pendingOrderId, String reason) {
+        if (pendingOrderId == null || reservation(reservationId)
+                .filter(row -> pendingOrderId.equals(row.pendingOrderId())).isEmpty()) return false;
+        BudgetReservation receipt = release(reservationId, reason);
+        return receipt != null && receipt.status() == BudgetReservationStatus.RELEASED
+                && currentUserName().equals(receipt.userName()) && reservationId.equals(receipt.reservationId())
+                && pendingOrderId.equals(receipt.pendingOrderId());
+    }
+
+    private BudgetReservation change(UUID id, BudgetReservationStatus target, String reason) {
+        if (id == null) return null;
+        if (transactions != null) {
+            return transactions.change(currentUserName(), exchangeMode, id, target, reason)
+                    .map(this::fromEntity).orElse(null);
+        }
+        return local(() -> {
+            if (repository != null) {
+                return findEntity(id).map(row -> {
+                    var current = fromEntity(row);
+                    if (current.status() == target || !active(current)) return current;
+                    row.setStatus(target.name());
+                    row.setReason(reason);
+                    row.setUpdatedAt(Instant.now());
+                    repository.save(row);
+                    return fromEntity(row);
+                }).orElse(null);
+            }
+            BudgetReservation current = reservation(id).orElse(null);
+            if (current == null || current.status() == target || !active(current)) return current;
+            BudgetReservation updated = withStatus(current, target, reason);
+            if (target == BudgetReservationStatus.RELEASED) {
+                reservations.remove(id);
+                reservationAgentIds.remove(id);
+                receipts.put(id, updated);
+                if (receipts.size() > 128) receipts.remove(receipts.keySet().iterator().next());
+            } else {
+                reservations.put(id, updated);
+            }
+            return updated;
+        });
+    }
+
+    private synchronized <T> T local(Supplier<T> work) {
+        return work.get();
+    }
+
+    public BudgetStatusSnapshot snapshot(BigDecimal totalBudgetUsdt, int allowedSlots,
+                                         List<String> underUtilizedReasons) {
         AgentProperties.Budget config = agentProperties.budget();
         BigDecimal totalBudget = money(totalBudgetUsdt);
-        BigDecimal used = usedBudget();
-        BigDecimal reserved = reservedBudget();
+        List<BudgetReservation> active = activeReservations(null);
+        BigDecimal used = sum(active, BudgetReservationStatus.USED);
+        BigDecimal reserved = sum(active, BudgetReservationStatus.RESERVED);
         BigDecimal remaining = totalBudget.subtract(used).subtract(reserved).max(BigDecimal.ZERO);
         BigDecimal utilization = totalBudget.signum() <= 0
                 ? BigDecimal.ZERO
@@ -251,7 +307,7 @@ public class AutoTradeBudgetService {
             status = "FULL";
         } else if (utilization.compareTo(config.minTargetUtilizationPct()) >= 0) {
             status = "OK";
-        } else if (activeReservationCount() >= allowedSlots) {
+        } else if (active.size() >= allowedSlots) {
             status = "UNDER_UTILIZED";
         } else {
             status = "PARTIALLY_USED";
@@ -274,81 +330,50 @@ public class AutoTradeBudgetService {
         );
     }
 
-    public synchronized BigDecimal reservedBudget() {
-        return activeReservations().stream()
-                .filter(item -> item.status() == BudgetReservationStatus.RESERVED)
-                .map(BudgetReservation::amount)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    public BigDecimal reservedBudget() {
+        return sum(activeReservations(null), BudgetReservationStatus.RESERVED);
     }
 
-    public synchronized BigDecimal usedBudget() {
-        return activeReservations().stream()
-                .filter(item -> item.status() == BudgetReservationStatus.USED)
-                .map(BudgetReservation::amount)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    public BigDecimal usedBudget() {
+        return sum(activeReservations(null), BudgetReservationStatus.USED);
     }
 
-    private int activeReservationCount() {
-        return (int) activeReservations().stream()
-                .filter(item -> item.status() == BudgetReservationStatus.RESERVED
-                        || item.status() == BudgetReservationStatus.USED)
-                .count();
+    private static BigDecimal sum(List<BudgetReservation> rows, BudgetReservationStatus status) {
+        return rows.stream().filter(item -> status == null || item.status() == status)
+                .map(BudgetReservation::amount).reduce(BigDecimal.ZERO, BigDecimal::add);
     }
 
-    private List<BudgetReservation> activeReservations() {
+    private List<BudgetReservation> activeReservations(Long agentId) {
+        String owner = currentUserName();
         if (repository == null) {
-            return new ArrayList<>(reservations.values()).stream()
-                    .filter(item -> currentUserName().equals(item.userName()))
-                    .toList();
+            return local(() -> reservations.values().stream()
+                    .filter(item -> owner.equals(item.userName()))
+                    .filter(item -> agentId == null || agentId.equals(reservationAgentIds.get(item.reservationId())))
+                    .filter(AutoTradeBudgetService::active)
+                    .toList());
         }
-        List<BudgetReservationEntity> rows = repository.findByUserNameAndStatusIn(
-                currentUserName(), List.of("RESERVED", "USED"));
-        if (rows == null) {
-            return new ArrayList<>(reservations.values()).stream()
-                    .filter(item -> currentUserName().equals(item.userName()))
-                    .toList();
-        }
-        List<BudgetReservation> active = rows.stream()
-                .filter(row -> exchangeMode.equals(row.getExchangeMode()))
-                .map(this::fromEntity)
-                .toList();
-        Map<UUID, BudgetReservation> merged = new LinkedHashMap<>();
-        for (BudgetReservation reservation : active) {
-            merged.put(reservation.reservationId(), reservation);
-        }
-        reservations.values().stream()
-                .filter(item -> currentUserName().equals(item.userName()))
-                .filter(AutoTradeBudgetService::active)
-                .forEach(item -> merged.put(item.reservationId(), item));
-        for (BudgetReservation reservation : merged.values()) {
+        List<String> statuses = List.of("RESERVED", "USED");
+        List<BudgetReservationEntity> rows = agentId == null
+                ? repository.findByUserNameAndStatusIn(owner, statuses)
+                : repository.findByUserNameAndAgentIdAndStatusIn(owner, agentId, statuses);
+        return rows.stream().filter(this::inScope)
+                .filter(row -> agentId == null || agentId.equals(row.getAgentId()))
+                .map(this::fromEntity).filter(AutoTradeBudgetService::active).toList();
+    }
+
+    private void insert(BudgetReservation reservation, Long agentId) {
+        if (repository == null) {
             reservations.put(reservation.reservationId(), reservation);
-        }
-        return new ArrayList<>(merged.values());
-    }
-
-    private void loadActiveReservations() {
-        if (repository == null) {
+            if (agentId != null) reservationAgentIds.put(reservation.reservationId(), agentId);
             return;
         }
-        for (BudgetReservation reservation : activeReservations()) {
-            reservations.put(reservation.reservationId(), reservation);
-        }
-    }
-
-    private void save(BudgetReservation reservation) {
-        if (repository == null || reservation == null) {
-            return;
-        }
-        BudgetReservationEntity entity = findEntity(reservation.reservationId()).orElseGet(BudgetReservationEntity::new);
+        BudgetReservationEntity entity = new BudgetReservationEntity();
         entity.setExchangeMode(exchangeMode);
         entity.setReservationId(reservation.reservationId().toString());
         entity.setPlanId(reservation.planId() == null ? null : reservation.planId().toString());
         entity.setPendingOrderId(reservation.pendingOrderId() == null ? null : reservation.pendingOrderId().toString());
         entity.setUserName(reservation.userName());
-        Long agentId = reservationAgentIds.get(reservation.reservationId());
-        if (agentId != null) {
-            entity.setAgentId(agentId);
-        }
+        entity.setAgentId(agentId);
         entity.setSymbol(reservation.symbol());
         entity.setAmount(reservation.amount());
         entity.setStatus(reservation.status().name());
@@ -361,29 +386,21 @@ public class AutoTradeBudgetService {
     private Optional<BudgetReservationEntity> findEntity(UUID reservationId) {
         Optional<BudgetReservationEntity> row = repository.findByUserNameAndReservationId(
                 currentUserName(), reservationId.toString());
-        return row == null ? Optional.empty() : row.filter(r -> exchangeMode.equals(r.getExchangeMode()));
+        return row.filter(this::inScope).filter(item -> reservationId.toString().equals(item.getReservationId()));
+    }
+
+    private boolean inScope(BudgetReservationEntity row) {
+        return currentUserName().equals(row.getUserName()) && exchangeMode.equals(row.getExchangeMode());
     }
 
     private BudgetReservation fromEntity(BudgetReservationEntity entity) {
-        BudgetReservation reservation = new BudgetReservation(
-                UUID.fromString(entity.getReservationId()),
-                uuid(entity.getPlanId()),
-                uuid(entity.getPendingOrderId()),
-                entity.getUserName() == null || entity.getUserName().isBlank()
-                        ? OkxCredentialStore.SYSTEM_USER
-                        : entity.getUserName(),
-                entity.getSymbol(),
-                entity.getAmount() == null ? BigDecimal.ZERO : entity.getAmount(),
-                status(entity.getStatus()),
-                entity.getCreatedAt(),
-                entity.getUpdatedAt(),
-                entity.getReason()
-        );
-        reservations.put(reservation.reservationId(), reservation);
-        if (entity.getAgentId() != null) {
-            reservationAgentIds.put(reservation.reservationId(), entity.getAgentId());
+        if (entity.getAmount() == null || entity.getAmount().signum() <= 0) {
+            throw new IllegalStateException("BUDGET_INVALID_AMOUNT");
         }
-        return reservation;
+        return new BudgetReservation(UUID.fromString(entity.getReservationId()), uuid(entity.getPlanId()),
+                uuid(entity.getPendingOrderId()), entity.getUserName(), entity.getSymbol(), entity.getAmount(),
+                BudgetReservationStatus.valueOf(entity.getStatus()), entity.getCreatedAt(), entity.getUpdatedAt(),
+                entity.getReason());
     }
 
     private static UUID uuid(String value) {
@@ -391,17 +408,6 @@ public class AutoTradeBudgetService {
             return null;
         }
         return UUID.fromString(value);
-    }
-
-    private static BudgetReservationStatus status(String value) {
-        if (value == null || value.isBlank()) {
-            return BudgetReservationStatus.RELEASED;
-        }
-        try {
-            return BudgetReservationStatus.valueOf(value.trim());
-        } catch (IllegalArgumentException ex) {
-            return BudgetReservationStatus.RELEASED;
-        }
     }
 
     private BudgetReservation rejected(UUID planId, UUID pendingOrderId, String symbol, BigDecimal amount, String reason) {

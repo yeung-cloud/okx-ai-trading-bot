@@ -948,100 +948,19 @@ public class SingleSymbolAiAdvisor {
     }
 
     private static double computeEma(List<double[]> bars, int period) {
-        if (bars.isEmpty() || period <= 0) return -1;
-        double k = 2.0 / (period + 1.0);
-        double ema = bars.get(0)[3];
-        for (int i = 1; i < bars.size(); i++) {
-            ema = bars.get(i)[3] * k + ema * (1.0 - k);
-        }
-        return ema;
+        return SingleSymbolMarketRules.computeEma(bars, period);
     }
 
     static double computeEfficiencyRatio(List<double[]> bars, int window) {
-        if (bars == null || bars.size() < 4 || window < 4) return 0.0;
-        int w = Math.min(window, bars.size());
-        int start = bars.size() - w;
-        double net = Math.abs(bars.get(bars.size() - 1)[3] - bars.get(start)[0]);
-        double path = Math.abs(bars.get(start)[3] - bars.get(start)[0]);
-        for (int i = start + 1; i < bars.size(); i++) {
-            path += Math.abs(bars.get(i)[3] - bars.get(i - 1)[3]);
-        }
-        if (path <= 1e-18) return 0.0;
-        return Math.min(1.0, net / path);
+        return SingleSymbolMarketRules.computeEfficiencyRatio(bars, window);
     }
 
     static double computeAdx(List<double[]> bars, int period) {
-        if (bars == null || bars.size() < 8) return -1.0;
-        int n = bars.size();
-        int p = Math.min(period, Math.max(5, (n - 2) / 2));
-        if (n < p + 2) return -1.0;
-        double smoothTr = 0.0, smoothPlusDm = 0.0, smoothMinusDm = 0.0;
-        for (int i = 1; i <= p; i++) {
-            double h = bars.get(i)[1], l = bars.get(i)[2];
-            double prevH = bars.get(i - 1)[1], prevL = bars.get(i - 1)[2], prevC = bars.get(i - 1)[3];
-            double upMove = h - prevH;
-            double downMove = prevL - l;
-            smoothPlusDm += (upMove > downMove && upMove > 0) ? upMove : 0.0;
-            smoothMinusDm += (downMove > upMove && downMove > 0) ? downMove : 0.0;
-            smoothTr += Math.max(h - l, Math.max(Math.abs(h - prevC), Math.abs(l - prevC)));
-        }
-        List<Double> dxValues = new ArrayList<>();
-        double dx0 = calcDx(smoothTr, smoothPlusDm, smoothMinusDm);
-        if (dx0 >= 0) dxValues.add(dx0);
-        for (int i = p + 1; i < n; i++) {
-            double h = bars.get(i)[1], l = bars.get(i)[2];
-            double prevH = bars.get(i - 1)[1], prevL = bars.get(i - 1)[2], prevC = bars.get(i - 1)[3];
-            double upMove = h - prevH;
-            double downMove = prevL - l;
-            double plusDm = (upMove > downMove && upMove > 0) ? upMove : 0.0;
-            double minusDm = (downMove > upMove && downMove > 0) ? downMove : 0.0;
-            double tr = Math.max(h - l, Math.max(Math.abs(h - prevC), Math.abs(l - prevC)));
-            smoothTr = smoothTr - (smoothTr / p) + tr;
-            smoothPlusDm = smoothPlusDm - (smoothPlusDm / p) + plusDm;
-            smoothMinusDm = smoothMinusDm - (smoothMinusDm / p) + minusDm;
-            double dx = calcDx(smoothTr, smoothPlusDm, smoothMinusDm);
-            if (dx >= 0) dxValues.add(dx);
-        }
-        if (dxValues.isEmpty()) return -1.0;
-        int initCount = Math.min(p, dxValues.size());
-        double adx = 0.0;
-        for (int i = 0; i < initCount; i++) adx += dxValues.get(i);
-        adx /= initCount;
-        for (int i = initCount; i < dxValues.size(); i++) {
-            adx = ((adx * (p - 1)) + dxValues.get(i)) / p;
-        }
-        return adx;
-    }
-
-    private static double calcDx(double tr, double plusDm, double minusDm) {
-        if (tr <= 1e-18) return -1.0;
-        double plusDi = 100.0 * plusDm / tr;
-        double minusDi = 100.0 * minusDm / tr;
-        double sum = plusDi + minusDi;
-        return sum <= 1e-18 ? 0.0 : 100.0 * Math.abs(plusDi - minusDi) / sum;
+        return SingleSymbolMarketRules.computeAdx(bars, period);
     }
 
     static int countEmaCrosses(List<double[]> bars, int period, int lookback) {
-        if (bars == null || bars.size() < 4 || period <= 0) return 0;
-        double k = 2.0 / (period + 1.0);
-        double ema = bars.get(0)[3];
-        int start = Math.max(1, bars.size() - lookback);
-        int crosses = 0;
-        int prevSign = 0;
-        for (int i = 1; i < bars.size(); i++) {
-            ema = bars.get(i)[3] * k + ema * (1.0 - k);
-            if (i >= start) {
-                double diff = bars.get(i)[3] - ema;
-                int sign = diff > 0 ? 1 : (diff < 0 ? -1 : 0);
-                if (sign != 0) {
-                    if (prevSign != 0 && sign != prevSign) {
-                        crosses++;
-                    }
-                    prevSign = sign;
-                }
-            }
-        }
-        return crosses;
+        return SingleSymbolMarketRules.countEmaCrosses(bars, period, lookback);
     }
 
     enum ShortTermRegime {
@@ -1053,60 +972,11 @@ public class SingleSymbolAiAdvisor {
     }
 
     static ShortTermRegime detectShortTermRegime(BigDecimal livePrice, List<double[]> bars5m) {
-        if (bars5m == null || bars5m.size() < 6) {
-            return ShortTermRegime.TRANSITION;
-        }
-        if (livePrice != null && detectBreakoutDirection(livePrice, bars5m) != null) {
-            return ShortTermRegime.BREAKOUT;
-        }
-        int emaPeriod = Math.min(20, bars5m.size());
-        double er = computeEfficiencyRatio(bars5m, Math.min(12, bars5m.size()));
-        double adx = computeAdx(bars5m, 14);
-        int crosses = countEmaCrosses(bars5m, emaPeriod, Math.min(12, bars5m.size()));
-        if (er >= 0.50 || (adx >= 28.0 && crosses <= 1)) {
-            return ShortTermRegime.TRENDING;
-        }
-        if (er < 0.30 && ((adx >= 0 && adx < 22.0) || crosses >= 3)) {
-            return ShortTermRegime.RANGING;
-        }
-        return ShortTermRegime.TRANSITION;
+        return ShortTermRegime.valueOf(SingleSymbolMarketRules.detectShortTermRegime(livePrice, bars5m).name());
     }
 
-    /**
-     * 突破启动态识别：近 15m 放量（量比 >= 1.5x）且涨跌幅 >= 0.45% 并逼近/突破 60m 区间极值（>=92% 或 <=8%）。
-     * 优先抢占滞后的 ER/ADX 震荡标签，防止暴涨/暴跌启动初期逆势摸顶抄底。
-     */
     static String detectBreakoutDirection(BigDecimal livePrice, List<double[]> bars5m) {
-        if (livePrice == null || livePrice.signum() <= 0 || bars5m == null || bars5m.size() < 6) {
-            return null;
-        }
-        int n = bars5m.size();
-        double ref15 = bars5m.get(n - 3)[0];
-        if (ref15 <= 0) return null;
-        double live = livePrice.doubleValue();
-        double chg15Pct = (live - ref15) / ref15 * 100.0;
-        if (Math.abs(chg15Pct) < 0.45) return null;
-
-        int w = Math.min(12, n);
-        int start = n - w;
-        double hi = bars5m.get(start)[1], lo = bars5m.get(start)[2];
-        double volSum = 0.0;
-        int baseVolCount = Math.max(1, w - 2);
-        for (int i = start; i < n; i++) {
-            hi = Math.max(hi, bars5m.get(i)[1]);
-            lo = Math.min(lo, bars5m.get(i)[2]);
-            if (i < n - 2) volSum += bars5m.get(i)[4];
-        }
-        if (hi <= lo) return null;
-        double posPct = (live - lo) / (hi - lo) * 100.0;
-        double avgPrevVol = volSum / baseVolCount;
-        double recentMaxVol = Math.max(bars5m.get(n - 1)[4], bars5m.get(n - 2)[4]);
-        double volRatio = avgPrevVol > 1e-12 ? recentMaxVol / avgPrevVol : 1.0;
-        if (volRatio < 1.5) return null;
-
-        if (chg15Pct >= 0.45 && posPct >= 92.0) return "向上突破";
-        if (chg15Pct <= -0.45 && posPct <= 8.0) return "向下破位";
-        return null;
+        return SingleSymbolMarketRules.detectBreakoutDirection(livePrice, bars5m);
     }
 
     static String buildRegimeExitGuidance(ShortTermRegime regime, SymbolProfile profile) {

@@ -24,6 +24,32 @@ import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
 class OkxTradeAdapterTest {
+    @Test void unverifiedPositionModeRefusesLeverageAndNewOrders() {
+        var gateway = new CapturingGateway();
+        var adapter = new OkxTradeAdapter(gateway,OkxInstrumentRules::defaultFor,() -> null);
+        assertThatThrownBy(() -> adapter.placeOrder(order())).isInstanceOf(OrderNotSubmittedException.class);
+        assertThat(gateway.leveragePayload).isNull();
+        assertThat(gateway.payload).isNull();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"net","long","short"})
+    void knownPositionSideCanStillBeClosedWhenConfigurationServiceIsDown(String side) {
+        var gateway = new CapturingGateway();
+        var rest = org.mockito.Mockito.mock(com.example.quant.crypto.OkxRestClient.class);
+        org.mockito.Mockito.when(rest.privateGet("/api/v5/account/config"))
+                .thenThrow(new IllegalStateException("config unavailable"));
+        var provider = new OkxAccountConfigService(rest);
+        assertThatThrownBy(provider::positionMode).hasMessage("config unavailable");
+        var adapter = new OkxTradeAdapter(gateway,OkxInstrumentRules::defaultFor,provider);
+        var context = TradingOperationContext.of(TradingOperationType.CLOSE_POSITION,"owner",null,"MANUAL_CLOSE")
+                .withDirection("net".equals(side) ? "short" : side);
+        adapter.closePosition("BTC-USDT-SWAP",side,"isolated","safety1",context);
+        org.mockito.Mockito.verify(rest,org.mockito.Mockito.times(1)).privateGet("/api/v5/account/config");
+        if (side.equals("net")) assertThat(gateway.closePayload).doesNotContainKey("posSide");
+        else assertThat(gateway.closePayload).containsEntry("posSide",side);
+    }
+
     @Test
     void canonicalProductionPathFailsClosedWhenSnapshotIsMissing() {
         CapturingGateway gateway = new CapturingGateway();
@@ -58,6 +84,37 @@ class OkxTradeAdapterTest {
     }
 
     @Test
+    void leverageRejectionCannotReduceLeverageWithoutRepricingAndReservingAgain() {
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var gateway = new CapturingGateway() {
+            @Override public JsonNode setLeverage(Map<String, String> payload) {
+                if (attempts.incrementAndGet() == 1) throw new OkxApiRejectedException("leverage rejected");
+                return super.setLeverage(payload);
+            }
+        };
+        assertThatThrownBy(() -> testAdapter(gateway).placeOrder(order())).isInstanceOf(OrderNotSubmittedException.class);
+        assertThat(attempts.get()).isEqualTo(1);
+        assertThat(gateway.payload).isNull();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"null","missing","instId","sCode","lever","mgnMode","posSide"})
+    void mismatchedLeverageAckRejectsBeforeAnyOrderWire(String field) {
+        var gateway = new CapturingGateway() {
+            @Override public JsonNode setLeverage(Map<String, String> payload) {
+                if ("null".equals(field)) return null;
+                var response = OkxTestReceipts.leverage(payload);
+                if ("missing".equals(field)) response.remove("data");
+                else ((ObjectNode)response.path("data").get(0)).put(field, "lever".equals(field) ? "1" : "invalid");
+                return response;
+            }
+        };
+        assertThatThrownBy(() -> testAdapter(gateway).placeOrder(order())).isInstanceOf(OrderNotSubmittedException.class)
+                .hasMessageContaining("ENTRY_LEVERAGE_UNCONFIRMED");
+        assertThat(gateway.payload).isNull();
+    }
+
+    @Test
     void leverageTimeoutIsKnownToOccurBeforeTheOrderRequest() {
         LeverageTimeoutGateway gateway = new LeverageTimeoutGateway();
         OkxTradeAdapter adapter = testAdapter(gateway);
@@ -74,12 +131,70 @@ class OkxTradeAdapterTest {
         OkxTradeAdapter adapter = testAdapter(gateway);
         PendingOrder order = order();
 
+        order.applyBudgetReservation(new BigDecimal("250"),UUID.randomUUID(),"{}","AUTOrecovery");
         OrderExecutionResult result = adapter.recoverUnknownSubmitStatus(order);
 
         assertThat(result.submitted()).isTrue();
         assertThat(result.externalOrderId()).isEqualTo("history-order-1");
         assertThat(gateway.queryOrderPayload).containsEntry("clOrdId", order.clientOrderId());
         assertThat(gateway.historyPayload).containsEntry("clOrdId", order.clientOrderId());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"code","ordId","instId","clOrdId","side","posSide","tdMode",
+            "ordType","reduceOnly","sz","px","state","accFillSz","overfilled","underfilled","duplicate","staleOrder"})
+    void clientIdAloneCannotEstablishThatTheOriginalOrderExecuted(String wrong) {
+        var gateway = new HistoryRecoveryGateway() {
+            @Override public JsonNode queryOrderHistory(Map<String,String> payload) {
+                var root = (ObjectNode)super.queryOrderHistory(payload);
+                var item = (ObjectNode)root.at("/data/0");
+                switch(wrong) {
+                    case "code" -> root.put("code","50004");
+                    case "ordId","clOrdId" -> item.remove(wrong);
+                    case "reduceOnly" -> item.put(wrong,true);
+                    case "overfilled" -> item.put("accFillSz","6");
+                    case "underfilled" -> item.put("accFillSz","0.5");
+                    case "duplicate" -> root.withArray("data").add(item.deepCopy().put("ordId","different"));
+                    case "staleOrder" -> item.put("cTime","1700000000000");
+                    default -> item.put(wrong,"invalid");
+                }
+                return root;
+            }
+        };
+        var order = order();
+        order.applyBudgetReservation(new BigDecimal("250"), UUID.randomUUID(),"{}","AUTOecho");
+        assertThat(testAdapter(gateway).recoverUnknownSubmitStatus(order).unknown()).isTrue();
+        assertThat(gateway.payload).isNull();
+    }
+
+    @Test void anImmediateTimeoutCannotAdoptTheOppositeSideOrAnotherContract() {
+        var gateway = new TimeoutThenFoundGateway() {
+            @Override public JsonNode queryOrder(Map<String,String> payload) {
+                var root = super.queryOrder(payload);
+                ((ObjectNode)root.at("/data/0")).put("instId","ETH-USDT-SWAP").put("side","sell");
+                return root;
+            }
+        };
+        assertThatThrownBy(() -> testAdapter(gateway).placeOrder(order()))
+                .isInstanceOf(com.example.quant.order.OrderSubmitStatusUnknownException.class);
+    }
+
+    @Test void aFillByItselfCannotDetermineTheOriginalOrderOrTheRemainingExposure() {
+        var gateway = new HistoryRecoveryGateway() {
+            @Override public JsonNode queryOrderHistory(Map<String,String> payload) {
+                return new ObjectMapper().createObjectNode().put("code","0").putArray("data");
+            }
+            @Override public JsonNode fills(Map<String,String> payload) {
+                var response = new ObjectMapper().createObjectNode().put("code","0");
+                response.putArray("data").addObject().put("clOrdId","AUTOfill").put("ordId","7")
+                        .put("fillSz","1").put("instId","BTC-USDT-SWAP");
+                return response;
+            }
+        };
+        var order = order();
+        order.applyBudgetReservation(BigDecimal.ONE, UUID.randomUUID(),"{}","AUTOfill");
+        assertThat(testAdapter(gateway).recoverUnknownSubmitStatus(order).unknown()).isTrue();
+        assertThat(gateway.payload).isNull();
     }
 
     @Test
@@ -223,11 +338,15 @@ class OkxTradeAdapterTest {
     @Test
     void omitsPosSideWhenAccountUsesNetMode() {
         CapturingGateway gateway = new CapturingGateway();
-        OkxTradeAdapter adapter = new OkxTradeAdapter(gateway, OkxInstrumentRules::defaultFor,
-                () -> OkxPositionMode.NET);
+        var records = org.mockito.Mockito.mock(com.example.quant.agent.execution.TradeOrderRecordService.class);
+        OkxTradeAdapter adapter = new OkxTradeAdapter(gateway, records, OkxInstrumentRules::defaultFor,
+                () -> OkxPositionMode.NET, new AgentProperties());
 
-        adapter.placeOrder(order());
-
+        var order = order();
+        adapter.placeOrder(order);
+        org.mockito.Mockito.verify(records).recordSubmitted(org.mockito.ArgumentMatchers.eq(order),
+                org.mockito.ArgumentMatchers.argThat(r -> "net".equals(r.posSide())));
+        assertThat(order.posSide()).isEqualTo("long");
         assertThat(gateway.leveragePayload).doesNotContainKey("posSide");
         assertThat(gateway.payload).doesNotContainKey("posSide");
         assertThat(gateway.algoPayloads).allSatisfy(payload -> assertThat(payload).doesNotContainKey("posSide"));
@@ -261,6 +380,41 @@ class OkxTradeAdapterTest {
         assertThat(gateway.closePayload).containsEntry("instId", "ETH-USDT-SWAP");
         assertThat(gateway.closePayload).containsEntry("mgnMode", "isolated");
         assertThat(gateway.closePayload).doesNotContainKey("posSide");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"missing-code","missing-sCode","wrong-client","no-client",
+            "empty-id","algo-only","extra-item","wrong-symbol","malformed-id","unknown-code"})
+    void unverifiedOrderAcknowledgementsUseTheOriginalClientForReadOnlyRecovery(String cause) {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var gateway = new CapturingGateway() {
+            @Override public JsonNode placeOrder(Map<String,Object> payload) {
+                calls.incrementAndGet();
+                this.payload = payload;
+                var root = new ObjectMapper().createObjectNode().put("code","0");
+                var data = root.putArray("data");
+                var row = data.addObject().put("sCode","0").put("ordId","123").put("clOrdId",payload.get("clOrdId").toString());
+                switch (cause) {
+                    case "missing-code" -> root.remove("code");
+                    case "missing-sCode" -> row.remove("sCode");
+                    case "wrong-client" -> row.put("clOrdId","different");
+                    case "no-client" -> row.remove("clOrdId");
+                    case "empty-id" -> row.put("ordId","");
+                    case "algo-only" -> { row.remove("ordId"); row.put("algoId","123"); }
+                    case "extra-item" -> data.add(row.deepCopy());
+                    case "wrong-symbol" -> row.put("instId","ETH-USDT-SWAP");
+                    case "malformed-id" -> row.put("ordId",false);
+                    case "unknown-code" -> root.put("code","50004");
+                }
+                return root;
+            }
+        };
+        var source = order();
+        source.applyBudgetReservation(new BigDecimal("22.5"),UUID.randomUUID(),"{}","AUTOacktest");
+        assertThatThrownBy(() -> testAdapter(gateway).placeOrder(source))
+                .isInstanceOf(com.example.quant.order.OrderSubmitStatusUnknownException.class);
+        assertThat(calls.get()).isEqualTo(1);
+        assertThat(gateway.queryOrderPayload).containsEntry("clOrdId","AUTOacktest");
     }
 
     @Test
@@ -342,7 +496,7 @@ class OkxTradeAdapterTest {
                 new BigDecimal("0.01"), new BigDecimal("0.1")));
     }
 
-    private static PendingOrder order() {
+    static PendingOrder order() {
         return new PendingOrder(
                 UUID.randomUUID(),
                 MarketType.OKX_SWAP,
@@ -419,14 +573,15 @@ class OkxTradeAdapterTest {
         @Override
         public JsonNode setLeverage(Map<String, String> payload) {
             this.leveragePayload = payload;
-            return new ObjectMapper().createObjectNode().putArray("data").addObject();
+            return OkxTestReceipts.leverage(payload);
         }
 
         @Override
         public JsonNode placeOrder(Map<String, Object> payload) {
             this.payload = payload;
             ObjectNode root = new ObjectMapper().createObjectNode();
-            root.putArray("data").addObject().put("ordId", "123456");
+            root.put("code","0").putArray("data").addObject().put("ordId", "123456")
+                    .put("sCode","0").put("clOrdId",payload.get("clOrdId").toString());
             return root;
         }
 
@@ -454,7 +609,9 @@ class OkxTradeAdapterTest {
         public JsonNode closePosition(Map<String, String> payload) {
             this.closePayload = payload;
             ObjectNode root = new ObjectMapper().createObjectNode();
-            root.putArray("data").addObject().put("ordId", "close-123456");
+            root.put("code", "0").putArray("data").addObject().put("ordId", "close-123456")
+                    .put("instId", payload.get("instId")).put("posSide", payload.getOrDefault("posSide", "net"))
+                    .put("clOrdId", payload.getOrDefault("clOrdId", ""));
             return root;
         }
     }
@@ -462,7 +619,7 @@ class OkxTradeAdapterTest {
     private static class RejectingGateway implements OkxOrderGateway {
         @Override
         public JsonNode setLeverage(Map<String, String> payload) {
-            return new ObjectMapper().createObjectNode().putArray("data").addObject();
+            return OkxTestReceipts.leverage(payload);
         }
 
         @Override
@@ -470,6 +627,7 @@ class OkxTradeAdapterTest {
             ObjectNode root = new ObjectMapper().createObjectNode();
             ObjectNode item = root.putArray("data").addObject();
             item.put("ordId", "");
+            root.put("code","1");
             item.put("sCode", "51008");
             item.put("sMsg", "Order failed");
             return root;
@@ -490,8 +648,10 @@ class OkxTradeAdapterTest {
             ObjectNode item = root.putArray("data").addObject();
             item.put("ordId", "recovered-ord-1");
             item.put("clOrdId", payload.get("clOrdId"));
-            item.put("state", "live");
-            return root;
+            item.put("state", "live").put("accFillSz","0").put("side","buy").put("posSide","long")
+                    .put("tdMode","cross").put("ordType","limit").put("sz",this.payload.get("sz").toString()).put("px","100")
+                    .put("instId",payload.get("instId")).put("reduceOnly",false);
+            return root.put("code","0");
         }
     }
 
@@ -538,8 +698,9 @@ class OkxTradeAdapterTest {
                     .put("ordId", "history-order-1")
                     .put("clOrdId", payload.get("clOrdId"))
                     .put("state", "filled")
-                    .put("accFillSz", "5");
-            return root;
+                    .put("accFillSz", "5").put("side","buy").put("posSide","long").put("instId",payload.get("instId"))
+                    .put("tdMode","cross").put("ordType","limit").put("sz","5").put("px","100").put("reduceOnly",false);
+            return root.put("code","0");
         }
     }
 }

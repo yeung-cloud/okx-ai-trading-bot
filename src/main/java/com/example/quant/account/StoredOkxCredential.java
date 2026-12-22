@@ -6,4 +6,5 @@ public record StoredOkxCredential(
         String encodedPassphrase,
         String maskedApiKey
 ) {
+    @Override public String toString() { return "StoredOkxCredential[redacted]"; }
 }

@@ -1,8 +1,8 @@
-# Quant Assistant — OKX 永续合约 AI 交易机器人
+# Quant Assistant — OKX 永续合约交易与研究系统
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Quant Assistant** 是面向 **OKX USDT 永续合约** 的自托管量化交易机器人和多用户控制台。你可以扫描全市场，也可以让大语言模型（LLM）交易 Agent 跟踪单个合约，查看每次决策的依据、风控检查和成交记录。
+**Quant Assistant** 是面向 **OKX USDT 永续合约** 的自托管交易系统和多用户控制台。程序按既有策略确定方向，按预算、止损和账户约束计算仓位。AI 可以在后台提出有证据的异议，包括持仓复判。它没有开仓、否决、反向、调仓、修改风控或平仓权限。
 
 [从本地模拟交易开始](#快速开始)，用 `PAPER` 模式演练开仓到结算的全过程。要研究历史表现，可用 [Python 离线研究工作台](quant-research/README.md) 回测 BTC 和 ETH 策略。
 
@@ -26,8 +26,11 @@
   - [命令行启动（Linux / macOS / Windows）](#命令行启动linux--macos--windows)
   - [服务器部署与升级](#服务器部署与升级)
   - [交易模式](#交易模式)
+- [双盘切换](#双盘切换)
 - [交易路径：从演练到实盘](#交易路径从演练到实盘)
 - [核心引擎机制与精确规格](#核心引擎机制与精确规格)
+- [交易与影子研究](#交易与影子研究)
+- [隔离回放与专项验证](#隔离回放与专项验证)
 - [防前视 / 时点数据（PIT）与离线研究](#防前视--时点数据pit与离线研究)
 - [可观测性与已结算盈亏](#可观测性与已结算盈亏)
 - [深度文档索引](#深度文档索引)
@@ -39,11 +42,11 @@
 
 | 维度 | 核心特性 |
 | --- | --- |
-| **双交易路径** | **全市场 V2 扫描**按流动性、量价结构与 7 因子排名筛选 USDT 永续候选；**固定合约 AI Agent** 绑定单一合约（如 `BTC-USDT-SWAP`），基于实时 WebSocket 行情运行，持仓期间优先管理已有仓位。 |
-| **纯行情结构 AI 与多模型故障切换** | 默认开启 **AI 纯行情结构自动交易模式**（`QUANT_AI_AGENT_PRICE_ACTION_MODE=true`），将已收盘多周期裸 K 线（`1D / 4H / 1H / 15m`）、关键支撑阻力位、BTC 大盘背景与平仓反思记忆交给个人大模型决策；支持 **跟随 AI / 反向 AI**、HTTP 429/401/403/5xx/超时下的**多大模型自动故障切换**及规则引擎兜底。 |
-| **风控与三段止盈执行闭环** | 固定杠杆梯度自动预降级（`100 → 75 → 50 → 20 → 10 → 5 → 3`）确保逐仓强平位于止损安全外侧；ATR 自适应波动止损下限；**TP1（`+1.5R`）/ TP2（`+2.5R`）/ TP3（`+4.0R`）** 分批止盈与整笔净保本推进、黄灯只紧不松追踪锁利、连亏缩量冷却、外部平仓检测与**紧急停止（Kill Switch）**。 |
+| **两条交易路径** | 全市场扫描沿用准入与七因子排名，在合格 USDT 永续中发现候选。固定合约 Agent 跟踪指定标的，优先管理已持仓位。 |
+| **异步研究** | 哨兵、链上核验、叙事溯源和分析师记录候选、反证、缺失与失效条件。独立计算订单流、条件概率、净期望收益和反事实结果。 |
+| **风控与持仓保护** | 风险预算限制、逐仓强平距离检查、杠杆逐级下调、三段止盈、净保本及交易所保护单。关键决策落库失败阻止新增风险，继续处理减仓、退出与对账。 |
 | **时点数据（PIT）与防前视检查** | 按决策时刻筛选已收盘 K 线、新闻和复盘记录。[查看测试覆盖范围](#防前视--时点数据pit与离线研究)。 |
-| **多用户控制台与可观测性** | 个人凭据加密存储（`QUANT_CREDENTIAL_MASTER_KEY`），支持 `PAPER` / `MANUAL_CONFIRM` / `AUTO` 执行模式、6 周期交互式 K 线图（`1m / 5m / 15m / 1H / 4H / 24H`）、小白友好版**决策轨迹**、北京时间已结算盈亏日历，以及可选 **Prometheus + Grafana** 监控。 |
+| **双盘与可观测性** | 独立账户、凭据与存储。切换当前盘面时仍可见另一盘的 Agent 和保护状态。支持成交归因、滑点、执行时延分布和毫秒级时间轴。 |
 
 ---
 
@@ -52,17 +55,22 @@
 ```mermaid
 flowchart LR
     User["交易员 / 多用户浏览器"] --> UI["React + TypeScript 控制台<br/>(frontend/)"]
-    UI --> API["Spring Boot 交易核心<br/>(Java 17 · src/)"]
+    UI -->|"/api/quant"| API["当前主服务"]
+    UI -->|"/api/peer/quant"| Peer["可选独立服务<br/>另一环境与专属数据库"]
 
     subgraph Core["交易与风控引擎"]
         API --> Scanner["全市场 V2 扫描器<br/>(流动性 + 7 因子排名)"]
-        API --> Agent["固定合约 AI Agent<br/>(裸 K 线结构 + 多模型切换)"]
+        API --> Agent["固定合约 Agent<br/>行情事件与定时兜底"]
         Scanner --> Risk["风控、动态降杠杆<br/>与三段止盈执行引擎"]
         Agent --> Risk
     end
 
-    Agent --> LLM["个人大模型 API<br/>(主模型 + 备用自动切换)"]
-    Risk --> OKX["OKX V5 REST & WebSocket<br/>(DISABLED / DEMO / LIVE)"]
+    Risk --> Journal["同步决策日志与风险预占"]
+    Journal --> DB
+    Journal -.-> ResearchJob["异步证据、AI 异议与影子计算"]
+    Agent --> Guard["独立保护与回报处理"]
+    Guard --> OKX
+    Journal -->|复核通过| OKX["OKX V5 REST 与 WebSocket"]
     API --> DB["MySQL + Flyway 自动迁移"]
     API --> Obs["Prometheus / Grafana<br/>(observability/)"]
 
@@ -77,9 +85,9 @@ flowchart LR
 
 | 路径 | 说明 |
 | --- | --- |
-| [`src/`](src) | Java 17 / Spring Boot 3.2.5 后端：OKX V5 接入、V2 市场扫描、固定合约 AI Agent、多大模型故障切换、风控与退出编排、Flyway 迁移及 PIT 防前视守卫。 |
+| [`src/`](src) | Java 17 / Spring Boot 3.2.5 后端，包含 OKX 行情与执行、交易策略、风控、决策日志、影子研究、性能监控与 Flyway 迁移。 |
 | [`frontend/`](frontend) | React 18 + TypeScript + Vite 6 + Tailwind CSS v4 + MUI/Radix 控制台：OKX 合约看板、我的 Agent、6 周期交互式 K 线、决策轨迹、当前持仓/委托与盈亏日历。 |
-| [`quant-research/`](quant-research/README.md) | Python 离线 BTC/ETH 基金研究工作台：含时点视图（`pit`）、滚动回测、归因/审计脚本与双币投毒测试。**不包含任何交易密钥或下单函数。** |
+| [`quant-research/`](quant-research/README.md) | Python 离线 BTC/ETH 时点研究、公开数据导入、方向对照、概率与收益评估、隔离执行基准。无需交易凭据。 |
 | [`akshare-service/`](akshare-service) | 本地开发环境下使用的行情辅助服务。 |
 | [`observability/`](observability/prometheus/prometheus.yml) | 搭配 [`docker-compose.observability.yml`](docker-compose.observability.yml) 使用的 Prometheus 采集配置与 Grafana 监控入口。 |
 | [`scripts/`](scripts) | 镜像构建推送脚本与只读研究/审计导出工具（如 [`export_exit_cost_report.py`](scripts/research/export_exit_cost_report.py)）。 |
@@ -91,7 +99,7 @@ flowchart LR
 
 ### Docker Compose 本地启动（推荐）
 
-准备 **Docker Engine** 与 **Docker Compose v2**。
+准备 **Docker Engine** 与 **Docker Compose v2**。下列启动步骤会自动迁移数据库，仅用于已经确认可写的新建隔离环境。仅做离线研究或运行基准时请直接进入[隔离回放与专项验证](#隔离回放与专项验证)。
 
 1. 在仓库根目录创建 `.env` 并生成 32 字节 Base64 凭据加密主密钥（已有 `.env` 会保留；若数据库已含加密账户数据，继续使用原主密钥）：
 
@@ -136,7 +144,7 @@ services:
       QUANT_REALTIME_WS_ENABLED: "true"
 ```
 
-使用两个 Compose 文件启动。可保持 `.env` 中的 `TRADING_MODE=DISABLED` 进行本地 `PAPER` 演练；接入 OKX 模拟盘时将其改为 `DEMO`，用同一命令重建容器并在控制台绑定模拟盘凭据：
+两个 Compose 文件合用时，保留 `TRADING_MODE=DISABLED` 进行本地 `PAPER` 演练。新建模拟盘服务须单独配置数据库、数据卷和模拟盘凭据。固定合约向交易所发单还要求 `QUANT_SINGLE_SYMBOL_ALLOWED_MODE` 与当前环境一致，默认值为 `DEMO`。
 
 ```bash
 docker compose --env-file .env -f docker-compose.yml -f compose.single-symbol.yml up -d --wait
@@ -190,20 +198,31 @@ docker compose --env-file .env logs --tail=100 app
 
 ---
 
+## 双盘切换
+
+`PAPER` 是单个 Agent 的本地演练方式，`DEMO` 和 `LIVE` 是服务端绑定的 OKX 环境。**右上角按钮只切换当前标签页的操作对象**。切换不会启动交易、停掉另一端的 Agent、搬移订单或撤销保护。已提交的请求仍归原盘。两盘都在运行时，两边的真实权限和交易风险继续生效。
+
+1. 单服务默认 `quant.terminal.paired=false`。双盘需要两个独立的后端进程，各自使用专属数据库与数据卷、凭据、加密主密钥、会话和研究目录。一端绑定 `DEMO`，另一端绑定 `LIVE`，两端均显式配置 `QUANT_TERMINAL_PAIRED=true`。`DISABLED` 不能参与双盘。仓库的基础 Compose 只定义单服务，新增环境变量需显式传入服务。
+2. 同源入口将 `/api/quant` 转发给主服务，将 `/api/peer/quant` 重写为另一服务的 `/api/quant`。保留请求与响应的 `X-Quant-Environment`，不要缓存或重定向鉴权流量。开发代理读取 `VITE_BACKEND_URL` 和 `VITE_QUANT_PEER_BACKEND`。生产反向代理需单独配置。
+3. 在两端分别验证同名用户。首次切换或目标会话失效时需要目标端认证。只有身份、盘面和返回标记一致才会切换。状态栏显示另一盘的运行数、持仓和保护告警。连接失败时应按未知处理。
+4. [V86–V97](src/main/resources/db/migration) 新增盘面标记、日志、时点字段、研究表、耗时、确认租约和补写记录。[环境检查](src/main/java/com/example/quant/config/TerminalEnvironment.java) 拒绝混用已绑定的库。无盘面标记的旧凭据或记录需要先独立核实归属，确认后才能声明原有 `quant.terminal.legacy-mode`。该声明不能把一种环境转换成另一种。
+
+---
+
 ## 交易路径：从演练到实盘
 
 | 路径 | 控制台入口 | 运行方式 |
 | --- | --- | --- |
-| **全市场扫描** | 「OKX合约」 | 共享 V2 扫描按流动性、量价结构和交易资格筛选候选，综合评分与 V2 排名辅助筛选。扫描型 Agent 消费扫描结果，经个人模型分析、风控与执行检查后，按配置执行 `PAPER`、`MANUAL_CONFIRM` 或 `AUTO`。 |
+| **全市场扫描** | 「OKX合约」 | 按既有准入、流动性、量价结构和排名发布候选。扫描型 Agent 由程序决定方向，通过风控和执行复核后，按配置执行 `PAPER`、`MANUAL_CONFIRM` 或 `AUTO`。 |
 | **固定合约 Agent** | 「我的 Agent」（[`AgentsPage.tsx`](frontend/src/pages/AgentsPage.tsx)） | 绑定单个 USDT 永续合约（如 `BTC-USDT-SWAP`），使用实时行情，按方向偏好、固定保证金和目标杠杆运行；持仓期间优先管理已有仓位。 |
 
 ### 使用步骤
 
 1. **核对系统状态**：登录后打开「系统控制」，核对服务器交易模式、紧急停止状态及旧版全局自动交易开关。服务器交易模式决定 OKX 环境，Agent 运行模式决定单个 Agent 的执行方式。
 2. **本地 `PAPER` 演练**：在「我的 Agent」新建固定合约 Agent，配置合约、方向偏好、固定保证金和目标杠杆。选择 `PAPER` 可完整演练决策、持仓和结算，无需向 OKX 提交委托（固定合约支持 `AUTO`，扫描型 Agent 支持 `MANUAL_CONFIRM` 生成待确认订单）。
-3. **接入模拟盘与大模型**：需要提交 OKX 模拟盘委托时，以 `DEMO` 启动服务，在「账号绑定」绑定模拟盘凭据，在「大模型 API」配置个人模型，并选择 `AUTO`。模型未配置或不可用时，固定合约 Agent 可降级按行情指标生成计划。
+3. **核对模拟盘权限**。需要实际验证 OKX 模拟撮合时，先在独立的 `DEMO` 实例核对账号、凭据、Agent 权限和保护策略。`AUTO` 可能发出交易所委托。研究模型无需参与授权。
 4. **查看轨迹与交互式 K 线**：启动后在「我的 Agent」查看行情连接、实时**运行时间**、当前仓位、小白友好版**决策轨迹**与**开仓记录**（顶部胜率/盈亏/手续费总览、持仓时长、保证金回报率、可视化「止损←开仓→止盈」进度条与白话中文步骤说明），以及交互式 6 周期 K 线图（**`1m / 5m / 15m / 1H / 4H / 24H`**、悬停/触屏十字准星 OHLCV 读数、点击弹出带成交量副图和开仓/止盈/止损参考线的宽屏大图）。手动运行可跳过首次等待，服务端权限与风控检查仍强制生效。
-5. **AI 纯行情结构与跟随/反向模式**：`QUANT_AI_AGENT_PRICE_ACTION_MODE=true`（默认开启）下，固定合约 Agent 将已收盘多周期裸 K 线（`1D / 4H / 1H / 15m`）、关键支撑阻力位、BTC 大盘背景、近期复盘与自动平仓反思记忆交给大模型，按「定格局 → 看位置与 K 线语言 → 反方检验 → 择优决策」四步框架直接输出 `LONG` 或 `SHORT`（不被旧 EMA 规则分差前置拦截或覆盖）。当默认模型遭遇 429、401/403、超时或 5xx 时，系统按优先级自动切换至其他备用模型，全部失败后降级规则引擎。每个固定合约 Agent 可单独选择「跟随 AI」（默认）或「反向 AI」（镜像方向与风险距离；方向冲突时跳过；规则降级信号保持原方向）。
+5. **复核决策**。在决策详情对照程序方向、最强反方理由、缺失项和失效条件，在复盘中检查拒绝原因、滑点和时间轴。历史模型配置不会授予交易权限。
 
 ---
 
@@ -234,10 +253,10 @@ docker compose --env-file .env logs --tail=100 app
   - 固定保证金为单次开仓预算上限；下次预算 = `min(初始保证金, 剩余净值)`（剩余净值按初始保证金与累计已实现盈亏计算），预算耗尽自动暂停。
   - OKX 开仓取 `min(Agent 当次预算, 交易所账户可用 USDT)` 并预留手续费，受合约面值、最小下单量、数量步长、市价单上限、有效杠杆及交易所方向限额约束。
   - OKX 模拟盘与实盘新开仓会冻结退出参数（优先级：Agent 覆盖 → 合约配置 → 系统默认），开仓前核对报价、余额、可成交深度、逐仓强平估算及维护保证金档位。
-  - 系统已移除单笔最大亏损比（`maxSingleLossPct`，由 `V82` 迁移删除），名义仓位上限直接按 `当前净值 × 有效杠杆 × 0.90 × 风险倍率` 计算，并按固定杠杆梯度（`100 → 75 → 50 → 20 → 10 → 5 → 3`）自动向下预降级，确保逐仓强平价始终处于止损价安全外侧。
+  - 名义上限为 `当前净值 × 有效杠杆 × 0.90 × 风险倍率`。固定合约发单另按 `单笔风险预算 ÷ 每张预计损失` 向下取整到数量步长。每张损失包含入场至止损距离、往返成本和合约面值。以两项上限及交易所限制中更严格者为准，最小一张或最小下单量超预算时拒绝。杠杆梯度为 `100 → 75 → 50 → 20 → 10 → 5 → 3`。
 - **成本模型与止损校验**：
   - 双边成本 `C = 2 × 单边手续费率 + 2 × 单边滑点率`。优先使用账户合约 taker 费率（默认回退 `0.05%`）；单边滑点 BTC 默认 `0.01%`，其他品种默认 `0.05%`。
-  - AI 结构止损校验范围 `1.5%–4.5%`（目标 `2.2%–10.0%`，盈亏比 `1.40–4.0`），自适应波动止损执行 `clamp(2.5 × 15m ATR, 1.5%, 4.5%)` 下限保护；首档止盈扣成本后不盈利时跳过；止损至估算强平价默认留出至少入场价的 `0.10%`。
+  - 程序用可成交报价重算止损，核对方向、价格步长、最低风险距离与强平缓冲。首档止盈扣成本后没有正收益时拒绝。止损至估算强平价默认至少留出入场价的 `0.10%`。
 - **三段分批止盈、追踪锁利与冷却**：
   - `1R` = 实际成交均价 `E` 与初始止损价的距离。
   - 默认分批止盈阶梯：**TP1 `+1.5R` 平 `30%`**（post-only，触及推进整笔净保本止损）、**TP2 `+2.5R` 平 `35%`**（post-only，触及锁止损至至少 `+1.0R`）、**TP3 `+4.0R` 以标记价触发市价清余仓 `35%`**，配覆盖全部余仓的标记价止损。
@@ -258,6 +277,102 @@ docker compose --env-file .env logs --tail=100 app
   - 暂停固定合约 Agent 或开启「系统控制 → 紧急停止」将拦截新开仓，同时继续跟踪已提交开仓并管理已有仓位保护。
 
 </details>
+
+---
+
+## 交易与影子研究
+
+| 入口 | 读法 |
+| --- | --- |
+| `#/radar` 观察候选 | Scout 保留准入结果、量价和流动性异动。扫描覆盖现有准入范围，候选发布数量和逐笔订阅容量另有限制。大额成交只能提示异常，无法确认钱包身份。 |
+| `#/decisions` 核对依据 | [Journal](src/main/java/com/example/quant/agent/journal) 关联候选、审批、拒绝、版本、订单意图和回报。Chain Check 按字段显示来源、观测时刻与缺失。Narrative 归并同源转述。Analyst 保存支持证据、最强反方理由、缺失和失效条件。 |
+| `#/shadow` 比较模型 | [数学研究](src/main/java/com/example/quant/research/shadow) 对照程序、AI 与多空净期望，展示条件概率、校准、盘口模拟、压力情景、反事实和组合风险。仅研究，观察期未满或数据不足时保留缺口。 |
+| `#/performance` 与 `#/replay` | 区分预期与实付成本、真实观测与假设成交。用决策编号关联时间轴，按决策时刻回看可见数据。 |
+| `#/latency` 定位延迟 | [性能监控](src/main/java/com/example/quant/latency) 展示当前盘连接、线程队列、保护、研究、超时和拒绝，分阶段统计最近至多 1,024 条样本。分位数不能相加。受理往返包含网络时间，成交时钟未经校准时单列。未知项显示为空，错失数只含能够确认的机会。 |
+
+固定合约保留 2 秒定时兜底。启用行情订阅后，WebSocket 事件可提前唤醒策略。收盘确认、预热、冷却、原信号期限、报价偏差和限流继续生效。断流或状态不可信须先恢复核验。多标的扫描独立调度，保护与回报优先。报价、账户与订单的最终复核仍可能访问交易所。提交状态不明时先按原客户订单号对账，禁止直接重发。
+
+- 启用原有方向引擎时，[后台准备](src/main/java/com/example/quant/agent/platform/DirectionPreparation.java) 按账户、盘面与绑定版本轮换固定合约和 BTC 的公开数据。有空余限流额度时，每轮至多尝试 4 次预读。只在决策时采用已到达、连续、已收盘且仍有效的 K 线。未命中走原查询，持仓保护不等待预读。监控中分别查看预读、首次采用、按需查询和核验失败次数。
+- 设置 `QUANT_REALTIME_WS_ENABLED=true` 后，[扫描初筛](src/main/java/com/example/quant/crypto/filter/OrderBookPrefilter.java) 可用两条额外的公开 `books` 连接，每条为至多 20 个候选预读[深度](src/main/java/com/example/quant/realtime/ws/ScanOrderBook.java)。上限只约束预读，不缩减合约准入范围。候选计划 10 分钟未更新即失效。确认订阅后 10 秒未收到首帧、75 秒无更新或序列断档时，该连接的盘口失效。交易所观测和本机接收都须在 250 毫秒以内。本地深度不足或不可信时走原 REST 检查。预读本身不触发订单，最终实时复核仍独立执行。
+- 本地 `PAPER` 演练按已观测的逐笔或最新价检查止盈止损。行情在保护任务排队期间越过冻结边界又回到原位时，可按触及时已可见、仍有效且属于本次持仓的报价模拟结算。冷却从处理时间起算。该结果不能证明交易所实际成交。
+- 时间轴区分扫描轮次、发现信号、开始评估和创建委托意图。手动委托可能早于当前评估，没有观测到信号的保护操作不计算“信号至提交”耗时。查看交易所受理或成交时，先确认数据来源和时钟状态。
+- `quant.research.scout-enabled`、`quant.research.enabled`、`quant.research.shadow-enabled` 默认开启。影子订单流还要求交易所环境和实时 WebSocket 开启。BTC、ETH 优先，其他合约按分钟轮换，总计至多 24 个。按 5 秒窗口更新 OFI、归一化与多档 OFI、CVD 和 Z 分数。缺真实盘口时不得把普通 K 线当作逐事件深度。
+- `quant.research.evidence-file` 可指向本盘授权的只读 JSON，结构见 [ResearchInputs](src/main/java/com/example/quant/research/ResearchInputs.java) 中的 `mappings`、`chain`、`news`。文件上限 512 KiB。`quant.research.blockscout-enabled` 与 `quant.research.ai-enabled` 默认关闭。AI 还需通过 `quant.research.ai-grants` 显式匹配 `owner`、`venue`、`profileId`、`model` 和已启用的授权配置。没有外部证据时仅注明缺失。既有下架安全检查仍执行。
+- 图表复用 Lightweight Charts 和 ECharts。离线导入支持本地 Binance UM 压缩包、CCXT 公开行情和 OpenBB 宏观序列导出。来源与接收时间需保留，其他交易所数据不能替代 OKX 执行证据。运行 `PYTHONPATH=quant-research python3 -B -m quant_lab ingest --help` 可查看输入约束。
+
+---
+
+## 隔离回放与专项验证
+
+在独立的可销毁工作副本中从仓库根目录执行，使用无交易凭据的干净环境。准备本地缓存的 Maven 依赖、Python 研究依赖、前端依赖、Node 22 和 Playwright Chromium。可通过 `CHROME_PATH` 指向已安装的 Chrome。后端只在临时目录用内存 H2 测试。浏览器测试拦截请求并使用本地构建。无需启动应用服务。
+
+如需额外运行两个本地模拟专项，在执行下列命令前设置 `export OKX_LOCAL_PROFILES=1`。第一个用两个独立 JVM 竞争一次性授权，临时 H2 只监听回环地址。第二个在模拟盘口上对照 40 个候选的初筛结果与耗时。两者都不访问交易所，也无法验证生产 MySQL 锁或真实网络。
+
+```bash
+PYTHONPATH=quant-research python3 -B -m unittest discover -s quant-research -v
+(
+  set -eu -o pipefail
+  work=$(mktemp -d)
+  tar --exclude='.env*' --exclude='*.pem' --exclude='*.key' -cf - pom.xml src | tar -xf - -C "$work"
+  cd "$work"
+  db='jdbc:h2:mem:quant_test;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1'
+  env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 TZ=Asia/Tokyo \
+    SPRING_DATASOURCE_URL="$db" MYSQL_URL="$db" SPRING_DATASOURCE_DRIVER_CLASS_NAME=org.h2.Driver \
+    JAVA_TOOL_OPTIONS='-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1 -Dhttp.nonProxyHosts=localhost|127.*|[::1]' \
+    mvn -B -ntp -o package
+  if [[ "${OKX_LOCAL_PROFILES:-0}" == 1 ]]; then
+    classpath=$(python3 -B - <<'PY'
+from pathlib import Path
+import xml.etree.ElementTree as ET
+xml = ET.parse(next(Path("target/surefire-reports").glob("TEST-*.xml")))
+print(xml.find(".//property[@name='java.class.path']").get("value"))
+PY
+)
+    local_java=(env -i HOME="$work" PATH="$PATH" LANG=C.UTF-8 java -Xmx512m
+      -Djava.io.tmpdir="$work" -Duser.home="$work" -cp "$classpath")
+    "${local_java[@]}" -Dh2.bindAddress=127.0.0.1 com.example.quant.agent.journal.JournalProcessProfile
+    "${local_java[@]}" -Djdk.attach.allowAttachSelf=true com.example.quant.realtime.ws.ScanDepthIntegrationTest
+  fi
+)
+(cd frontend && npm test && npm run build && npm run test:browser)
+```
+
+没有冻结历史归档时也可以跑本地模拟。Linux 基准在 `/usr/bin:/bin` 查找 JDK 和 Maven，结果目录名必须是新的。
+
+```bash
+export PYTHONPATH=quant-research
+mkdir -p .data/quant-lab
+python3 -B -m quant_v21 current local-sample --profiles load transport windows permits quota books unknown stall
+```
+
+完整重算依赖这次冻结的本地资料，普通克隆不含这些文件。需具备 `.data/quant-lab/` 下的 `20261222-v1`、`20261222-v1-baseline`（含 `baseline.json` 和 `java-baseline.zip`）、`20261222-v2-input`、`20261222-v2` 及匹配的历史账本与 `.data/fund-scout/` 行情归档。可把前两版报告的绝对路径分别传给浏览器测试的 `QUANT_TEST_LAB_REPORT` 和 `QUANT_TEST_SHADOW_REPORT`。
+
+```bash
+export PYTHONPATH=quant-research OPENBLAS_NUM_THREADS=1
+python3 -B -m quant_lab verify .data/quant-lab/20261222-v1
+python3 -B -m quant_v2 verify .data/quant-lab/20261222-v2-input
+python3 -B -m quant_v2.compare export .data/quant-lab/shadow-check
+python3 -B -m quant_v2.compare verify .data/quant-lab/shadow-check
+python3 -B -m quant_v21 baseline before
+python3 -B -m quant_v21 current after --profiles load history transport windows permits quota books unknown stall soak
+python3 -B -m quant_v21 compare before after paired-report
+python3 -B -m quant_v21 verify paired-report
+```
+
+[影子对照](quant-research/quant_v2/compare.py) 分别编译冻结版和当前版的组合计算，逐字节复核两者的全部预测与完整报告。[冻结源码](quant-research/quant_v2/reference/ShadowPortfolio.java.txt) 只用于离线复验。当前算法仅统计不重叠的 30 分钟 BTC、ETH 配对样本。没有同一时点的配对时，相关性标为未知。两套源码清单分别见 `compare.json` 的 `isolatedResearchRun` 和 `javaSourceComparison.currentResearchRun`。
+
+复验 [OKX 公开历史数据](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-historical-market-data) 时，将[输入清单](quant-research/quant_v21/archive_depth.py)中 15 个 BTC、ETH 永续合约日压缩包原样放在 `.data/quant-lab/20261222-public-depth/`。提取器校验文件指纹，按 400 档盘口的 UTC 和逐笔成交的 UTC+8 分别划分交易日。下面的命令还需上文的冻结 Java 基线与 2026 年 1 月分钟线归档。
+
+```bash
+export PYTHONPATH=quant-research
+python3 -B -m quant_v21.depth extract 20261222-public-depth depth-input
+python3 -B -m quant_v21.depth run depth-input depth-replay
+python3 -B -m quant_v21.depth verify depth-input depth-replay
+```
+
+[盘口回放](quant-research/quant_v21/depth.py)按文件顺序重建 11 段历史，核验滚动特征与固定时点决策。在每段的 5 秒窗口内，用理想的 2 秒定时点对照逐帧结果，连续同方向获准的观察归为一段。每次观察重置模拟账户，多帧通过不等于多笔订单。归档缺实时接收时钟和序号，标记价以最新成交价代替。排队位置、交易所受理、成交与实际滑点均未验证。
+
+[对照工具](quant-research/quant_v21) 将原始样本、摘要与校验值保存在 `.data/quant-lab/`。两边复用同一测试驱动，`soak` 持续 1,805 秒。固定时点对照和额外短暂窗口分开统计。`paired-report/report.json` 中的 V1、V2 分别表示冻结执行器、当前执行器。历史分钟线配合模拟盘口不能证明真实订单流、交易所受理耗时、实际成交或跨实例 MySQL 锁行为。不要把模拟结果作为实盘授权。
 
 ---
 

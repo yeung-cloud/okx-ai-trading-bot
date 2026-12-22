@@ -109,7 +109,9 @@ class AutoTradeRecoveryTaskTest {
         assertThat(lifecycleService.username).isEqualTo("userA");
         assertThat(closeRecovery.username).isEqualTo("userA");
         assertThat(budgetService.markUsedUsername).isEqualTo("userA");
-        assertThat(budgetService.reservation(ownerReservation.reservationId()).orElseThrow().status())
+        assertThat(budgetService.reservation(ownerReservation.reservationId())).isEmpty();
+        assertThat(AuthUserContext.callAs("userA", () -> budgetService.reservation(ownerReservation.reservationId()))
+                .orElseThrow().status())
                 .isEqualTo(BudgetReservationStatus.USED);
         assertThat(budgetService.reservation(localAdminReservation.reservationId()).orElseThrow().status())
                 .isEqualTo(BudgetReservationStatus.RESERVED);
@@ -162,6 +164,7 @@ class AutoTradeRecoveryTaskTest {
                 allocation,
                 "AUTOunknownexists"
         );
+        order.setExecutableContractQuantity(new BigDecimal("0.33"));
         order.markUnknownSubmitStatus("OKX submit timeout");
 
         AutoTradeRecoveryTask task = new AutoTradeRecoveryTask(
@@ -204,6 +207,7 @@ class AutoTradeRecoveryTaskTest {
                 allocation,
                 "AUTOunknownfilled"
         );
+        order.setExecutableContractQuantity(new BigDecimal("0.45"));
         order.markUnknownSubmitStatus("OKX submit timeout");
 
         AutoTradeRecoveryTask task = new AutoTradeRecoveryTask(
@@ -281,6 +285,7 @@ class AutoTradeRecoveryTaskTest {
                 MarketType.OKX_SWAP, samplePlan(), pendingOrderId,
                 allocation.finalOrderMarginUsdt(), reservation.reservationId(), allocation,
                 "AUTOrestartwindow");
+        order.setExecutableContractQuantity(new BigDecimal("0.33"));
         order.transition(OrderStatus.BUDGET_RESERVED, OrderStatus.SUBMITTING);
 
         AutoTradeRecoveryTask task = new AutoTradeRecoveryTask(
@@ -327,6 +332,41 @@ class AutoTradeRecoveryTaskTest {
         order.transition(OrderStatus.CONFIRMING, OrderStatus.CONFIRMED);
         task.runOnce();
         assertThat(order.status()).isEqualTo(OrderStatus.BUDGET_RESERVED);
+    }
+
+    @Test
+    void unconfirmedReleaseDoesNotClaimSuccessOrPreventPositionProtection() {
+        var properties = new AgentProperties();
+        var budget = new AutoTradeBudgetService(properties) {
+            @Override public BudgetReservation release(UUID id, String reason) {
+                return reservation(id).orElseThrow();
+            }
+        };
+        var pending = new PendingOrderService(120);
+        for (boolean closed : List.of(false, true)) {
+            var plan = samplePlan();
+            UUID id = UUID.randomUUID();
+            var held = budget.reserveBudget(plan.id(), id, plan.instId(), BigDecimal.ONE, BigDecimal.TEN);
+            var order = pending.createAutoPendingOrder(MarketType.OKX_SWAP, plan, id, BigDecimal.ONE,
+                    held.reservationId(), null, "fixture" + closed);
+            if (closed) {
+                budget.markUsed(held.reservationId());
+                order.markClosed("POSITION_CLOSED");
+            } else {
+                order.markRejected("OKX_REJECTED");
+            }
+        }
+        var lifecycle = new ContextCapturingLifecycle();
+        var events = org.mockito.Mockito.mock(com.example.quant.agent.event.TradeEventService.class);
+        var task = new AutoTradeRecoveryTask(pending, budget, properties, null, lifecycle, null, null, null, events);
+        assertThat(task.runOnce().releasedReservations()).isZero();
+        assertThat(lifecycle.username).isNotNull();
+        assertThat(budget.usedBudget()).isEqualByComparingTo("1");
+        assertThat(budget.reservedBudget()).isEqualByComparingTo("1");
+        org.mockito.Mockito.verify(events, org.mockito.Mockito.times(2)).record(org.mockito.ArgumentMatchers.argThat(
+                event -> "BUDGET_RELEASE_UNCONFIRMED".equals(event.reasonCode())));
+        org.mockito.Mockito.verify(events, org.mockito.Mockito.never()).record(org.mockito.ArgumentMatchers.argThat(
+                event -> event.eventType() == com.example.quant.agent.event.TradeEventType.BUDGET_RELEASED));
     }
 
     @Test
@@ -596,8 +636,10 @@ class AutoTradeRecoveryTaskTest {
             item.put("ordId", "recovered-ord-1");
             item.put("clOrdId", payload.get("clOrdId"));
             item.put("state", state);
-            item.put("accFillSz", accFillSz);
-            return root;
+            item.put("accFillSz", accFillSz).put("instId", payload.get("instId")).put("side","buy")
+                    .put("posSide","long").put("tdMode","cross").put("ordType","market")
+                    .put("sz","filled".equals(state) ? "0.45" : "0.33").put("reduceOnly",false);
+            return root.put("code","0");
         }
     }
 

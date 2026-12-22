@@ -30,6 +30,9 @@ public class SingleSymbolProtectionService {
         this.reconciliation = reconciliation;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.example.quant.latency.ProtectionHeartbeat heartbeats;
+
     public SingleSymbolProtectionService(SingleSymbolTradeRecordRepository records, SingleSymbolProtectionLegRepository legs,
             PositionSnapshotService positions, OkxInstrumentRulesProvider instruments, OkxOrderGateway gateway,
             TradingProperties trading) {
@@ -78,6 +81,14 @@ public class SingleSymbolProtectionService {
         return order;
     }
 
+    boolean exitingMaker(TradingAgentEntity agent, String symbol, String client, boolean flat) {
+        var trade = owned(agent, symbol, false);
+        if (!Objects.equals(client,trade.getEntryClientId())) throw new IllegalStateException("Entry client ID mismatch");
+        return flat || "EXIT_EXECUTION_PENDING".equals(trade.getProtectionStatus())
+                || legs.findByTradeIdOrderByGenerationAsc(trade.getId()).stream()
+                    .anyMatch(SingleSymbolLadderExecution::finalExit);
+    }
+
     public void reconcile(TradingAgentEntity agent, String symbol) {
         SingleSymbolTradeRecordEntity trade = owned(agent, symbol, false);
         try {
@@ -86,6 +97,7 @@ public class SingleSymbolProtectionService {
             status(trade, "RECONCILIATION_PENDING");
             throw ex;
         }
+        if (heartbeats != null) heartbeats.fixed(agent.getUserName(),trading.mode().name(),trade.getId());
     }
 
     private void reconcile(SingleSymbolTradeRecordEntity trade, TradingAgentEntity agent) {
@@ -148,7 +160,7 @@ public class SingleSymbolProtectionService {
         Map<String,JsonNode> active = new HashMap<>();
         RuntimeException targetReadFailure = null;
         for (SingleSymbolProtectionLeg leg : all) {
-            if (leg.terminal) continue;
+            if (leg.terminal && !SingleSymbolSystemExit.unresolvedLegacyClose(leg)) continue;
             try {
                 refresh(trade, leg, pending, active, pos.posSide());
             } catch (RuntimeException ex) {
@@ -319,7 +331,18 @@ public class SingleSymbolProtectionService {
             JsonNode order = row(gateway.queryOrder(Map.of("instId",trade.getSymbol(),"clOrdId",leg.clientId)));
             checkCloseIdentity(trade,order,posSide);
             if (!leg.clientId.equals(value(order,"clOrdId"))) throw new IllegalStateException("Exit identity mismatch");
-            update(leg,decimal(order,"accFillSz"),terminalOrder(order));
+            if ("E".equals(leg.role)) {
+                String state = required(order, "state");
+                boolean terminal = terminalOrder(order);
+                if (!terminal && !"live".equals(state) && !"partially_filled".equals(state))
+                    throw new IllegalStateException("Unknown regular exit state");
+                BigDecimal filled = new BigDecimal(required(order, "accFillSz"));
+                if (filled.signum() < 0 || "filled".equals(state) && filled.signum() == 0)
+                    throw new IllegalStateException("Invalid exit accFillSz");
+                update(leg, filled, terminal, state);
+            } else {
+                update(leg,decimal(order,"accFillSz"),terminalOrder(order));
+            }
             return;
         }
         JsonNode algo = pending.stream().filter(a -> leg.clientId.equals(value(a,"algoClOrdId"))).findFirst()
@@ -425,10 +448,15 @@ public class SingleSymbolProtectionService {
     }
 
     private void update(SingleSymbolProtectionLeg leg, BigDecimal fill, boolean terminal) {
+        update(leg, fill, terminal, leg.exchangeState);
+    }
+
+    private void update(SingleSymbolProtectionLeg leg, BigDecimal fill, boolean terminal, String state) {
         if (leg.confirmedFill.compareTo(fill) > 0) throw new IllegalStateException("Exit fill regressed");
-        if (leg.confirmedFill.compareTo(fill) != 0 || leg.terminal != terminal) {
+        if (leg.confirmedFill.compareTo(fill) != 0 || leg.terminal != terminal || !Objects.equals(leg.exchangeState, state)) {
             leg.confirmedFill = fill;
             leg.terminal = terminal;
+            leg.exchangeState = state;
             legs.saveAndFlush(leg);
         }
     }
@@ -460,7 +488,7 @@ public class SingleSymbolProtectionService {
         }
         var exitLegs = legs.findByTradeIdOrderByGenerationAsc(trade.getId());
         for (SingleSymbolProtectionLeg leg : exitLegs) {
-            if (leg.terminal) continue;
+            if (leg.terminal && !SingleSymbolSystemExit.unresolvedLegacyClose(leg)) continue;
             Map<String,JsonNode> active = new HashMap<>();
             refresh(trade,leg,pending,active,side);
             if (cancelWorking && active.containsKey(leg.role)) cancel(symbol,active.get(leg.role));

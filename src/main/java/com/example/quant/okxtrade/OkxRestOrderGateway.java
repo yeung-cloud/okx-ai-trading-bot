@@ -1,6 +1,8 @@
 package com.example.quant.okxtrade;
 
 import com.example.quant.agent.platform.PreTradeRiskEngine;
+import com.example.quant.agent.journal.DecisionJournal;
+import com.example.quant.auth.AuthUserContext;
 import com.example.quant.config.TradingProperties;
 import com.example.quant.config.TradingMode;
 import com.example.quant.crypto.OkxRestClient;
@@ -15,6 +17,8 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class OkxRestOrderGateway implements OkxOrderGateway {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.quant.latency.ExecutionPulse pulse;
     private static final Logger log = LoggerFactory.getLogger(OkxRestOrderGateway.class);
 
     private final OkxRestClient okxRestClient;
@@ -22,6 +26,20 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
     private TradingReadinessService tradingReadinessService;
     private ExposureReductionGuard exposureReductionGuard;
     private PreTradeRiskEngine entryRisk;
+    private DecisionJournal journal;
+    @Autowired
+    private com.example.quant.agent.platform.SingleSymbolAccountLock accountLock;
+
+    @Autowired
+    void configureJournal(DecisionJournal journal) {
+        this.journal = journal;
+    }
+
+    @Override
+    public void prepareEntry(String id, String symbol, String direction, Long agent, Map<String, ?> facts) {
+        if (journal == null || !tradingMode.writesEnabled()) throw new IllegalStateException("JOURNAL_UNAVAILABLE");
+        journal.prepare(id, symbol, direction, agent, org.slf4j.MDC.get("coverageScanId"), facts);
+    }
 
     @Autowired
     void configureEntryRisk(PreTradeRiskEngine entryRisk) {
@@ -55,10 +73,41 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
 
     @Override
     public JsonNode setLeverage(Map<String, String> payload) {
+        return setEntryLeverage(payload, null);
+    }
+
+    @Override
+    public JsonNode setEntryLeverage(Map<String, String> payload, String id) {
+        String symbol = payload == null ? null : payload.get("instId");
+        String owner = AuthUserContext.currentUsername().orElse(null);
+        long observed = pulse == null ? 0L : pulse.accountVersion(owner);
+        long marketVersion = pulse == null ? 0L : pulse.marketVersion(symbol);
         requireTradingEnabled(context(TradingOperationType.SET_LEVERAGE), payload);
-        log.info("POST OKX /api/v5/account/set-leverage instId={} mgnMode={} posSide={} lever={}",
-                payload.get("instId"), payload.get("mgnMode"), payload.getOrDefault("posSide", ""), payload.get("lever"));
-        return okxRestClient.privatePost("/api/v5/account/set-leverage", payload);
+        if (journal == null || id == null) throw new IllegalStateException("JOURNAL_INTENT_MISSING");
+        var reject = journal.leverage(id, payload);
+        try {
+            entryRisk.requireEntriesEnabled();
+            if (!tradingReadinessService.ready()) throw new IllegalStateException("ENTRY_NOT_READY");
+            log.info("POST OKX /api/v5/account/set-leverage instId={} mgnMode={} posSide={} lever={}",
+                    symbol, payload.get("mgnMode"), payload.getOrDefault("posSide", ""), payload.get("lever"));
+            return okxRestClient.privatePost("/api/v5/account/set-leverage", payload,
+                    (OkxRestClient.FinalEntryCheck) () -> {
+                        verifyEntryBeforeSend(null, null);
+                        EntryObservation.requireCurrent(symbol);
+                        requireCurrentEpoch(symbol, marketVersion, owner, observed);
+                    });
+        } catch (RuntimeException failure) {
+            // This rejects the entry attempt. The leverage operation itself may still be uncertain.
+            if (reject != null) reject.accept(safeReason(failure));
+            throw failure;
+        }
+    }
+
+    private void requireCurrentEpoch(String symbol, long marketVersion, String owner, long observed) {
+        if (pulse != null && (!pulse.trusted(symbol) || pulse.marketVersion(symbol) != marketVersion))
+            throw new OrderNotSubmittedException("MARKET_UNTRUSTED", null);
+        if (pulse != null && pulse.accountVersion(owner) != observed)
+            throw new OrderNotSubmittedException("ENTRY_ACCOUNT_CHANGED", null);
     }
 
     @Override
@@ -69,13 +118,31 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
 
     @Override
     public JsonNode placeOrder(Map<String, Object> payload, TradingOperationContext context) {
+        try (var priority = com.example.quant.crypto.OkxRequestPriority.protection(
+                context != null && context.operationType().reducesExposure())) {
+            return sendOrder(payload,context);
+        }
+    }
+
+    private JsonNode sendOrder(Map<String,Object> payload,TradingOperationContext context) {
+        var type = context == null ? TradingOperationType.OPEN_POSITION : context.operationType();
+        String symbol = payload == null ? null : (String)payload.get("instId");
+        String owner = AuthUserContext.currentUsername().orElse(null);
+        long observed = pulse == null ? 0L : pulse.accountVersion(owner);
+        long marketVersion = pulse == null ? 0L : pulse.marketVersion(symbol);
+        if (!type.reducesExposure()) com.example.quant.latency.ExecutionSpan.decided();
+        var gate = new SendGate();
+        Runnable recheck;
         try {
-            var type = context == null ? TradingOperationType.OPEN_POSITION : context.operationType();
             if (type != TradingOperationType.REDUCE_POSITION && type != TradingOperationType.OPEN_POSITION
                     && type != TradingOperationType.ADD_POSITION)
                 throw new IllegalStateException("ORDER_OPERATION_MISMATCH");
-            requireTradingEnabled(context, stringPayload(payload), payload);
+            if (!type.reducesExposure() && pulse != null && symbol != null && !pulse.trusted(symbol))
+                throw new IllegalStateException("MARKET_UNTRUSTED");
+            if (!type.reducesExposure()) EntryObservation.requireCurrent(symbol);
+            recheck = requireTradingEnabled(context, stringPayload(payload), payload,gate);
         } catch (RuntimeException ex) {
+            if (!type.reducesExposure() && !gate.notSent(ex)) observation(payload, "REJECTED", safeReason(ex), null);
             throw new OrderNotSubmittedException("PRE_ORDER_SETUP_FAILED: " + ex.getMessage(), ex);
         }
         log.info("POST OKX /api/v5/trade/order instId={} side={} posSide={} ordType={} sz={} clOrdId={}",
@@ -83,7 +150,81 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
                 payload.get("sz"), payload.getOrDefault("clOrdId", ""));
         var wire = new java.util.LinkedHashMap<>(payload);
         if ("long".equals(wire.get("posSide")) || "short".equals(wire.get("posSide"))) wire.remove("reduceOnly");
-        return okxRestClient.privatePost("/api/v5/trade/order", wire);
+        long sent = System.nanoTime();
+        JsonNode response;
+        try {
+            if (context != null) context.requireCurrent();
+            if (!type.reducesExposure()) {
+                com.example.quant.latency.ExecutionSpan.submissionStart();
+                response = okxRestClient.privatePost("/api/v5/trade/order", wire,
+                        (OkxRestClient.FinalEntryCheck) () -> {
+                            verifyEntryBeforeSend(context, recheck);
+                            EntryObservation.requireCurrent(symbol);
+                            // Any private account change during the complete risk round invalidates
+                            // that approval. Re-evaluate from scratch, never chase an expired quote.
+                            requireCurrentEpoch(symbol, marketVersion, owner, observed);
+                            gate.permit.sending();
+                        });
+            } else if (context != null && context.submissionCheck() != null) {
+                response = okxRestClient.privatePost("/api/v5/trade/order", wire, context::requireCurrent);
+            } else {
+                response = okxRestClient.privatePost("/api/v5/trade/order", wire);
+            }
+        } catch (RuntimeException ex) {
+            if (!type.reducesExposure()) {
+                boolean blocked = ex instanceof OrderNotSubmittedException;
+                if (!blocked || !gate.notSent(ex)) observation(payload, blocked ? "REJECTED" : ex instanceof OkxApiRejectedException
+                        ? "EXCHANGE_REJECTED" : "UNKNOWN", safeReason(ex), null);
+            }
+            throw ex;
+        }
+        if (!type.reducesExposure()) {
+            var row = response == null ? null : response.path("data").path(0);
+            observation(payload, receiptStage(response, payload),
+                    null, DecisionJournal.fields("exchangeCode", response == null ? null : response.path("code").asText(null),
+                            "orderCode", row == null ? null : row.path("sCode").asText(null), "exchangeOrderId", row == null ? null : row.path("ordId").asText(null),
+                            "latencyMs", (System.nanoTime() - sent) / 1_000_000L));
+        }
+        return response;
+    }
+
+    static String receiptStage(JsonNode response) {
+        return receiptStage(response, null);
+    }
+
+    static String receiptStage(JsonNode response, Map<String, ?> payload) {
+        try {
+            OrderEvidence.acknowledged(response, payload);
+            return "ACK";
+        } catch (OkxApiRejectedException rejected) {
+            return "EXCHANGE_REJECTED";
+        } catch (IllegalStateException uncertain) {
+            return "UNKNOWN";
+        }
+    }
+
+    private static String safeReason(RuntimeException ex) {
+        for (Throwable cause=ex; cause!=null; cause=cause.getCause()) {
+            String message=cause.getMessage();
+            if (message!=null && message.matches("[A-Z_0-9]{1,100}")) return message;
+            int delimiter = message == null ? -1 : message.indexOf(':');
+            if (delimiter > 0 && delimiter <= 100) {
+                String code = message.substring(0, delimiter);
+                if (code.matches("(ENTRY|MARKET|AGENT|ACCOUNT|JOURNAL|RISK)_[A-Z_0-9]+")) return code;
+            }
+            if (cause.getCause()==cause) break;
+        }
+        return ex.getClass().getSimpleName();
+    }
+
+    private void observation(Map<String, Object> payload, String stage, String reason, Map<String, ?> facts) {
+        com.example.quant.latency.ExecutionSpan.finish(stage, reason);
+        if (journal == null || payload == null) return;
+        var trace = com.example.quant.agent.journal.DecisionTrace.current();
+        journal.observe(AuthUserContext.currentUsername().orElse(null), java.util.Objects.toString(payload.get("clOrdId"), null),
+                trace == null ? org.slf4j.MDC.get("coverageScanId") : trace.scan(), trace == null ? null : trace.agent(), String.valueOf(payload.get("instId")),
+                "buy".equals(payload.get("side")) ? "LONG" : "SHORT", stage, reason, null,
+                facts == null ? Map.of() : facts);
     }
 
     @Override
@@ -110,8 +251,11 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
         String path = "/api/v5/trade/orders-history-archive?instType="
                 + OkxRestClient.encode(instType);
         if (!instId.isBlank()) path += "&instId=" + OkxRestClient.encode(instId);
-        if (!ordId.isBlank()) path += "&ordId=" + OkxRestClient.encode(ordId);
-        else if (!clOrdId.isBlank()) path += "&clOrdId=" + OkxRestClient.encode(clOrdId);
+        // Archive supports instrument/time bounds. Match ordId and clOrdId on the returned page.
+        String begin = payload.get("begin");
+        if (begin != null && begin.matches("[0-9]{1,17}")) path += "&begin=" + begin;
+        String after = payload.get("after");
+        if (after != null && after.matches("[0-9]{1,32}")) path += "&after=" + after;
         log.info("GET OKX /api/v5/trade/orders-history-archive instId={} ordId={} clOrdId={}",
                 instId, ordId, clOrdId);
         return okxRestClient.privateGet(path);
@@ -292,15 +436,55 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
         log.warn("POST OKX /api/v5/trade/close-position instId={} posSide={} mgnMode={} autoCxl={}",
                 payload.get("instId"), payload.getOrDefault("posSide", ""), payload.get("mgnMode"),
                 payload.getOrDefault("autoCxl", ""));
+        if (context != null && context.submissionCheck() != null) {
+            context.requireCurrent();
+            return okxRestClient.privatePost("/api/v5/trade/close-position", payload, context::requireCurrent);
+        }
         return okxRestClient.privatePost("/api/v5/trade/close-position", payload);
     }
 
     private void requireTradingEnabled(TradingOperationContext context, Map<String, String> payload) {
-        requireTradingEnabled(context, payload, null);
+        requireTradingEnabled(context, payload, null,null);
     }
 
-    private void requireTradingEnabled(TradingOperationContext context, Map<String, String> payload,
-                                       Map<String, Object> order) {
+    private void verifyEntryBeforeSend(TradingOperationContext context, Runnable recheck) {
+        try {
+            // Check inside every transport attempt, including after a rate-limiter wait. Exits do not use this gate.
+            if (accountLock != null) accountLock.requireEntryLease(AuthUserContext.currentUsername()
+                    .orElse(com.example.quant.account.OkxCredentialStore.SYSTEM_USER));
+            entryRisk.requireEntriesEnabled();
+            if (!tradingReadinessService.ready()) throw new IllegalStateException("ENTRY_NOT_READY");
+            if (recheck != null) recheck.run();
+            if (context != null) context.requireCurrent();
+        } catch (OrderNotSubmittedException blocked) {
+            throw blocked;
+        } catch (RuntimeException blocked) {
+            throw new OrderNotSubmittedException("PRE_SUBMISSION_GUARD_FAILED: " + safeReason(blocked), blocked);
+        }
+    }
+
+    private static final class SendGate {
+        private DecisionJournal.Submission permit;
+        private boolean notSent(RuntimeException blocked) {
+            if (permit == null) return false;
+            try {
+                String reason = safeReason(blocked);
+                if (!permit.abandon(reason)) return false;
+                com.example.quant.latency.ExecutionSpan.finish("REJECTED",reason);
+                return true;
+            }
+            catch (RuntimeException failure) {
+                // An uncertain withdrawal keeps the unique key. Never convert a blocked write to a retry.
+                blocked.addSuppressed(failure);
+                log.error("ENTRY_APPROVAL_WITHDRAWAL_FAILED cause={}",failure.getClass().getSimpleName());
+                return false;
+            }
+        }
+    }
+
+    private Runnable requireTradingEnabled(TradingOperationContext context, Map<String, String> payload,
+                                           Map<String, Object> order, SendGate gate) {
+        Runnable recheck = null;
         if (!tradingMode.writesEnabled()) {
             audit(context, payload, false, "TRADING_MODE_DISABLED");
             throw new IllegalStateException("交易模式为DISABLED（实盘交易已禁用）；OKX写请求未发送");
@@ -312,7 +496,7 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
             }
             exposureReductionGuard.verify(context, payload);
             audit(context, payload, true, "VERIFIED_RISK_REDUCTION");
-            return;
+            return null;
         }
         boolean entry = order != null || (context != null && context.operationType() == TradingOperationType.SET_LEVERAGE);
         boolean ready = tradingReadinessService == null ? !entry : tradingReadinessService.ready();
@@ -320,7 +504,20 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
             try {
                 if (entryRisk == null) throw new IllegalStateException("ENTRY_GUARD_UNAVAILABLE");
                 if (order == null) entryRisk.requireEntriesEnabled();
-                else entryRisk.verify(order, tradingMode);
+                else {
+                    com.example.quant.latency.ExecutionSpan.riskStart();
+                    PreTradeRiskEngine.Approval approval;
+                    try { approval = entryRisk.verify(order, tradingMode); }
+                    finally { com.example.quant.latency.ExecutionSpan.riskEnd(); }
+                    if (journal == null || approval == null) throw new IllegalStateException("JOURNAL_UNAVAILABLE");
+                    gate.permit = journal.authorize(order, approval.facts());
+                    if (gate.permit == null) throw new IllegalStateException("JOURNAL_APPROVAL_MISSING");
+                    com.example.quant.latency.ExecutionSpan.approved();
+                    // A journal write can consume the remaining quote lifetime.
+                    entryRisk.requireEntriesEnabled();
+                    recheck = approval.recheck();
+                    recheck.run();
+                }
                 ready = tradingReadinessService.ready();
             } catch (RuntimeException ex) {
                 audit(context, payload, false, "ENTRY_RISK_BLOCKED");
@@ -329,7 +526,7 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
         }
         if (ready) {
             audit(context, payload, true, "READY");
-            return;
+            return recheck;
         }
         audit(context, payload, false, "INCREASE_EXPOSURE_BLOCKED");
         TradingReadinessService.Snapshot readiness = tradingReadinessService == null

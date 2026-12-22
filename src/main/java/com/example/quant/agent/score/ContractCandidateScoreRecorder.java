@@ -84,87 +84,88 @@ public class ContractCandidateScoreRecorder {
     @Transactional
     public void recordLiveScan(List<ContractCandidate> candidates, Instant startedAt, Instant finishedAt,
                                boolean v2, Map<String, V2SelectionScoreResult> v2Scores) {
-        recordScanOutcome(null, candidates, startedAt, finishedAt, v2, v2Scores, ScanRunStatus.COMPLETED);
+        try {
+            writeScan(null, candidates, startedAt, finishedAt, v2, v2Scores, ScanRunStatus.COMPLETED);
+        } catch (RuntimeException ex) {
+            log.warn("Failed to record live contract scan: {}", ex.getMessage());
+            auditLogger.warn("CONTRACT_SCAN_RECORD_FAILED", "agent_scan_run", null, ex.getMessage(), null);
+        }
     }
 
     @Transactional
     public void recordScanOutcome(ScanRunReport report, List<ContractCandidate> candidates,
                                 Instant startedAt, Instant finishedAt, boolean v2,
                                 Map<String, V2SelectionScoreResult> v2Scores) {
-        recordScanOutcome(report, candidates, startedAt, finishedAt, v2, v2Scores, ScanRunStatus.UNKNOWN);
+        // A failed write must roll back the archive receipt and all related rows together.
+        writeScan(report, candidates, startedAt, finishedAt, v2, v2Scores, ScanRunStatus.UNKNOWN);
     }
 
-    private void recordScanOutcome(ScanRunReport report, List<ContractCandidate> candidates,
+    private void writeScan(ScanRunReport report, List<ContractCandidate> candidates,
                                    Instant startedAt, Instant finishedAt, boolean v2,
                                    Map<String, V2SelectionScoreResult> v2Scores,
                                    ScanRunStatus missingReportStatus) {
-        try {
-            ScanRunStatus status = report == null ? missingReportStatus : report.status();
-            List<ContractCandidate> safeCandidates = candidates == null ? List.of() : candidates;
-            AgentScanRunEntity scanRun = new AgentScanRunEntity();
-            scanRun.setStatus(status == ScanRunStatus.COMPLETED ? "SUCCESS" : status.name());
-            scanRun.setStartedAt(startedAt);
-            scanRun.setFinishedAt(finishedAt);
-            if (status != ScanRunStatus.COMPLETED) {
-                scanRun.setCandidateCount(0);
-                scanRun.setMarketRisk("UNKNOWN");
-                scanRun.setBtcTrend("UNKNOWN");
-                scanRun.setEthTrend("UNKNOWN");
-                scanRun.setMessage(buildIncompleteMessage(report));
-                scanRun.setCreatedAt(finishedAt);
-                scanRunRepository.save(scanRun);
-                auditLogger.warn(
-                        "CONTRACT_SCAN_INCOMPLETE",
-                        "agent_scan_run",
-                        report == null ? null : report.scanId(),
-                        scanRun.getMessage(),
-                        null
-                );
-                return;
-            }
-            int persistedCandidateCount = (int) safeCandidates.stream()
-                    .filter(java.util.Objects::nonNull).count();
-            scanRun.setCandidateCount(persistedCandidateCount);
-            safeCandidates.stream().filter(java.util.Objects::nonNull).findFirst().ifPresentOrElse(candidate -> {
-                scanRun.setMarketRisk(String.valueOf(candidate.marketRiskLevel()));
-                scanRun.setBtcTrend(String.valueOf(candidate.btcTrend()));
-                scanRun.setEthTrend(String.valueOf(candidate.ethTrend()));
-            }, () -> {
-                scanRun.setMarketRisk("UNKNOWN");
-                scanRun.setBtcTrend("UNKNOWN");
-                scanRun.setEthTrend("UNKNOWN");
-            });
-            scanRun.setMessage(buildCompletedMessage(report, persistedCandidateCount));
+        ScanRunStatus status = report == null ? missingReportStatus : report.status();
+        List<ContractCandidate> safeCandidates = candidates == null ? List.of() : candidates;
+        AgentScanRunEntity scanRun = new AgentScanRunEntity();
+        scanRun.setStatus(status == ScanRunStatus.COMPLETED ? "SUCCESS" : status.name());
+        scanRun.setStartedAt(startedAt);
+        scanRun.setFinishedAt(finishedAt);
+        if (status != ScanRunStatus.COMPLETED) {
+            scanRun.setCandidateCount(0);
+            scanRun.setMarketRisk("UNKNOWN");
+            scanRun.setBtcTrend("UNKNOWN");
+            scanRun.setEthTrend("UNKNOWN");
+            scanRun.setMessage(buildIncompleteMessage(report));
             scanRun.setCreatedAt(finishedAt);
-            AgentScanRunEntity saved = scanRunRepository.save(scanRun);
-
-            List<AgentContractCandidateScoreEntity> rows = new ArrayList<>();
-            for (int index = 0; index < safeCandidates.size(); index++) {
-                ContractCandidate candidate = safeCandidates.get(index);
-                if (candidate != null) {
-                    rows.add(scoreRow(saved.getId(), candidate, finishedAt, v2, index + 1,
-                            v2Scores == null ? null : v2Scores.get(candidate.instId())));
-                }
-            }
-            List<AgentContractCandidateScoreEntity> persistedRows = scoreRepository.saveAll(rows);
-            if (v2 && outcomeRepository != null) {
-                List<AgentContractCandidateScoreEntity> actualRows = persistedRows == null || persistedRows.isEmpty()
-                        ? rows : persistedRows;
-                outcomeRepository.saveAll(pendingOutcomes(actualRows, finishedAt));
-            }
-
-            auditLogger.info(
-                    "CONTRACT_SCAN_RECORDED",
+            scanRunRepository.save(scanRun);
+            auditLogger.warn(
+                    "CONTRACT_SCAN_INCOMPLETE",
                     "agent_scan_run",
-                    String.valueOf(saved.getId()),
-                    "Recorded live OKX contract score run",
-                    List.copyOf(safeCandidates.stream().filter(java.util.Objects::nonNull)
-                            .map(ContractCandidate::instId).toList())
+                    report == null ? null : report.scanId(),
+                    scanRun.getMessage(),
+                    null
             );
-        } catch (RuntimeException ex) {
-            log.warn("Failed to record live contract scan: {}", ex.getMessage());
-            auditLogger.warn("CONTRACT_SCAN_RECORD_FAILED", "agent_scan_run", null, ex.getMessage(), null);
+            return;
         }
+        int persistedCandidateCount = (int) safeCandidates.stream()
+                .filter(java.util.Objects::nonNull).count();
+        scanRun.setCandidateCount(persistedCandidateCount);
+        safeCandidates.stream().filter(java.util.Objects::nonNull).findFirst().ifPresentOrElse(candidate -> {
+            scanRun.setMarketRisk(String.valueOf(candidate.marketRiskLevel()));
+            scanRun.setBtcTrend(String.valueOf(candidate.btcTrend()));
+            scanRun.setEthTrend(String.valueOf(candidate.ethTrend()));
+        }, () -> {
+            scanRun.setMarketRisk("UNKNOWN");
+            scanRun.setBtcTrend("UNKNOWN");
+            scanRun.setEthTrend("UNKNOWN");
+        });
+        scanRun.setMessage(buildCompletedMessage(report, persistedCandidateCount));
+        scanRun.setCreatedAt(finishedAt);
+        AgentScanRunEntity saved = scanRunRepository.save(scanRun);
+
+        List<AgentContractCandidateScoreEntity> rows = new ArrayList<>();
+        for (int index = 0; index < safeCandidates.size(); index++) {
+            ContractCandidate candidate = safeCandidates.get(index);
+            if (candidate != null) {
+                rows.add(scoreRow(saved.getId(), candidate, finishedAt, v2, index + 1,
+                        v2Scores == null ? null : v2Scores.get(candidate.instId())));
+            }
+        }
+        List<AgentContractCandidateScoreEntity> persistedRows = scoreRepository.saveAll(rows);
+        if (v2 && outcomeRepository != null) {
+            List<AgentContractCandidateScoreEntity> actualRows = persistedRows == null || persistedRows.isEmpty()
+                    ? rows : persistedRows;
+            outcomeRepository.saveAll(pendingOutcomes(actualRows, finishedAt));
+        }
+
+        auditLogger.info(
+                "CONTRACT_SCAN_RECORDED",
+                "agent_scan_run",
+                String.valueOf(saved.getId()),
+                "Recorded live OKX contract score run",
+                List.copyOf(safeCandidates.stream().filter(java.util.Objects::nonNull)
+                        .map(ContractCandidate::instId).toList())
+        );
     }
 
     private static String buildCompletedMessage(ScanRunReport report, int candidateCount) {

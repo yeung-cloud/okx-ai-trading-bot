@@ -37,18 +37,85 @@ class NewsPointInTimeTest {
     }
 
     private void add(String id, long published, long fetched, long classified) {
+        add(id, id, published, fetched, classified);
+    }
+
+    private void add(String id, String title, long published, long fetched, long classified) {
         db.update("""
                 INSERT INTO market_news_event (external_id,source,title,url,published_at,fetched_at,classified_at,
                     sentiment,impact,scope,symbols_csv,decay_minutes,summary)
                 VALUES (?, 'RSS', ?, '', ?, ?, ?, 'BEARISH',5,'GLOBAL','',60,?)
-                """, id, id, Timestamp.from(T.plusSeconds(published)), Timestamp.from(T.plusSeconds(fetched)),
+                """, id, title, Timestamp.from(T.plusSeconds(published)), Timestamp.from(T.plusSeconds(fetched)),
                 Timestamp.from(T.plusSeconds(classified)), "label-" + id);
+    }
+
+    @Test void validatedFeedPreservesExistingGlobalVetoForHeadlinesWithoutATicker() {
+        var item = NewsHeadline.of("RSS", "rate", "突发加息", "", T.minusSeconds(30), List.of());
+        store.insert(item, NewsSentimentClassifier.rules(item), T.minusSeconds(1));
+        var asOf = T.plusSeconds(1);
+        store.refresh(asOf);
+        assertEquals("GLOBAL", store.recent(asOf).get(0).scope());
+        assertEquals("VETO_LONG", guard.compare("BTC", asOf, 0, 0).longSide().state());
+        assertEquals("VETO_LONG", guard.compare("ETH", asOf, 0, 0).longSide().state());
+    }
+
+    @Test void rawFeedSymbolsSurviveRulePersistenceWithoutExpandingToOtherInstruments() {
+        var item = NewsHeadline.of("CRYPTOPANIC", "protocol", "Protocol hacked", "", T.minusSeconds(30),
+                List.of("SOL-USDT-SWAP", "SOL", "not a ticker", "TOOLONG1234567890123456"));
+        store.insert(item, NewsSentimentClassifier.rules(item), T.minusSeconds(1));
+        var asOf = T.plusSeconds(1);
+        store.refresh(asOf);
+        assertEquals(List.of("SOL"), store.recent(asOf).get(0).symbols());
+        assertEquals("SYMBOL", store.recent(asOf).get(0).scope());
+        var sol = guard.compare("SOL", asOf, 0, 0);
+        assertEquals("VETO_LONG", sol.longSide().state());
+        assertEquals("BOOST_SHORT", sol.shortSide().state());
+        for (String symbol : List.of("BTC", "ETH")) {
+            assertEquals("NEUTRAL", guard.compare(symbol, asOf, 0, 0).longSide().state());
+            assertEquals("NEUTRAL", guard.compare(symbol, asOf, 0, 0).shortSide().state());
+        }
+        // 重建缓存也只能使用规则来源的标的，不能采信已存方向、摘要或影响等级。
+        db.update("update market_news_event set sentiment='BULLISH', impact=1, summary='poison'");
+        var replay = new MarketNewsStore(db, clock);
+        var reloaded = new NewsDirectionGuard(calendar, replay, mock(CryptoNewsFetcher.class));
+        assertEquals(sol, reloaded.compare("SOL", asOf, 0, 0));
+        assertEquals("NEUTRAL", reloaded.compare("ETH", asOf, 0, 0).shortSide().state());
+    }
+
+    @Test void unprovenLegacyScopeIsNeverWidenedToGlobalAndRealMacroNewsStillApplies() {
+        add("legacy", "Protocol hacked", -120, -90, -60);
+        db.update("update market_news_event set scope='SYMBOL', symbols_csv='SOL'");
+        store.refresh(T);
+        for (String symbol : List.of("BTC", "ETH", "SOL")) {
+            assertEquals("NEUTRAL", guard.compare(symbol, T, 0, 0).longSide().state());
+            assertEquals("NEUTRAL", guard.compare(symbol, T, 0, 0).shortSide().state());
+        }
+        add("macro", "US CPI hotter than expected", -30, -10, -5);
+        store.refresh(T);
+        assertEquals("VETO_LONG", guard.compare("ETH", T, 0, 0).longSide().state());
+        assertEquals("VETO_LONG", guard.compare("BTC", T, 0, 0).longSide().state());
+    }
+
+    @Test void historicalModelFieldsCannotChangeOrSuppressTradingNews() {
+        add("BTC 被盗", -500, -200, -100);
+        store.refresh(T);
+        var original = guard.compare("BTC", T, 0, 0);
+        assertEquals("VETO_LONG", original.longSide().state());
+        db.update("""
+                UPDATE market_news_event SET sentiment='BULLISH', impact=1, scope='SYMBOL',
+                    symbols_csv='ETH', decay_minutes=1, summary='poison'
+                """);
+        store.refresh(T);
+        assertEquals("poison", store.recent(T).get(0).summary());
+        assertEquals(original, guard.compare("BTC", T, 0, 0));
+        assertEquals("NEUTRAL", guard.compare("ETH", T, 0, 0).longSide().state());
+        assertEquals("BTC 被盗", guard.status("BTC", T).recentHighImpact().get(0).summary());
     }
 
     @ParameterizedTest
     @CsvSource({"0,-10,-5","1,-10,-5","-600,0,-5","-600,60,-5","-600,-60,0","-600,-60,120"})
     void strictBoundariesBeforeScoringAndStatus(long published, long fetched, long classified) {
-        add("late", published, fetched, classified);
+        add("late", "BTC 被盗 label-late", published, fetched, classified);
         Instant visible = T.plusSeconds(Math.max(published, Math.max(fetched, classified)));
         store.refresh(visible.plusSeconds(1));
         for (Instant asOf : List.of(T, visible)) {
@@ -60,7 +127,7 @@ class NewsPointInTimeTest {
     }
 
     @Test void historicalDecisionDoesNotUseAnUnrelatedLatestWindow() {
-        add("old", -600, -60, -30);
+        add("old", "BTC 被盗 label-old", -600, -60, -30);
         store.refresh(T.plusSeconds(172800));
         assertEquals("VETO_LONG", guard.compare("BTC", T, 0, 0).longSide().state());
         assertTrue(guard.status("BTC", T.plusSeconds(172800)).recentHighImpact().isEmpty());
@@ -167,7 +234,7 @@ class NewsPointInTimeTest {
 
     @ParameterizedTest @CsvSource({"60,120","-60,120"})
     void detectsLateNewsAndLabels(long fetched, long classified) {
-        add("known", -800, -700, -600);
+        add("known", "BTC 被盗 label-known", -800, -700, -600);
         add("late", -300, fetched, classified);
         store.refresh(T);
         var leaky = publishedOnly();

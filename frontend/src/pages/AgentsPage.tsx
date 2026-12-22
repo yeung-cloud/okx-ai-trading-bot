@@ -1,35 +1,20 @@
 import { AgentKlineChart, type AgentCandlePayload, type CandleInterval } from '../components/AgentKlineChart';
 import { AgentTradeDetails, type AgentTradeRecord } from '../components/AgentTradeDetails';
 import { AgentRunDetails, type AgentRun } from '../components/AgentRunDetails';
-import { BookOpen, Bot, Check, Clock, Pause, Pin, Play, Plus, ShieldCheck, Sliders, Sparkles, Terminal, Trash2, X, Zap } from 'lucide-react';
+import { BookOpen, Bot, Clock, Pause, Pin, Play, Plus, ShieldCheck, Sliders, Sparkles, Terminal, Trash2, X, Zap } from 'lucide-react';
 import { createContext, type FormEvent, type ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import { useNotify } from 'react-admin';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { quantApi, type ExitOverrides } from '../api/quantApi';
 import { ExitPolicyEditor } from '../components/ExitPolicyEditor';
 import { BrandMark } from '../components/BrandMark';
 import { PageHeader, PageShell } from '../components/PageShell';
 import { PanelState } from '../components/PanelState';
-import { Alert } from '../components/ui/alert';
 import { Button } from '../components/ui/button';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
-import { Field, Input, SelectInput } from '../components/ui/field';
+import { Field, Input } from '../components/ui/field';
 import { t, useLanguage } from '../i18n';
 import { cn } from '../lib/cn';
-
-type AgentTemplate = {
-  code: string;
-  title: string;
-  description: string;
-  defaultBudgetUsdt: number;
-  defaultMaxOpenPositions: number;
-  defaultMaxLeverage: number;
-  defaultMinTotalScore: number;
-  defaultMinFinalRankScore: number;
-  defaultMaxDailyLossPct: number;
-  defaultDirection: 'BOTH' | 'LONG_ONLY' | 'SHORT_ONLY';
-  defaultSystemPrompt: string;
-};
 
 type TradingAgent = {
   id: number;
@@ -44,7 +29,6 @@ type TradingAgent = {
   minTotalScore: number;
   minFinalRankScore: number;
   maxDailyLossPct: number;
-  entryDirection: 'FOLLOW' | 'REVERSE';
   directionPreference: 'BOTH' | 'LONG_ONLY' | 'SHORT_ONLY';
   symbolWhitelist: string;
   symbolBlacklist: string;
@@ -71,13 +55,6 @@ type TradingAgent = {
   activeEntryPrice?: number | null;
   activeContractSize?: number | null;
   activeMarginUsdt?: number | null;
-};
-
-type LlmProfileOption = {
-  id: number;
-  name: string;
-  modelName: string;
-  active: boolean;
 };
 
 const memorySourceLabels: Record<string, string> = {
@@ -108,7 +85,7 @@ type AgentFormState = {
   runMode: 'PAPER' | 'MANUAL_CONFIRM' | 'AUTO';
   allocatedBudgetUsdt: string;
   maxLeverage: string;
-  entryDirection: 'FOLLOW' | 'REVERSE';
+  llmProfileId?: number | null;
   directionPreference: 'BOTH' | 'LONG_ONLY' | 'SHORT_ONLY';
 };
 
@@ -121,7 +98,6 @@ function defaultSingleSymbolForm(): AgentFormState {
     runMode: 'AUTO',
     allocatedBudgetUsdt: '50',
     maxLeverage: '20',
-    entryDirection: 'FOLLOW',
     directionPreference: 'BOTH',
   };
 }
@@ -387,7 +363,7 @@ export function AgentsPage() {
       runMode: agent.runMode,
       allocatedBudgetUsdt: String(agent.allocatedBudgetUsdt),
       maxLeverage: String(agent.maxLeverage),
-      entryDirection: agent.entryDirection ?? 'FOLLOW',
+      llmProfileId: agent.llmProfileId,
       directionPreference: agent.directionPreference,
     });
     setEditorOpen(true);
@@ -407,7 +383,7 @@ export function AgentsPage() {
         allocatedBudgetUsdt: Number(form.allocatedBudgetUsdt),
         maxOpenPositions: 1,
         maxLeverage: Number(form.maxLeverage),
-        entryDirection: form.entryDirection,
+        llmProfileId: form.llmProfileId,
         directionPreference: form.directionPreference,
         evalIntervalMinutes: 1,
       });
@@ -487,7 +463,7 @@ export function AgentsPage() {
     <PageShell title={t('我的 Agent')}>
       <PageHeader
         title={t('我的交易 Agent')}
-        subtitle={t('共享全市场量化扫描与硬风控底座；每个 Agent 使用你自己的大模型 API 与独立策略边界，每轮思考与拦截原因全程可追溯。')}
+        subtitle={t('程序决定方向和开平仓，风控规则限制仓位。AI 异议和复判只记录在决策中心。')}
         onRefresh={() => void loadAll()}
         actions={
           <div className="flex flex-wrap items-center gap-2">
@@ -594,7 +570,7 @@ export function AgentsPage() {
                     label={t('现有可用保证金')}
                     value={`${(Number(agent.currentEquityUsdt ?? agent.allocatedBudgetUsdt) + Number(candlesByAgent[agent.id]?.data?.unrealizedPnl ?? 0)).toFixed(2)} USDT`}
                   />
-                  <Metric className="sm:order-4" label={t('杠杆 / 止盈止损')} value={`${agent.maxLeverage}x · ${agent.mode === 'SINGLE_SYMBOL' && agent.runMode === 'AUTO' ? t('三档止盈') : 'AI'}`} />
+                  <Metric className="sm:order-4" label={t('杠杆 / 止盈止损')} value={`${agent.maxLeverage}x · ${agent.mode === 'SINGLE_SYMBOL' && agent.runMode === 'AUTO' ? t('三档止盈') : t('程序规则')}`} />
                   <Metric className="sm:order-5" label={t('手续费')} value={`${Number(agent.cumulativeFeeUsdt ?? 0).toFixed(2)} USDT`} />
                 </div>
 
@@ -688,7 +664,7 @@ export function AgentsPage() {
                 {selectedMemoryAgent.name} · {t('长期记忆与复盘反思')}
               </h2>
               <p className="mt-1 text-[13px] text-muted">
-                {t('启用的记忆会自动注入该 Agent 每轮决策上下文；可手动添加规则或点击「AI 复盘提炼」总结近期教训。')}
+                {t('记忆仅供复盘，可手动添加笔记或提炼近期教训。记忆不会更改交易规则。')}
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -852,7 +828,7 @@ export function AgentsPage() {
                     {form.id ? t('编辑交易 Agent') : t('打造你的交易 Agent')}
                   </h2>
                   <p className="hidden text-[12px] text-muted sm:block">
-                    {t('确定性量化风控打底，绑定个人大模型 API 独立推理。')}
+                    {t('交易由程序执行，模型仅提供复盘意见。')}
                   </p>
                 </div>
               </div>
@@ -900,8 +876,8 @@ export function AgentsPage() {
                       <div className="mb-2 text-[12px] font-medium text-muted">{t('运行模式')}</div>
                       <div className="grid grid-cols-2 gap-2">
                         {([
-                          ['AUTO', t('AUTO · 自动'), t('模拟盘/实盘自动开平')],
-                          ['PAPER', t('PAPER · 演练'), t('纯内存模拟不下单')],
+                          ['AUTO', t('AUTO · 自动'), t('在当前盘按规则开平仓')],
+                          ['PAPER', t('PAPER · 演练'), t('本地模拟，不向交易所下单')],
                         ] as const).map(([val, title, desc]) => (
                           <button
                             key={val}
@@ -921,13 +897,7 @@ export function AgentsPage() {
                       </div>
                     </div>
 
-                    <Field label={t('开仓方向')}>
-                      <SelectInput aria-label={t('开仓方向')} value={form.entryDirection}
-                        onChange={(event) => setForm((current) => ({ ...current, entryDirection: event.target.value as AgentFormState['entryDirection'] }))}>
-                        <option value="FOLLOW">{t('跟随 AI')}</option>
-                        <option value="REVERSE">{t('反向 AI')}</option>
-                      </SelectInput>
-                    </Field>
+
                     <div>
                       <div className="mb-2 text-[12px] font-medium text-muted">{t('方向偏好')}</div>
                       <div className="grid grid-cols-3 gap-1.5 rounded-full bg-sunken p-1">
@@ -1018,7 +988,7 @@ export function AgentsPage() {
                     </div>
                     <div className="flex justify-between gap-2">
                       <span className="text-white/60">{t('止盈 / 止损')}</span>
-                      <span className="text-right font-semibold text-[#D6EE8A]">{form.runMode === 'AUTO' ? t('三档止盈和分段止损') : t('AI 实时动态分析')}</span>
+                      <span className="text-right font-semibold text-[#D6EE8A]">{form.runMode === 'AUTO' ? t('三档止盈和分段止损') : t('程序规则')}</span>
                     </div>
                     <div className="flex justify-between gap-2">
                       <span className="text-white/60">{t('开仓节奏')}</span>

@@ -45,6 +45,19 @@ class PlanExecutionRiskTest {
         assertThat(result.executable().takeProfitLegs().get(1).executableTargetPrice()).isEqualByComparingTo(target);
     }
 
+    @Test void persistedRequiredBalanceIncludesTheHigherOpeningFeeForTheFinalLots() {
+        var limits = new PlanExecutionRisk.Limits(new BigDecimal("100"), new BigDecimal("10000"),
+                new BigDecimal("10000"), 2, new BigDecimal("1.5"), null);
+        var result = service.evaluate(intent(TradePlanType.OPEN_SHORT, "103", "90"), rules, FEES,
+                book("99.80", "99.82", NOW), limits, false, NOW);
+        assertThat(result.accepted()).isTrue();
+        var risk = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules()
+                .valueToTree(result.executable().risk());
+        assertThat(risk.hasNonNull("requiredAvailableUsdt")).isTrue();
+        assertThat(risk.path("requiredAvailableUsdt").decimalValue()).isEqualByComparingTo(
+                new BigDecimal("50.05").multiply(result.executable().entry().executableContractQuantity()));
+    }
+
     @Test
     void highFinalTargetDoesNotPassWhenWeightedNetRatioIsTooLow() {
         var limits = new PlanExecutionRisk.Limits(new BigDecimal("100"), new BigDecimal("10000"),

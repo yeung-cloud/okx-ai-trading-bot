@@ -181,6 +181,12 @@ public class UserLlmProfileService {
                 .map(this::toRuntimeConfig);
     }
 
+    /** 关联研究配置只校验归属，不能为此解密密钥或解析运行参数。 */
+    @Transactional(readOnly = true)
+    public boolean ownsProfile(String username, Long profileId) {
+        return profileId != null && repository.findByIdAndUserName(profileId, normalizeUsername(username)).isPresent();
+    }
+
     @Transactional(readOnly = true)
     public Optional<LlmRuntimeConfig> resolveRuntimeConfig(String username, Long profileId) {
         String owner = normalizeUsername(username);

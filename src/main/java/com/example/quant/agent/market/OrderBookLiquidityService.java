@@ -10,6 +10,10 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.function.Function;
+import com.example.quant.realtime.event.MarketEvent.BookEvent;
+import com.example.quant.realtime.event.MarketEvent.BookLevel;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -31,6 +35,99 @@ public class OrderBookLiquidityService {
         this.okxRestClient = okxRestClient;
         this.agentProperties = agentProperties;
         this.instrumentRulesProvider = instrumentRulesProvider;
+    }
+
+    private Function<String,BookEvent> tradingBook;
+    private Function<String,BookEvent> depthBook;
+    private java.util.function.Consumer<List<String>> depthSelection;
+    private com.example.quant.latency.ExecutionPulse pulse;
+
+    @Autowired
+    void tradingSource(org.springframework.beans.factory.ObjectProvider<com.example.quant.realtime.ws.OkxRealtimeMarketWebSocketClient> source,
+                       com.example.quant.latency.ExecutionPulse pulse) {
+        this.pulse = pulse;
+        depthSelection = ids -> {
+            var ws = source.getIfAvailable();
+            if (ws != null) ws.prepareScanBooks(ids);
+        };
+        depthBook = symbol -> {
+            var ws = source.getIfAvailable();
+            return ws == null ? null : ws.scanBook(symbol);
+        };
+        selectFrom(symbol -> {
+            var ws = source.getIfAvailable();
+            return ws == null ? null : ws.prefilterBook(symbol);
+        });
+    }
+
+    void selectFrom(Function<String,BookEvent> source) { tradingBook = source; }
+
+    /** Update the next public observation set. Never wait for subscription, data or an acknowledgement here. */
+    public void preparePrefilter(List<String> ids) {
+        if (depthSelection == null) return;
+        try { depthSelection.accept(ids); }
+        catch (RuntimeException unavailable) { if (pulse != null) pulse.count("scan_depth_unavailable"); }
+    }
+
+    /** Use five levels only when they span the full price band. Otherwise require the exact
+     * 50 levels used by snapshot(). Live execution still takes a separate REST observation. */
+    public OrderBookLiquiditySnapshot prefilter(String id) {
+        var quick = screen(id,tradingBook,5);
+        return quick != null ? quick : screen(id,depthBook,50);
+    }
+
+    private OrderBookLiquiditySnapshot screen(String id, Function<String,BookEvent> source, int levels) {
+        if (source == null) return null;
+        try {
+            var book = source.apply(id);
+            if (book == null || !id.equals(book.symbol()) || book.eventTime() == null || book.receivedAt() == null
+                    || !ordered(book.bids(),true,levels) || !ordered(book.asks(),false,levels)) return null;
+            var rules = instrumentRulesProvider.cachedRules(id);
+            if (rules == null || !id.equals(rules.instId())) return null;
+            var bid = book.bids().get(0).price();
+            var ask = book.asks().get(0).price();
+            if (ask.compareTo(bid) <= 0) return null;
+            var band = band(bid,ask);
+            if (levels == 5 && (book.bids().get(4).price().compareTo(band.floor()) > 0
+                    || book.asks().get(4).price().compareTo(band.ceiling()) < 0)) return null;
+            var result = summarize(id,bid,ask,band,depth(book.bids(),band.floor(),true,rules),
+                    depth(book.asks(),band.ceiling(),false,rules),book.eventTime());
+            // Recheck feed identity, health, age and contract revision after computing both sides.
+            if (source.apply(id) != book || !rules.equals(instrumentRulesProvider.cachedRules(id))) return null;
+            if (pulse != null && levels == 50) pulse.count("prefilter_depth");
+            if (pulse != null) pulse.count("prefilter_ws");
+            return result;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private static boolean ordered(List<BookLevel> levels,boolean bid,int count) {
+        if (levels == null || levels.size() != count) return false;
+        BigDecimal previous = null;
+        for (var level : levels) {
+            if (level.price().signum() <= 0 || level.size().signum() <= 0 || previous != null &&
+                    (bid ? previous.compareTo(level.price()) <= 0 : previous.compareTo(level.price()) >= 0)) return false;
+            previous = level.price();
+        }
+        return true;
+    }
+
+    private static BigDecimal depth(List<BookLevel> levels,BigDecimal boundary,boolean bid,OkxInstrumentRules rules) {
+        BigDecimal sum = BigDecimal.ZERO;
+        for (var level : levels) {
+            if (bid ? level.price().compareTo(boundary) < 0 : level.price().compareTo(boundary) > 0) break;
+            sum = sum.add(notional(level.price(),level.size(),rules));
+        }
+        return sum.setScale(4,RoundingMode.HALF_UP);
+    }
+
+    public void prefilterCompleted(long elapsedNanos) {
+        if (pulse != null) pulse.measure("scan_book_filter",elapsedNanos);
+    }
+
+    public void prefilterRest() {
+        if (pulse != null) pulse.count("prefilter_rest");
     }
 
     public OrderBookLiquiditySnapshot snapshot(String instId) {
@@ -58,44 +155,42 @@ public class OrderBookLiquidityService {
                 return OrderBookLiquiditySnapshot.unavailable(instId, "OKX订单簿买卖一价格无效");
             }
 
-            BigDecimal mid = bestBid.add(bestAsk).divide(BigDecimal.valueOf(2), 12, RoundingMode.HALF_UP);
-            BigDecimal spreadBps = bestAsk.subtract(bestBid)
-                    .multiply(TEN_THOUSAND)
-                    .divide(mid, 4, RoundingMode.HALF_UP);
-            BigDecimal maxSpreadBps = agentProperties.market().maxSpreadBps();
-            BigDecimal bidFloor = mid.multiply(BigDecimal.ONE.subtract(maxSpreadBps.divide(TEN_THOUSAND, 12, RoundingMode.HALF_UP)));
-            BigDecimal askCeiling = mid.multiply(BigDecimal.ONE.add(maxSpreadBps.divide(TEN_THOUSAND, 12, RoundingMode.HALF_UP)));
+            var band = band(bestBid,bestAsk);
             OkxInstrumentRules rules = instrumentRulesProvider.rules(instId);
-            BigDecimal bidDepth = depthWithin(bids, bidFloor, true, rules);
-            BigDecimal askDepth = depthWithin(asks, askCeiling, false, rules);
-            BigDecimal minDepth = agentProperties.market().minDepthUsdt();
-            String denyReason = "";
-            if (spreadBps.compareTo(maxSpreadBps) > 0) {
-                denyReason = "spread_bps_above_" + maxSpreadBps.stripTrailingZeros().toPlainString();
-            } else if (bidDepth.min(askDepth).compareTo(minDepth) < 0) {
-                denyReason = "depth_usdt_below_" + minDepth.stripTrailingZeros().toPlainString();
-            }
-            boolean tradable = denyReason.isBlank();
-            BigDecimal estimatedSlippage = tradable
-                    ? spreadBps.divide(BigDecimal.valueOf(2), 4, RoundingMode.HALF_UP)
-                    : maxSpreadBps.add(BigDecimal.ONE);
-            long bookTimestamp = book.path("ts").asLong();
-            return new OrderBookLiquiditySnapshot(
-                    instId,
-                    bestBid,
-                    bestAsk,
-                    mid,
-                    spreadBps,
-                    bidDepth,
-                    askDepth,
-                    estimatedSlippage,
-                    tradable,
-                    denyReason,
-                    bookTimestamp > 0 ? Instant.ofEpochMilli(bookTimestamp) : null
-            );
+            long timestamp = book.path("ts").asLong();
+            return summarize(instId,bestBid,bestAsk,band,depthWithin(bids,band.floor(),true,rules),
+                    depthWithin(asks,band.ceiling(),false,rules),timestamp > 0 ? Instant.ofEpochMilli(timestamp) : null);
         } catch (RuntimeException ex) {
             return OrderBookLiquiditySnapshot.unavailable(instId, "OKX订单簿或合约规则获取失败：" + ex.getMessage());
         }
+    }
+
+    private record Band(BigDecimal mid,BigDecimal spread,BigDecimal max,BigDecimal floor,BigDecimal ceiling) {}
+
+    private Band band(BigDecimal bid,BigDecimal ask) {
+        var mid = bid.add(ask).divide(BigDecimal.valueOf(2),12,RoundingMode.HALF_UP);
+        var spread = ask.subtract(bid).multiply(TEN_THOUSAND).divide(mid,4,RoundingMode.HALF_UP);
+        var max = agentProperties.market().maxSpreadBps();
+        var range = max.divide(TEN_THOUSAND,12,RoundingMode.HALF_UP);
+        return new Band(mid,spread,max,mid.multiply(BigDecimal.ONE.subtract(range)),mid.multiply(BigDecimal.ONE.add(range)));
+    }
+
+    private OrderBookLiquiditySnapshot summarize(String id,BigDecimal bid,BigDecimal ask,Band band,
+                                                  BigDecimal bidDepth,BigDecimal askDepth,Instant observed) {
+        BigDecimal minDepth = agentProperties.market().minDepthUsdt();
+        String reason = "";
+        if (band.spread().compareTo(band.max()) > 0) reason = "spread_bps_above_" + band.max().stripTrailingZeros().toPlainString();
+        else if (bidDepth.min(askDepth).compareTo(minDepth) < 0) reason = "depth_usdt_below_" + minDepth.stripTrailingZeros().toPlainString();
+        boolean allowed = reason.isEmpty();
+        var slip = allowed ? band.spread().divide(BigDecimal.valueOf(2),4,RoundingMode.HALF_UP) : band.max().add(BigDecimal.ONE);
+        return new OrderBookLiquiditySnapshot(id,bid,ask,band.mid(),band.spread(),bidDepth,askDepth,slip,allowed,reason,observed);
+    }
+
+    private static BigDecimal notional(BigDecimal price, BigDecimal contracts, OkxInstrumentRules rules) {
+        BigDecimal base = contracts.multiply(rules.contractValue());
+        boolean quote = rules.contractValueCurrency().equalsIgnoreCase("USDT")
+                || rules.contractValueCurrency().equalsIgnoreCase("USD") || rules.contractValueCurrency().equalsIgnoreCase("USDC");
+        return quote ? base : price.multiply(base);
     }
 
     private static BigDecimal depthWithin(JsonNode levels, BigDecimal boundaryPrice, boolean bidSide,
@@ -110,12 +205,7 @@ public class OrderBookLiquidityService {
             if (!included) {
                 continue;
             }
-            BigDecimal contracts = size(level);
-            BigDecimal baseQuantity = contracts.multiply(rules.contractValue());
-            boolean quoteValue = rules.contractValueCurrency().equalsIgnoreCase("USDT")
-                    || rules.contractValueCurrency().equalsIgnoreCase("USD")
-                    || rules.contractValueCurrency().equalsIgnoreCase("USDC");
-            sum = sum.add(quoteValue ? baseQuantity : price.multiply(baseQuantity));
+            sum = sum.add(notional(price,size(level),rules));
         }
         return sum.setScale(4, RoundingMode.HALF_UP);
     }

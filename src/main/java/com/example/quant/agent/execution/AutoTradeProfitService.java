@@ -10,6 +10,7 @@ import com.example.quant.auth.AuthUserContext;
 import com.example.quant.system.SystemControlService;
 import com.example.quant.ledger.LedgerPnlService;
 import com.example.quant.ledger.TradeFillEntity;
+import com.example.quant.ledger.FillAttribution;
 import com.example.quant.ledger.TradeFillRepository;
 import com.example.quant.common.TradingDayResolver;
 import java.math.BigDecimal;
@@ -125,7 +126,7 @@ public class AutoTradeProfitService {
                 .filter(record -> !Set.of("FAILED", "REJECTED", "CANCELLED", "ENTRY_TIMEOUT_CANCELLED")
                         .contains(nullToEmpty(record.getStatus()).toUpperCase()))
                 .toList();
-        List<TradeFillEntity> fills = tradeFillRepository == null ? List.of() : tradeFillRepository.findByUserNameAndExchangeMode(username, exchangeMode);
+        List<TradeFillEntity> fills = tradeFillRepository == null ? List.of() : FillAttribution.forOwner(tradeFillRepository, username, exchangeMode);
         Set<String> entryFilledLifecycles = entryFilledLifecycles(username, submittedRecords, fills);
         int executedCount = entryFilledLifecycles.size();
         Set<String> autoPendingIds = records.stream().map(AutoTradeRecordEntity::getPendingOrderId)

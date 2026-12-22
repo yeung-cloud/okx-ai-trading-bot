@@ -6,6 +6,7 @@ import com.example.quant.agent.platform.SingleSymbolTradeRecordRepository;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.common.TradingDayResolver;
 import com.example.quant.ledger.TradeFillEntity;
+import com.example.quant.ledger.FillAttribution;
 import com.example.quant.ledger.TradeFillRepository;
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -77,7 +78,7 @@ public class SettledProfitService {
         Map<String, List<TradeFillEntity>> lifecycleFills = new HashMap<>();
         Set<String> overlappingFixed = new HashSet<>();
         if (!lifecycles.isEmpty()) {
-            for (var fill : fills.findSettledLifecycleFills(owner, exchangeMode)) {
+            for (var fill : FillAttribution.settled(fills, owner, exchangeMode)) {
                 OrderKey order = new OrderKey(fill.getInstId(), fill.getOrdId());
                 String pending = fill.getPendingOrderId();
                 // Reconciliation may adopt a manual close whose fills were saved before binding.

@@ -9,6 +9,7 @@ import com.example.quant.config.ContractProperties;
 import com.example.quant.crypto.dto.ContractAnalysisReport;
 import com.example.quant.crypto.dto.ContractCandidate;
 import com.example.quant.crypto.selection.V2SelectionScoreResult;
+import com.example.quant.observability.ScanResearchWriter;
 import com.example.quant.score.ContractScoreCalculator;
 import java.time.Instant;
 import java.util.List;
@@ -29,9 +30,17 @@ public class ContractAnalysisService {
     private final ContractCandidateScoreRecorder scoreRecorder;
     private final AtomicReference<LiveScanSnapshot> liveSnapshot =
             new AtomicReference<>(LiveScanSnapshot.empty());
+    private final AtomicReference<LiveScanSnapshot> executable = new AtomicReference<>(LiveScanSnapshot.empty());
     private final ReentrantLock refreshLock = new ReentrantLock();
     private volatile ScanContext activeScanContext;
     private ContractProperties contractProperties;
+    private ScanResearchWriter archive;
+
+    @Autowired
+    void configureScanArchive(ScanResearchWriter archive) {
+        this.archive = archive;
+    }
+
     private AgentProperties agentProperties = new AgentProperties();
     private com.example.quant.observability.QuantObservabilityService observabilityService;
 
@@ -60,13 +69,25 @@ public class ContractAnalysisService {
         return refreshScan(null).candidates();
     }
 
+    public void observeOnly(String scanId) {
+        if (contractProperties == null || contractProperties.enabled()) scanner.observeOnly(scanId);
+    }
+
     public ContractScanResult refreshScan(String scanId) {
         if (contractProperties != null && !contractProperties.enabled()) {
             return new ContractScanResult(List.of(), null);
         }
         refreshLock.lock();
         try {
-            ContractScanResult result = scanLiveCandidates(scanId);
+            ContractScanResult result;
+            try {
+                result = scanLiveCandidates(ScanContext.create(scanId, agentProperties));
+            } catch (RuntimeException failure) {
+                executable.set(LiveScanSnapshot.empty());
+                throw failure;
+            }
+            executable.set(result.autoTradeAllowed() && !result.candidates().isEmpty()
+                    ? liveSnapshot.get() : LiveScanSnapshot.empty());
             log.info("Live contract candidates refreshed by scheduler, scanId={}, recommendations={}, result={}",
                     scanId, result.candidates().size(), result.status());
             return result;
@@ -87,6 +108,17 @@ public class ContractAnalysisService {
         return liveSnapshot.get().v2Scores();
     }
 
+    /** Last successful display data can outlive a failed/empty scan. It must never be used to execute. */
+    public LiveScanSnapshot executionSnapshot() {
+        var latest = executable.get();
+        Instant now = Instant.now();
+        if ((contractProperties != null && !contractProperties.enabled()) || latest.finishedAt() == null
+                || latest.finishedAt().isAfter(now) || !latest.finishedAt().plusSeconds(300).isAfter(now)) {
+            return LiveScanSnapshot.empty();
+        }
+        return latest;
+    }
+
     public LiveScanSnapshot liveSnapshot() {
         return liveSnapshot.get();
     }
@@ -101,25 +133,37 @@ public class ContractAnalysisService {
         this.agentProperties = agentProperties == null ? new AgentProperties() : agentProperties;
     }
 
-    private ContractScanResult scanLiveCandidates(String scanId) {
-        ScanContext context = ScanContext.create(scanId, agentProperties);
+    /** Supplemental evaluation never replaces the timer's display or manual execution snapshot. */
+    public ContractScanResult scanAfterClose(String scanId, Instant expiresAt) {
+        if ((contractProperties != null && !contractProperties.enabled()) || !refreshLock.tryLock())
+            return new ContractScanResult(List.of(), null);
+        try {
+            var context = ScanContext.onClose(scanId, agentProperties, expiresAt);
+            return context.isExpired() ? new ContractScanResult(List.of(), null) : scanLiveCandidates(context);
+        } finally {
+            refreshLock.unlock();
+        }
+    }
+
+    private ContractScanResult scanLiveCandidates(ScanContext context) {
         activeScanContext = context;
         Instant startedAt = context.startedAt();
         try {
             List<ContractCandidate> scanned = scanner.scan(context);
             ContractScanResult outcome = context.result();
-            ScanRunReport report = outcome == null ? scanner.lastScanReport() : outcome.report();
+            ScanRunReport report = outcome != null ? outcome.report()
+                    : context.supplemental() ? null : scanner.lastScanReport();
             if (report == null) {
                 log.warn("scanId={} status=UNKNOWN reason=SCAN_REPORT_MISSING", context.scanId());
                 Instant finishedAt = Instant.now();
-                persistScanOutcome(null, List.of(), startedAt, finishedAt, ScanRunStatus.UNKNOWN, Map.of());
+                persistScanOutcome(context.scanId(), null, List.of(), startedAt, finishedAt, ScanRunStatus.UNKNOWN, Map.of());
                 return new ContractScanResult(List.of(), null);
             }
             ScanRunStatus status = report.status();
             Instant finishedAt = Instant.now();
             Map<String, V2SelectionScoreResult> v2Scores = status != ScanRunStatus.COMPLETED ? Map.of()
                     : outcome == null ? scanner.lastV2ScoreResults() : outcome.v2Scores();
-            persistScanOutcome(report, scanned, startedAt, finishedAt, status, v2Scores);
+            persistScanOutcome(context.scanId(), report, scanned, startedAt, finishedAt, status, v2Scores);
             if (observabilityService != null) {
                 List<ContractCandidate> overflow = outcome == null ? List.of() : outcome.reserveCandidates();
                 long durationMs = java.time.Duration.between(startedAt, finishedAt).toMillis();
@@ -128,7 +172,10 @@ public class ContractAnalysisService {
                         status == ScanRunStatus.COMPLETED ? scanned : List.of(),
                         status == ScanRunStatus.COMPLETED ? overflow : List.of(),
                         v2Scores,
-                        durationMs);
+                        durationMs, archive);
+            }
+            if (context.supplemental()) {
+                return outcome == null ? new ContractScanResult(List.of(), null) : outcome;
             }
             if (status == ScanRunStatus.COMPLETED) {
                 List<ContractCandidate> published = scanned == null
@@ -154,23 +201,25 @@ public class ContractAnalysisService {
         }
     }
 
-    private void persistScanOutcome(ScanRunReport report, List<ContractCandidate> scanned,
+    private void persistScanOutcome(String scanId, ScanRunReport report, List<ContractCandidate> scanned,
                                     Instant startedAt, Instant finishedAt, ScanRunStatus status,
                                     Map<String, V2SelectionScoreResult> v2Scores) {
-        if (scoreRecorder == null) {
-            return;
-        }
+        if (scoreRecorder == null) return;
         try {
-            if (status == ScanRunStatus.COMPLETED) {
-                scoreRecorder.recordScanOutcome(report, scanned, startedAt, finishedAt,
-                        scanner.isV2Mode(), v2Scores);
+            boolean v2 = scanner.isV2Mode();
+            boolean complete = status == ScanRunStatus.COMPLETED;
+            List<ContractCandidate> rows = complete && scanned != null
+                    ? java.util.Collections.unmodifiableList(new java.util.ArrayList<>(scanned)) : List.of();
+            Map<String, V2SelectionScoreResult> scores = complete && v2Scores != null ? Map.copyOf(v2Scores) : Map.of();
+            Runnable persist = () -> scoreRecorder.recordScanOutcome(report, rows, startedAt, finishedAt, v2, scores);
+            if (archive == null) {
+                persist.run();
             } else {
-                scoreRecorder.recordScanOutcome(report, List.of(), startedAt, finishedAt,
-                        scanner.isV2Mode(), Map.of());
+                String key = report == null || report.scanId() == null ? scanId : report.scanId();
+                archive.submit(key, ScanResearchWriter.Stage.SCORE, persist);
             }
         } catch (RuntimeException ex) {
-            log.warn("Historical candidate snapshot persistence failed without changing scan result: {}",
-                    ex.getMessage());
+            log.warn("Historical candidate snapshot unavailable scanId={} failure={}", scanId, ex.getClass().getSimpleName());
         }
     }
 

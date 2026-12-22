@@ -1,5 +1,8 @@
 package com.example.quant.news;
 
+import com.example.quant.config.ContractProperties;
+import com.example.quant.config.TradingProperties;
+import com.example.quant.latency.ExecutionPulse;
 import com.example.quant.pit.PointInTimeClock;
 import com.example.quant.pit.Visibility;
 import com.example.quant.crypto.OkxRestClient;
@@ -14,12 +17,22 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 /**
@@ -31,7 +44,7 @@ import org.springframework.stereotype.Component;
  */
 @Component
 @ConditionalOnProperty(name = "news.provider", havingValue = "OKX", matchIfMissing = true)
-public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter {
+public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter, AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(OkxAnnouncementNewsSourceAdapter.class);
     private static final String DELISTINGS_PATH =
             "/api/v5/support/announcements?annType=announcements-delistings&page=1";
@@ -40,6 +53,58 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
     private final PointInTimeClock clock;
     private final OkxRestClient okxRestClient;
     private final AtomicReference<CacheSnapshot> cache = new AtomicReference<>();
+    private final AtomicBoolean outstanding = new AtomicBoolean();
+    private final ThreadPoolExecutor worker = new ThreadPoolExecutor(0, 1, 45, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(1), work -> {
+                var thread = new Thread(null, work, "okx-delisting-refresh", 0, false);
+                thread.setDaemon(true);
+                return thread;
+            });
+    private ExecutionPulse pulse;
+    private boolean warmupEnabled;
+    private String venue = "STANDALONE";
+    private volatile Instant retryAfter = Instant.EPOCH;
+
+    @Autowired
+    void prepareRisk(ContractProperties contracts, TradingProperties trading, ExecutionPulse pulse) {
+        this.pulse = pulse;
+        this.venue = trading.mode().name();
+        this.warmupEnabled = contracts.enabled();
+        pulse.watch("delisting", worker);
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    @Order(Ordered.HIGHEST_PRECEDENCE)
+    @Scheduled(initialDelay = 10000, fixedDelay = 10000)
+    public void prefetch() {
+        if (!warmupEnabled || worker.isShutdown()) return;
+        Instant now = clock.now();
+        if (now.isBefore(retryAfter) || fresh(cache.get(), now.plusSeconds(45))
+                || !outstanding.compareAndSet(false, true)) return;
+        try {
+            worker.execute(() -> {
+                long started = System.nanoTime();
+                try {
+                    loadAnnouncements(true);
+                    pulse.count("delisting_refreshed");
+                } catch (RuntimeException failure) {
+                    retryAfter = clock.now().plusSeconds(5);
+                    pulse.count("delisting_failed");
+                } finally {
+                    pulse.measure("delisting_refresh", System.nanoTime() - started);
+                    outstanding.set(false);
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            outstanding.set(false);
+            pulse.count("delisting_rejected");
+        }
+    }
+
+    @Override @jakarta.annotation.PreDestroy
+    public void close() {
+        worker.shutdownNow();
+    }
 
     @Autowired
     public OkxAnnouncementNewsSourceAdapter(OkxRestClient okxRestClient) {
@@ -61,7 +126,7 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
         if (aliases.isEmpty()) {
             return List.of();
         }
-        CacheSnapshot snapshot = loadAnnouncements();
+        CacheSnapshot snapshot = loadAnnouncements(false);
         return select(snapshot, marketType, symbol, aliases, maxResults, lookbackHours, clock.now());
     }
 
@@ -72,8 +137,17 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
         if (marketType == null || symbol == null || symbol.isBlank() || aliases.isEmpty()) {
             throw new IllegalArgumentException("无法匹配公告标的");
         }
-        CacheSnapshot snapshot = loadAnnouncements();
+        // The terminal prefetches this mandatory risk source. Standalone callers without a
+        // scheduler retain the synchronous adapter API for offline data import and replay.
+        CacheSnapshot snapshot = pulse == null ? loadAnnouncements(false) : cache.get();
         Instant now = clock.now();
+        if (!fresh(snapshot, now)) {
+            if (pulse != null) {
+                pulse.count("delisting_unavailable");
+                prefetch();
+            }
+            throw new IllegalStateException("下架公告快照缺失或已过期");
+        }
         if (!Visibility.visibleBefore(snapshot.fetchedAt(), now)) {
             throw new IllegalStateException("公告快照尚不可用");
         }
@@ -116,17 +190,18 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
         return matches;
     }
 
-    private CacheSnapshot loadAnnouncements() {
-        Instant now = clock.now();
+    private boolean fresh(CacheSnapshot snapshot, Instant now) {
+        return snapshot != null && venue.equals(snapshot.venue()) && !snapshot.fetchedAt().isAfter(now)
+                && snapshot.expiresAt().isAfter(now);
+    }
+
+    private CacheSnapshot loadAnnouncements(boolean early) {
+        long margin = early ? 45 : 0;
         CacheSnapshot current = cache.get();
-        if (current != null && current.fetchedAt().plus(CACHE_TTL).isAfter(now)) {
-            return current;
-        }
+        if (fresh(current, clock.now().plusSeconds(margin))) return current;
         synchronized (cache) {
             current = cache.get();
-            if (current != null && current.fetchedAt().plus(CACHE_TTL).isAfter(now)) {
-                return current;
-            }
+            if (fresh(current, clock.now().plusSeconds(margin))) return current;
             try {
                 JsonNode root = okxRestClient.publicGet(DELISTINGS_PATH);
                 if (!"0".equals(root.path("code").asText("1"))) {
@@ -134,12 +209,14 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
                 }
                 validatePayload(root);
                 List<OfficialAnnouncement> parsed = parse(root);
-                CacheSnapshot refreshed = new CacheSnapshot(clock.now(), parsed);
+                Instant fetchedAt = clock.now();
+                CacheSnapshot refreshed = new CacheSnapshot(venue, fetchedAt, fetchedAt.plus(CACHE_TTL),
+                        current == null ? 1 : current.version() + 1, parsed);
                 cache.set(refreshed);
                 log.info("OKX announcement refresh completed type=announcements-delistings count={}", parsed.size());
                 return refreshed;
             } catch (RuntimeException ex) {
-                log.warn("OKX announcement refresh unavailable reason={}", compact(ex.getMessage()));
+                log.warn("OKX announcement refresh unavailable failure={}", ex.getClass().getSimpleName());
                 throw ex;
             }
         }
@@ -235,17 +312,11 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
         return node.path(field).asText("").trim();
     }
 
-    private static String compact(String message) {
-        if (message == null || message.isBlank()) {
-            return "unknown";
-        }
-        String value = message.replaceAll("\\s+", " ").trim();
-        return value.length() > 180 ? value.substring(0, 180) + "..." : value;
-    }
-
     private record OfficialAnnouncement(String type, String title, String url, Instant publishedAt) {
     }
 
-    private record CacheSnapshot(Instant fetchedAt, List<OfficialAnnouncement> items) {
+    // OKX public announcements only. Each item retains its own exchange publication time.
+    private record CacheSnapshot(String venue, Instant fetchedAt, Instant expiresAt, long version,
+                                 List<OfficialAnnouncement> items) {
     }
 }

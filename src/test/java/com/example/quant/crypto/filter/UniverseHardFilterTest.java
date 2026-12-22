@@ -270,7 +270,9 @@ class UniverseHardFilterTest {
             assertThat(outcome.passed()).isEmpty();
             assertThat(outcome.rejected()).hasSize(1);
             assertThat(outcome.rejected().get(0).rejection().filterName()).isEqualTo("boom");
-            assertThat(outcome.rejected().get(0).rejection().reason()).startsWith("FILTER_EXCEPTION:");
+            assertThat(outcome.rejected().get(0).rejection().reason()).startsWith("FILTER_EXCEPTION:").doesNotContain("kaboom");
+            assertThat(custom.apply(ctxWith(mcap(MIN_MCAP, null, null))).result().reason())
+                    .startsWith("FILTER_EXCEPTION:").doesNotContain("kaboom");
         }
     }
 

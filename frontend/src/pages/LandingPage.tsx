@@ -34,19 +34,19 @@ const TRACE_SCENARIOS = [
 const FAQ_ITEMS = [
   {
     q: 'Quant Desk 是什么？它和普通“喊单机器人”有什么区别？',
-    a: 'Quant Desk 是面向 OKX USDT 永续合约的个人交易 Agent 平台。全市场扫描、流动性过滤、杠杆与止损门禁、订单对账全部由确定性量化引擎执行；大模型只负责在合格候选中做结构化入场判断与事后复盘，绝不允许 AI 绕过风控直接盲目下单。',
+    a: 'Quant Desk 是面向 OKX USDT 永续合约的个人交易 Agent 平台。全市场扫描、流动性过滤、杠杆与止损门禁、订单对账全部由确定性量化引擎执行。AI 可提供带证据的异议和复盘意见，无法更改方向、仓位或开平仓。',
   },
   {
     q: '我的 OKX API 密钥和资金安全吗？',
     a: '所有用户的 OKX API Key、Secret 与 Passphrase 均使用 AES-GCM 加密存储，接口永不回显明文，且数据严格按登录账号隔离。建议在 OKX 后台关闭提现权限并配置 IP 白名单，同时先在模拟盘或只读模式验证流程。',
   },
   {
-    q: '为什么需要填写自己的大模型 API（BYOK）？',
-    a: '平台支持任意 OpenAI 兼容接口（如 DeepSeek、OpenAI、Moonshot 等），你的个人交易 Agent 直接调用你自己配置的 API Key。这样既没有平台加价或额度排队，也能自由切换更适合自己风格的模型。',
+    q: '交易必须配置大模型吗？',
+    a: '程序策略可以独立运行。如需 AI 研究和复盘，可配置个人模型并单独授权。模型不可用时，页面会标明缺失的意见。',
   },
   {
     q: '注册后需要几步才能开始使用？',
-    a: '只需三步：点击右上角完成注册登录 → 绑定你的 OKX 密钥 → 配置个人大模型 API 并测试连通性。随后即可查看全市场候选评分、模拟观察或通过风控门禁执行订单。',
+    a: '登录后可查看全市场候选与研究记录。模拟盘与实盘需分别登录并绑定各自的 OKX 账户，切换页面不会启动交易。',
   },
 ] as const;
 
@@ -140,7 +140,7 @@ export function LandingPage({ onOpenAuth }: LandingPageProps) {
               {t('认识 Quant Desk')}
             </h1>
             <p className="mt-6 max-w-[560px] text-[16px] leading-[1.65] text-white/75 sm:text-[18px]">
-              {t('为重视纪律的交易者而造。共享全市场量化扫描与硬风控底座，绑定你自己的 OKX 密钥与大模型 API，让交易决策清晰、可控、可复盘。')}
+              {t('为重视纪律的交易者而造。共享全市场量化扫描与硬风控底座，程序按规则执行交易，AI 记录异议，每次决策都有据可查。')}
             </p>
             <div className="mt-9 flex flex-wrap items-center justify-center gap-3">
               <button
@@ -273,7 +273,7 @@ export function LandingPage({ onOpenAuth }: LandingPageProps) {
                 {t('先有确定性量化，再有 AI 思考')}
               </h3>
               <p className="mt-4 text-[15px] leading-[1.7] text-[#5A635D]">
-                {t('全市场永续合约先经过市值、流动性、盘口价差、资金费率与 V2 多因子评分过滤。只有真正满足硬指标的候选，才会进入 AI 的结构化评估视野。')}
+                {t('程序评估量价、流动性、资金费率和风险预算。研究模块独立核验证据，保留支持理由、最强反方理由与失效条件。')}
               </p>
             </div>
             <div className="rounded-[28px] border border-[#17211B]/[0.06] bg-[#F7F6F2] p-6 sm:p-10">
@@ -474,7 +474,7 @@ export function LandingPage({ onOpenAuth }: LandingPageProps) {
             {t('开启你的纪律化交易 Agent')}
           </h2>
           <p className="mx-auto mt-4 max-w-[460px] text-[15px] leading-7 text-white/65">
-            {t('注册账号，绑定你自己的 OKX 密钥与大模型 API，在统一交易台中掌控每一次入场与风控。')}
+            {t('绑定当前盘的 OKX 账户，在交易台中查看每一次入场与风控记录。')}
           </p>
 
           <div className="mx-auto mt-9 flex max-w-[440px] flex-col items-center gap-3 sm:flex-row sm:rounded-full sm:border sm:border-white/15 sm:bg-white/[0.06] sm:p-1.5 sm:backdrop-blur-md">

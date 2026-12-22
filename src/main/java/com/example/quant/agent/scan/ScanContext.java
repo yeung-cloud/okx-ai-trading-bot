@@ -14,6 +14,7 @@ public final class ScanContext {
     private final String scanId;
     private final Instant startedAt;
     private final Instant deadline;
+    private final boolean supplemental;
     private volatile String currentStage = "init";
     private final AtomicInteger providerTimeoutCount = new AtomicInteger();
     private final AtomicInteger skippedByDeadline = new AtomicInteger();
@@ -24,6 +25,11 @@ public final class ScanContext {
     private volatile ContractScanResult result;
 
     private ScanContext(String scanId, Instant startedAt, Instant deadline) {
+        this(scanId, startedAt, deadline, false);
+    }
+
+    private ScanContext(String scanId, Instant startedAt, Instant deadline, boolean supplemental) {
+        this.supplemental = supplemental;
         this.scanId = scanId;
         this.startedAt = startedAt;
         this.deadline = deadline;
@@ -36,6 +42,15 @@ public final class ScanContext {
         String id = scanId == null || scanId.isBlank() ? UUID.randomUUID().toString() : scanId;
         return new ScanContext(id, startedAt, deadline);
     }
+
+    public static ScanContext onClose(String scanId, AgentProperties properties, Instant expiresAt) {
+        var regular = create(scanId, properties);
+        Instant cutoff = regular.deadline == null || expiresAt.isBefore(regular.deadline)
+                ? expiresAt : regular.deadline;
+        return new ScanContext(regular.scanId, regular.startedAt, cutoff, true);
+    }
+
+    public boolean supplemental() { return supplemental; }
 
     public static ScanContext unbounded(String scanId) {
         String id = scanId == null || scanId.isBlank() ? UUID.randomUUID().toString() : scanId;

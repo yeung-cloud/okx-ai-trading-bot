@@ -123,10 +123,7 @@ final class SingleSymbolLadderExecution {
         }
 
         // Once a full-exit trigger has executed, a later mark reversal cannot reactivate the ladder.
-        var finalExecution = book.legs.stream().filter(l -> "E".equals(l.role)
-                || ("T".equals(l.role) || SingleSymbolExitOrders.stopRole(l.role))
-                && (l.market || l.confirmedFill.signum() > 0 || l.childOrderIds != null
-                        || "effective".equals(l.exchangeState) || "order_failed".equals(l.exchangeState))).findFirst();
+        var finalExecution = book.legs.stream().filter(SingleSymbolLadderExecution::finalExit).findFirst();
         if (finalExecution.isPresent()) {
             var trigger = finalExecution.get();
             if (!trigger.terminal && !trigger.executionComplete || book.isExecuting("E")) {
@@ -248,13 +245,21 @@ final class SingleSymbolLadderExecution {
         return true;
     }
 
+    static boolean finalExit(SingleSymbolProtectionLeg leg) {
+        return !SingleSymbolSystemExit.unexecutedClaim(leg) && ("E".equals(leg.role)
+                || ("T".equals(leg.role) || SingleSymbolExitOrders.stopRole(leg.role))
+                && (leg.market || leg.confirmedFill.signum() > 0 || leg.childOrderIds != null
+                || "effective".equals(leg.exchangeState) || "order_failed".equals(leg.exchangeState)));
+    }
+
     private void exit(SingleSymbolExitOrders book, BigDecimal size, BigDecimal reference, String reason,
                       int quantityComparison) {
         status(book.trade,"EXIT_EXECUTION_PENDING");
         if (book.isExecuting("E") || quantityComparison > 0) return;
         // A rejected market close can be caused by reserved maker quantities. Release only owned
         // working makers, keep the stop live, and reconcile final fills before resubmission.
-        if (book.legs.stream().anyMatch(l -> "E".equals(l.role) && "rejected".equals(l.exchangeState))) {
+        if (book.legs.stream().anyMatch(l -> "E".equals(l.role) && "rejected".equals(l.exchangeState)
+                && !SingleSymbolSystemExit.unexecutedClaim(l))) {
             for (var maker : book.legs) {
                 if (!maker.terminal && "post_only".equals(maker.orderType)) {
                     JsonNode working = book.working.get(maker.role);

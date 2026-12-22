@@ -13,7 +13,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.PageRequest;
@@ -34,7 +36,8 @@ public class AutoCloseReflectionService {
     private final UserLlmProfileService profiles;
     private final AiAnalysisService ai;
     private final boolean enabled;
-    private final ExecutorService workers = Executors.newFixedThreadPool(2, task -> {
+    private final ExecutorService workers = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(64), task -> {
         Thread thread = new Thread(task, "agent-close-reflection");
         thread.setDaemon(true);
         return thread;
@@ -52,7 +55,7 @@ public class AutoCloseReflectionService {
 
     record Agent(Long id, String owner, Long profileId, String name, String template) {
         static Agent from(TradingAgentEntity agent) {
-            return new Agent(agent.getId(), agent.getUserName(), agent.getLlmProfileId(), agent.getName(), agent.getTemplateCode());
+            return new Agent(agent.getId(), agent.getUserName(), null, null, null);
         }
     }
 
@@ -64,13 +67,17 @@ public class AutoCloseReflectionService {
             Long tradeId = trade.getId();
             workers.execute(() -> {
                 try {
-                    trades.findById(tradeId).ifPresent(row -> evaluate(owner, row, reason, mode));
+                    trades.findById(tradeId).filter(row -> mode != null && ("PAPER".equals(mode)
+                            ? row.getOrderId() != null && row.getOrderId().startsWith("PAPER-")
+                            : mode.equals(row.getExchangeMode())
+                            && (row.getOrderId() == null || !row.getOrderId().startsWith("PAPER-"))))
+                            .ifPresent(row -> evaluate(owner, row, null, mode));
                 } catch (RuntimeException ex) {
                     log.warn("Close reflection failed tradeId={} ({})", tradeId, ex.getClass().getSimpleName());
                 }
             });
         } catch (RuntimeException ex) {
-            log.warn("Could not enqueue close reflection", ex);
+            log.warn("Could not enqueue close reflection ({})", ex.getClass().getSimpleName());
         }
     }
 
@@ -83,12 +90,14 @@ public class AutoCloseReflectionService {
         if (!enabled || !"CLOSED".equals(trade.getStatus()) || trade.getClosedAt() == null || trade.getId() == null
                 || !Objects.equals(agent.id(), trade.getAgentId()) || !Objects.equals(agent.owner(), trade.getUserName())
                 || !("PAPER".equals(mode) || "DEMO".equals(mode) || "LIVE".equals(mode))) return Optional.empty();
-        var recent = trades.recentClosedForReflection(agent.id(), agent.owner(), trade.getSymbol(),
+        var recent = trades.recentClosedForReflection(agent.id(), agent.owner(), trade.getSymbol(), mode,
                 trade.getClosedAt(), trade.getId(), PageRequest.of(0, 10));
         Stats stats = Stats.from(recent);
         Duration held = trade.getOpenedAt() == null ? null : Duration.between(trade.getOpenedAt(), trade.getClosedAt());
         Lesson lesson = null;
-        try {
+        // The automatic path deliberately carries no model ID or account context.
+        // Never resolve an account default or backup for a background settlement.
+        if (agent.profileId() != null) try {
             var models = AgentLlmFailover.resolve(profiles, agent.owner(), agent.profileId(), agent.id());
             if (!models.isEmpty()) {
                 String context = memories.buildMemoryContext(agent.id(), agent.owner());

@@ -5,6 +5,8 @@ import { getAuthUser, subscribeAuthChange } from '../api/auth';
 import { quantFetch } from '../api/http';
 import { PageHeader, PageShell } from '../components/PageShell';
 import { PanelState } from '../components/PanelState';
+import { LabResults } from '../components/LabResults';
+import { isLabReport, type LabReport } from '../lib/quantLab';
 import { Alert } from '../components/ui/alert';
 import { Button } from '../components/ui/button';
 import { Field, Input } from '../components/ui/field';
@@ -226,16 +228,19 @@ function MarketObservation() {
 
 function LocalReport() {
   const [data, setData] = useState<{ name: string; report: Report }>();
+  const [lab, setLab] = useState<{ name: string; report: LabReport }>();
   const [reading, setReading] = useState(false);
   const [failed, setFailed] = useState(false);
   async function read(file: File) {
     setReading(true);
+    setLab(undefined);
     setData(undefined);
     setFailed(false);
     try {
       if (file.size > 8 * 1024 * 1024) throw new Error();
       const report: unknown = JSON.parse(await file.text());
-      if (!isReport(report)) throw new Error();
+      if (isLabReport(report)) { setLab({ name: file.name, report }); return; }
+      if (!isReport(report) || 'schema' in report && report.schema === 'quant-lab/v1') throw new Error();
       setData({ name: file.name, report });
     } catch {
       setFailed(true);
@@ -260,6 +265,7 @@ function LocalReport() {
         </label>
       </div>
       {failed && <Alert className="mt-3" severity="error">{t('请选择格式有效且不超过 8 MB 的回测报告 JSON。')}</Alert>}
+      {lab && <LabResults {...lab} />}
       {data && (
         <>
           <p className="mt-5 break-words text-sm font-medium">{data.name} · {t('文件标记')} · {data.report.status}</p>

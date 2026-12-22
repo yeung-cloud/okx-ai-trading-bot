@@ -113,6 +113,9 @@ public class PendingOrderEntity extends com.example.quant.common.ExchangeScoped 
     @Column(name = "user_confirmed")
     private boolean userConfirmed;
 
+    @Column(name = "confirmation_until")
+    private Instant confirmationUntil;
+
     @Column(name = "confirmed_at")
     private Instant confirmedAt;
 
@@ -146,6 +149,7 @@ public class PendingOrderEntity extends com.example.quant.common.ExchangeScoped 
         entity.id = order.id().toString();
         entity.userName = userName;
         entity.stateVersion = order.persistedVersion();
+        entity.confirmationUntil = order.confirmationUntil();
         entity.marketType = order.marketType().name();
         entity.instId = order.instId();
         entity.action = order.action().name();
@@ -230,6 +234,7 @@ public class PendingOrderEntity extends com.example.quant.common.ExchangeScoped 
         order.restoreExecutableRiskFacts(executableContractQuantity, executableStopLossAmount);
         order.restoreCanonicalPlanJson(canonicalPlanJson);
         order.persistedVersion(stateVersion);
+        order.confirmationUntil(confirmationUntil);
         return order;
     }
 

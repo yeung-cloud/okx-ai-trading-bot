@@ -40,15 +40,19 @@ public class MarketCandle1mService {
             return 0;
         }
         String normalizedSymbol = symbol.trim().toUpperCase();
-        Instant now = Instant.now();
         int saved = 0;
         for (MarketCandle1mEntity item : candles) {
-            if (item == null || item.getOpenTime() == null) continue;
+            if (item == null || !item.validOhlcv()
+                    || item.getSymbol() != null && !normalizedSymbol.equalsIgnoreCase(item.getSymbol().trim())) continue;
             MarketCandle1mEntity entity = repository.findBySymbolAndOpenTime(normalizedSymbol, item.getOpenTime())
                     .orElseGet(MarketCandle1mEntity::new);
-            if (entity.getCreatedAt() == null) {
-                entity.setCreatedAt(now);
-            }
+            // A late in-progress update cannot roll back a confirmed close. Equal OHLCV from another
+            // feed keeps its first verified receipt, a correction has to earn a new effective time.
+            if (entity.getCreatedAt() != null && entity.isConfirmed() && !item.isConfirmed()) continue;
+            if (entity.getValueAvailableAt() != null && sameValues(entity,item)) continue;
+            Instant now = Instant.now().plusNanos(999).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+            if (entity.getCreatedAt() == null) entity.setCreatedAt(now);
+            entity.setValueAvailableAt(now);
             entity.setSymbol(normalizedSymbol);
             entity.setOpenTime(item.getOpenTime());
             entity.setOpenPrice(item.getOpenPrice());
@@ -63,6 +67,17 @@ public class MarketCandle1mService {
             saved++;
         }
         return saved;
+    }
+
+    private static boolean sameValues(MarketCandle1mEntity a, MarketCandle1mEntity b) {
+        return a.isConfirmed() == b.isConfirmed() && equal(a.getOpenPrice(), b.getOpenPrice())
+                && equal(a.getHighPrice(), b.getHighPrice()) && equal(a.getLowPrice(), b.getLowPrice())
+                && equal(a.getClosePrice(), b.getClosePrice()) && equal(a.getVolume(), b.getVolume())
+                && (b.getQuoteVolume() == null || equal(a.getQuoteVolume(), b.getQuoteVolume()));
+    }
+
+    private static boolean equal(java.math.BigDecimal a, java.math.BigDecimal b) {
+        return a == null ? b == null : b != null && a.compareTo(b) == 0;
     }
 
     /**

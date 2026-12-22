@@ -62,7 +62,7 @@ const skipLabels: Record<string, string> = {
 const stageLabels: Record<string, string> = {
   AI_ANALYSIS: 'AI 看盘分析', SIZING: '仓位与风控核对', ORDER: '交易所下单执行',
   PROTECTION: '止盈止损保护单', REVERSAL_REVIEW: '持仓反转复审', FILTER: '筛选候选合约',
-  LLM_DECISION: 'AI 看盘分析', TOOL_CALL: '查询辅助数据', RISK_GATE: '仓位与风控核对',
+  RULE_DECISION: '程序方向判断', LLM_DECISION: 'AI 看盘分析', TOOL_CALL: '查询辅助数据', RISK_GATE: '仓位与风控核对',
   EXECUTION: '执行交易决策', SYMBOL_CHECK: '合约可交易性检查',
 };
 const stepLabels: Record<string, string> = {

@@ -48,6 +48,7 @@ class AdvisorClockTest {
         var row = new SingleSymbolTradeRecordEntity();
         row.setAgentId(1L);
         row.setUserName("fixture");
+        row.setOrderId("PAPER-" + java.util.UUID.randomUUID());
         row.setSymbol(SYMBOL);
         row.setDirection("LONG");
         row.setStatus("CLOSED");
@@ -142,6 +143,48 @@ class AdvisorClockTest {
         assertThat(memories.visibleForReview(1L, "fixture", T.plusSeconds(1))).hasSize(1);
         assertThat(scorer.evaluate(agent, SYMBOL, BigDecimal.TEN, null, "LONG", T.plusSeconds(1))
                 .longSide().regime()).isGreaterThan(scores.longSide().regime());
+    }
+
+    @Test void streakUsesOnlyTheRequestedOwnerAndVenueBeforePagination() {
+        var live = trade(T.minusSeconds(100), 1);
+        live.setExchangeMode("LIVE");
+        live.setOrderId("live");
+        trades.save(live);
+        var late = trade(T.minusSeconds(10), -8, T);
+        late.setExchangeMode("LIVE");
+        late.setOrderId("later");
+        trades.save(late);
+        var demo = trade(T.minusSeconds(30), -9);
+        demo.setExchangeMode("DEMO");
+        demo.setOrderId("demo");
+        trades.save(demo);
+        trades.save(trade(T.minusSeconds(6), -6));
+        trades.save(trade(T.minusSeconds(5), -5));
+        var page = org.springframework.data.domain.PageRequest.of(0, 2);
+        assertThat(trades.strategySettlements(1L, "fixture", "LIVE", null, null, T, page))
+                .extracting(SingleSymbolTradeRecordEntity::getOrderId).containsExactly("live");
+        assertThat(trades.strategySettlements(1L, "fixture", "DEMO", "LONG", null, T, page))
+                .extracting(SingleSymbolTradeRecordEntity::getOrderId).containsExactly("demo");
+        assertThat(trades.strategySettlements(1L, "fixture", "PAPER", null, null, T, page))
+                .extracting(SingleSymbolTradeRecordEntity::getRealizedPnlUsdt)
+                .containsExactly(BigDecimal.valueOf(-5), BigDecimal.valueOf(-6));
+        assertThat(trades.strategySettlements(1L, "other", "LIVE", null, null, T, page)).isEmpty();
+        // 启动净值按已结算账本汇总。历史展示仍含全部环境。
+        var historicalPaper = trade(T.minusSeconds(3), -2);
+        historicalPaper.setExchangeMode("LIVE");
+        trades.save(historicalPaper);
+        var unscoped = trade(T.minusSeconds(1), 888);
+        unscoped.setOrderId("unscoped");
+        trades.save(unscoped);
+        var open = trade(T.minusSeconds(4), 999);
+        open.setStatus("OPEN");
+        trades.save(open);
+        assertThat(trades.settledAgentNet("fixture", 1L, "PAPER")).isEqualByComparingTo("-13");
+        assertThat(trades.settledAgentNet("fixture", 1L, "DEMO")).isEqualByComparingTo("-9");
+        assertThat(trades.settledAgentNet("fixture", 1L, "LIVE")).isEqualByComparingTo("-7");
+        assertThat(trades.settledAgentNet("fixture", 2L, "PAPER")).isZero();
+        assertThat(trades.settledAgentNet("other", 1L, "LIVE")).isZero();
+        assertThat(trades.settledAgentNet("fixture", 1L, "UNKNOWN")).isZero();
     }
 
     @Test void recentStopMustAlreadyHaveClosed() {

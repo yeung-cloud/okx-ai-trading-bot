@@ -44,6 +44,84 @@ import org.junit.jupiter.api.Test;
 
 class ContractAnalysisServiceTest {
 
+    @Test void supplementaryScanCannotPublishManualOrdersOrUseAReportFromAnEarlierRound() {
+        var scanner = mock(OkxContractScanner.class);
+        var scheduled = sampleCandidate("BTC-USDT-SWAP", 70);
+        var extra = sampleCandidate("ETH-USDT-SWAP", 75);
+        var service = new ContractAnalysisService(scanner, null, null);
+        when(scanner.lastScanReport()).thenReturn(completedReport(1));
+        when(scanner.scan(any(ScanContext.class))).thenReturn(List.of(scheduled)).thenAnswer(invocation -> {
+            ScanContext context = invocation.getArgument(0);
+            assertThat(context.supplemental()).isTrue();
+            context.recordResult(new ContractScanResult(List.of(extra), completedReport(1)));
+            return List.of(extra);
+        }).thenReturn(List.of(extra));
+        service.refreshScan("scheduled");
+        var current = service.liveSnapshot();
+        assertThat(service.scanAfterClose("extra", Instant.now().plusSeconds(5)).candidates()).containsExactly(extra);
+        assertThat(service.scanAfterClose("missing", Instant.now().plusSeconds(5)).candidates()).isEmpty();
+        assertThat(service.scanAfterClose("expired", Instant.now().minusSeconds(1)).candidates()).isEmpty();
+        assertThat(service.liveSnapshot()).isSameAs(current);
+        assertThat(service.executionSnapshot().candidates()).containsExactly(scheduled);
+    }
+
+    @Test
+    void executableSnapshotDoesNotWaitForSlowHistoricalScores() throws Exception {
+        var scanner = mock(OkxContractScanner.class);
+        var recorder = mock(ContractCandidateScoreRecorder.class);
+        var candidate = sampleCandidate("ETH-USDT-SWAP", 71);
+        var candidates = new java.util.ArrayList<>(List.of(candidate));
+        when(scanner.scan(any(ScanContext.class))).thenReturn(candidates);
+        var base = completedReport(1);
+        var sequence = new java.util.concurrent.atomic.AtomicInteger();
+        when(scanner.lastScanReport()).thenAnswer(invocation -> new ScanRunReport("scan-" + sequence.incrementAndGet(),
+                base.status(), base.startedAt(), base.finishedAt(), 10, "completed",10, 10, 30,1,1, 0, 0, null));
+        when(scanner.lastV2ScoreResults()).thenReturn(Map.of());
+        var service = new ContractAnalysisService(scanner, null, recorder);
+        service.refreshScan("warmup");
+        var delays = new int[]{100, 500, 1000};
+        var stored = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var complete = new CountDownLatch(delays.length);
+        org.mockito.Mockito.doAnswer(call -> {
+            ScanRunReport report = call.getArgument(0);
+            List<ContractCandidate> rows = call.getArgument(1);
+            Thread.sleep(delays[stored.size()]);
+            stored.add(report.scanId() + "/" + rows.get(0).instId());
+            complete.countDown();
+            return null;
+        }).when(recorder).recordScanOutcome(any(), anyList(), any(), any(), eq(false), anyMap());
+        var ds = new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                "jdbc:h2:mem:" + java.util.UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.ClassPathResource("db/migration/V97__scan_research_delivery.sql")).execute(ds);
+        try (var archive = new com.example.quant.observability.ScanResearchWriter(
+                new org.springframework.jdbc.core.JdbcTemplate(ds),
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds),
+                new com.example.quant.config.TradingProperties(com.example.quant.config.TradingMode.DEMO, true, 60, false),
+                new com.example.quant.latency.ExecutionPulse())) {
+            service.configureScanArchive(archive);
+            verifyDeferredScores(service, delays, candidate, candidates, complete, stored);
+        }
+    }
+
+    private static void verifyDeferredScores(ContractAnalysisService service, int[] delays, ContractCandidate candidate,
+                                             List<ContractCandidate> candidates, CountDownLatch complete,
+                                             List<String> stored) throws InterruptedException {
+        var elapsed = new java.util.ArrayList<Long>();
+        for (int i = 0; i < delays.length; i++) {
+            long start = System.nanoTime();
+            var result = service.refreshScan("publish-" + i);
+            elapsed.add(System.nanoTime() - start);
+            assertThat(service.executionSnapshot().candidates()).containsExactly(candidate);
+            assertThat(result.candidates()).containsExactly(candidate);
+        }
+        System.out.println("SIM_SCORING_ARCHIVE injected_ms=[100,500,1000] publish_ns=" + elapsed);
+        candidates.clear();
+        assertThat(complete.await(5,TimeUnit.SECONDS)).isTrue();
+        assertThat(stored).containsExactly("scan-2/ETH-USDT-SWAP", "scan-3/ETH-USDT-SWAP", "scan-4/ETH-USDT-SWAP");
+        assertThat(elapsed.get(2)).isLessThan(TimeUnit.MILLISECONDS.toNanos(500));
+    }
+
     @Test
     void readsCachedValueWithoutBlockingWhileRefreshIsInProgress() throws Exception {
         OkxContractScanner scanner = mock(OkxContractScanner.class);
@@ -144,6 +222,7 @@ class ContractAnalysisServiceTest {
         assertThat(partialResult.candidates()).isEmpty();
         assertThat(partialResult.status()).isEqualTo(ScanRunStatus.PARTIAL_TIMEOUT);
         assertThat(service.candidates()).extracting(ContractCandidate::instId).containsExactly("BTC-USDT-SWAP");
+        assertThat(service.executionSnapshot().candidates()).isEmpty();
         var ordered = inOrder(recorder);
         ordered.verify(recorder).recordScanOutcome(
                 eq(completedReport), eq(List.of(existing)), any(), any(), eq(true), anyMap());
@@ -165,9 +244,12 @@ class ContractAnalysisServiceTest {
         ContractAnalysisService service = new ContractAnalysisService(scanner, null, null);
 
         service.refreshScan("non-empty");
+        assertThat(service.executionSnapshot().candidates()).containsExactly(existing);
+        assertThat(service.executionSnapshot().v2Scores()).containsKey(existing.instId());
         ContractScanResult emptyResult = service.refreshScan("empty");
 
         assertThat(emptyResult.candidates()).isEmpty();
+        assertThat(service.executionSnapshot().candidates()).isEmpty();
         assertThat(service.candidates()).extracting(ContractCandidate::instId)
                 .containsExactly("BTC-USDT-SWAP");
         assertThat(service.cachedV2Scores()).containsKey("BTC-USDT-SWAP");

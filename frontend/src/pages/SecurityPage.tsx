@@ -73,7 +73,7 @@ export function SecurityPage() {
         body: JSON.stringify({ oldPassword: passwordForm.oldPassword, newPassword: passwordForm.newPassword }),
       });
       notify(t('密码已修改，请重新登录'), { type: 'success' });
-      await logout({}, '/login', false);
+      await logout({ explicit: true }, '/login', false);
     } catch (error) {
       notify(error instanceof Error ? t(error.message) : t('修改密码失败'), { type: 'error' });
     } finally {

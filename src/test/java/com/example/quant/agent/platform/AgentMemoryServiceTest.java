@@ -164,6 +164,7 @@ class AgentMemoryServiceTest {
         row.setDirection("LONG");
         row.setMarginUsdt(BigDecimal.TEN);
         row.setContractSize(BigDecimal.ONE);
+        row.setExchangeMode("DEMO");
         row.setReferenceEntryPrice(new BigDecimal("100"));
         row.setEntryPrice(new BigDecimal("101"));
         row.setOpenedAt(Instant.parse("2026-10-01T10:00:00Z"));

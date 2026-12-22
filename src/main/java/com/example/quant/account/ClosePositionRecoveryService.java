@@ -24,6 +24,7 @@ import com.example.quant.order.OrderStatus;
 import com.example.quant.order.PendingOrder;
 import com.example.quant.order.PendingOrderService;
 import com.example.quant.risk.DailyRiskService;
+import com.example.quant.agent.journal.DecisionJournal;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
@@ -42,6 +43,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class ClosePositionRecoveryService {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ClosePositionRecoveryService.class);
     private static final List<String> UNRESOLVED = List.of("CLOSE_SUBMITTING", "CLOSE_SUBMIT_UNKNOWN", "CLOSE_SUBMITTED");
+    @Autowired private DecisionJournal journal;
     private static final int PROTECTION_CANCEL_MAX_ATTEMPTS = 3;
     private static final List<String> ACTIVE_PROTECTION_STATUSES = List.of(
             "SUBMITTED", "PROTECTION_SUBMITTED", "OPEN", "ACTIVE"
@@ -403,9 +405,7 @@ public class ClosePositionRecoveryService {
                 order.markClosedReconciling("POSITION_GONE_PNL_INCOMPLETE");
             }
             if (ledgerComplete && order.budgetReservationId() != null) {
-                budgetService.release(order.budgetReservationId(), "POSITION_GONE");
-                recordEvent(record, TradeEventType.BUDGET_RELEASED, "USED", "RELEASED",
-                        "POSITION_GONE", "持仓消失后释放自动交易预算");
+                releaseClosedBudget(order, record, "POSITION_GONE", "持仓消失后释放自动交易预算");
             }
             invalidateProtectionOrders(record, now);
             if (ledgerComplete) {
@@ -605,12 +605,19 @@ public class ClosePositionRecoveryService {
             PendingOrder order = pendingOrderService.get(UUID.fromString(record.getPendingOrderId()));
             order.markClosed("CLOSE_SYNC_CONFIRMED");
             if (order.budgetReservationId() != null) {
-                budgetService.release(order.budgetReservationId(), "POSITION_CLOSED");
-                recordEvent(record, TradeEventType.BUDGET_RELEASED, "USED", "RELEASED",
-                        "POSITION_CLOSED", "平仓确认后释放自动交易预算");
+                releaseClosedBudget(order, record, "POSITION_CLOSED", "平仓确认后释放自动交易预算");
             }
         } catch (IllegalArgumentException ignored) {
             // A close record can exist for manual positions that do not have a local auto-trade pending order.
+        }
+    }
+
+    private void releaseClosedBudget(PendingOrder order, ClosePositionRecordEntity record, String reason, String message) {
+        if (budgetService.releaseForOrder(order.budgetReservationId(), order.id(), reason)) {
+            recordEvent(record, TradeEventType.BUDGET_RELEASED, "USED", "RELEASED", reason, message);
+        } else {
+            recordEvent(record, TradeEventType.RECOVERY_FAILED, order.status().name(), order.status().name(),
+                    "BUDGET_RELEASE_UNCONFIRMED", "平仓已确认，预算释放待核账");
         }
     }
 
@@ -741,12 +748,15 @@ public class ClosePositionRecoveryService {
             return;
         }
         BigDecimal netPnl = record.getRealizedPnl().add(record.getFee());
+        BigDecimal totalFee = record.getFee().negate();
+        Instant executedAt = null;
         if (fillLedgerService != null) {
             var fills = fillLedgerService.fillsForPendingOrder(record.getUserName(), record.getPendingOrderId());
             if (!fills.isEmpty()) {
                 BigDecimal bought = BigDecimal.ZERO;
                 BigDecimal sold = BigDecimal.ZERO;
                 BigDecimal allFillsNet = BigDecimal.ZERO;
+                totalFee = BigDecimal.ZERO;
                 for (TradeFillEntity fill : fills) {
                     if (fill.getFee() == null || fill.getFillPnl() == null || fill.getFillSize() == null
                             || !"USDT".equalsIgnoreCase(fill.getFeeCurrency())) return;
@@ -754,9 +764,12 @@ public class ClosePositionRecoveryService {
                     else if ("sell".equalsIgnoreCase(fill.getSide())) sold = sold.add(fill.getFillSize());
                     else return;
                     allFillsNet = allFillsNet.add(fill.getFillPnl()).add(fill.getFee());
+                    totalFee = totalFee.subtract(fill.getFee());
                 }
                 if (bought.signum() <= 0 || bought.compareTo(sold) != 0) return;
                 netPnl = allFillsNet;
+                if (fills.stream().allMatch(fill -> fill.getExecutionTime() != null))
+                    executedAt = fills.stream().map(TradeFillEntity::getExecutionTime).max(Instant::compareTo).orElse(null);
                 if (record.getFundingFee() == null && closedPositionFunding != null) {
                     if (record.getNextAttemptAt() != null && now.isBefore(record.getNextAttemptAt())) return;
                     try {
@@ -798,6 +811,13 @@ public class ClosePositionRecoveryService {
             dailyRiskService.recordReconciledOutcome(record.getUserName(), record.getPendingOrderId(), netPnl, outcomeTime);
         } else if (record.getFundingFee() != null) {
             dailyRiskService.correctRecordedNet(record.getUserName(), record.getPendingOrderId(), netPnl);
+        }
+        if (journal != null && record.getFundingFee() != null) {
+            var settlement = new DecisionJournal.Settlement(record.getUserName(), exchangeMode(), record.getPendingOrderId(),
+                    record.getInstId(), executedAt, netPnl, record.getAvgPx(), totalFee, record.getFundingFee());
+            record.queueExitReceipt(exchangeMode(), journal.encode(settlement));
+            closePositionRecordRepository.save(record);
+            journal.settle(settlement);
         }
     }
 

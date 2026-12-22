@@ -118,6 +118,13 @@ public class StrategyDecisionService {
         return row;
     }
 
+    /** Same account, terminal and confirmed decision bar always share the wire id, also across processes. */
+    public static String multiAgentClientId(String owner, String venue, String instId, Instant candle, Instant observed) {
+        if (candle == null && observed == null) throw new IllegalArgumentException("MISSING_CANDIDATE_TIME");
+        return clientOrderId(owner, "MULTI_SYMBOL_" + venue, instId, candle == null ? "event" : "5m",
+                candle == null ? observed : candle);
+    }
+
     private static String clientOrderId(String owner, String strategyId, String instId,
                                         String timeframe, Instant candleTimestamp) {
         try {

@@ -1,14 +1,28 @@
 package com.example.quant.agent.platform;
 
+import com.example.quant.auth.AuthUserContext;
 import com.example.quant.crypto.OkxRestClient;
+import com.example.quant.latency.ExecutionSpan;
+import com.example.quant.latency.ParallelApiWindow;
 import com.example.quant.okxtrade.OkxInstrumentRules;
 import com.example.quant.okxtrade.OkxPositionMode;
+import com.example.quant.pit.PointInTimeClock;
+import com.example.quant.realtime.state.InMemoryMarketStateStore;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import static com.example.quant.agent.platform.SingleSymbolLiveEntry.EntryRiskException;
@@ -53,9 +67,21 @@ final class SingleSymbolEntryRisk {
 
     static BigDecimal exchangeEquity(TradingAgentEntity agent, SingleSymbolTradeRecordRepository trades,
                                      com.example.quant.config.TradingMode mode) {
+        return ledgerEquity(agent, trades, FixedSymbolExchangeScope.capture(mode));
+    }
+
+    static BigDecimal venueEquity(TradingAgentEntity agent, SingleSymbolTradeRecordRepository trades,
+                                  com.example.quant.config.TradingMode mode) {
+        return agent.getRunMode() == TradingAgentRunMode.PAPER
+                ? ledgerEquity(agent, trades, "PAPER") : exchangeEquity(agent, trades, mode);
+    }
+
+    private static BigDecimal ledgerEquity(TradingAgentEntity agent, SingleSymbolTradeRecordRepository trades,
+                                            String venue) {
+        if (trades == null) throw new IllegalStateException("ENTRY_LEDGER_UNKNOWN: 无法确认当前交易环境的结算账本");
         BigDecimal base = agent.getAllocatedBudgetUsdt();
         if (base == null) return BigDecimal.ZERO;
-        var pnl = trades.settledAgentNet(agent.getUserName(), agent.getId(), FixedSymbolExchangeScope.capture(mode));
+        var pnl = trades.settledAgentNet(agent.getUserName(), agent.getId(), venue);
         return base.add(pnl == null ? BigDecimal.ZERO : pnl);
     }
 
@@ -167,6 +193,66 @@ final class SingleSymbolEntryRisk {
         return value.divide(tick, 0, roundUp ? RoundingMode.CEILING : RoundingMode.FLOOR).multiply(tick);
     }
 
+    static final class SignalChanged extends EntryRiskException {
+        SignalChanged(String message) { super(message); }
+    }
+
+    /** 新仓的方向信号有独立时效。重取可成交价格不能延长旧方向的寿命。 */
+    record SignalWindow(Instant evaluatedAt, Instant priceAt, Instant bookAt, Instant minuteCloseAt,
+                        int ttlSeconds, BigDecimal maxDeviationPct, PointInTimeClock clock, BooleanSupplier eventCurrent) {
+        SignalWindow(Instant evaluatedAt, Instant priceAt, Instant bookAt, Instant minuteCloseAt,
+                     int ttlSeconds, BigDecimal maxDeviationPct, PointInTimeClock clock) {
+            this(evaluatedAt, priceAt, bookAt, minuteCloseAt, ttlSeconds, maxDeviationPct, clock, () -> true);
+        }
+
+        boolean fresh(Instant now) {
+            return InMemoryMarketStateStore.freshPrice(priceAt, now)
+                    && !evaluatedAt.isAfter(now) && !now.isAfter(evaluatedAt.plusSeconds(Math.max(1, ttlSeconds)))
+                    && (bookAt == null || freshBook(bookAt, now))
+                    && (minuteCloseAt == null || freshMinute(minuteCloseAt, now))
+                    && currentEventAvailable();
+        }
+
+        private boolean currentEventAvailable() {
+            try {
+                return eventCurrent != null && eventCurrent.getAsBoolean();
+            } catch (RuntimeException unavailable) {
+                // Keep a failed observation on the stale-signal path, even just after an intent commit.
+                return false;
+            }
+        }
+
+        static boolean freshBook(Instant at, Instant now) {
+            return at != null && !at.isAfter(now) && !at.isBefore(now.minusMillis(BOOK_MAX_AGE_MS));
+        }
+
+        static boolean freshMinute(Instant at, Instant now) {
+            return at != null && !at.isAfter(now) && at.isAfter(now.minusSeconds(60));
+        }
+
+        // Only elapsed TTL is irreversible. Keep event, price and depth checks at their original boundaries.
+        void requireUnexpired() { remainingNanos(); }
+
+        long remainingNanos() {
+            Instant expires = evaluatedAt.plusSeconds(Math.max(1, ttlSeconds));
+            Instant now = clock.now();
+            if (now.isAfter(expires)) {
+                throw new SignalChanged("ENTRY_SIGNAL_STALE: 方向信号已过期，停止后续查询并等待重新评估");
+            }
+            return java.time.Duration.between(now,expires).toNanos();
+        }
+
+        void requireCurrent(BigDecimal reference, BigDecimal executable) {
+            if (!fresh(clock.now())) throw new SignalChanged("ENTRY_SIGNAL_STALE: 方向信号或原行情过期，等待重新评估");
+            if (maxDeviationPct != null && (reference == null || reference.signum() <= 0 || executable == null
+                    || executable.subtract(reference).abs().compareTo(reference.multiply(maxDeviationPct).movePointLeft(2)) > 0)) {
+                throw new SignalChanged("ENTRY_SIGNAL_DRIFT: 交易所报价偏离原方向信号，等待重新评估");
+            }
+        }
+    }
+
+    private static final long BOOK_MAX_AGE_MS = 10_000;
+
     record Book(BigDecimal entry, BigDecimal contracts, long timestamp, BigDecimal makerPrice) {
         Book(BigDecimal entry, BigDecimal contracts, long timestamp) {
             this(entry, contracts, timestamp, entry);
@@ -222,7 +308,7 @@ final class SingleSymbolEntryRisk {
 
     static void requireFreshTimestamp(long timestamp, String reason) {
         long now = System.currentTimeMillis();
-        if (timestamp < now - 10_000 || timestamp > now + 2_000) {
+        if (timestamp < now - BOOK_MAX_AGE_MS || timestamp > now + 2_000) {
             throw new EntryRiskException(reason + ": 价格时间戳缺失或已过期");
         }
     }
@@ -246,32 +332,186 @@ final class SingleSymbolEntryRisk {
         return mark;
     }
 
-    static void requireFlat(OkxRestClient rest, String symbol, OkxPositionMode mode) {
-        String id = OkxRestClient.encode(symbol);
-        // Conditional/oco are the only types which OKX allows together in a single request.
-        for (String types : List.of("conditional,oco", "trigger", "move_order_stop", "chase", "iceberg", "twap", "smart_iceberg")) {
-            requireNoOpeningAlgos(rest, symbol, mode, types);
+    // Conditional/oco are the only types which OKX allows together in a single request.
+    private static final List<String> ALGO_GROUPS = List.of(
+            "conditional,oco", "trigger", "move_order_stop", "chase", "iceberg", "twap", "smart_iceberg");
+    private static final int ALGO_BATCH = 3;
+    // At most two auxiliary reads across the process. Saturation falls back to the submitting thread.
+    private static final Executor ALGO_READS = new ThreadPoolExecutor(0, ALGO_BATCH - 1, 30, TimeUnit.SECONDS,
+            new SynchronousQueue<>(), task -> {
+                var thread = new Thread(null, task, "quant-entry-algo-read", 0, false);
+                thread.setDaemon(true);
+                return thread;
+            }, new ThreadPoolExecutor.CallerRunsPolicy());
+
+    static <A> A preflight(SignalWindow window, Supplier<A> read) {
+        return window == null ? read.get() : com.example.quant.crypto.OkxEntryRead.within(window::remainingNanos,read);
+    }
+
+    record Reads<A, B>(A first, B second) {}
+
+    // Read-only and joined before leaving the account lock. Never transfer a trading authorization.
+    static <A, B> Reads<A, B> readPair(String phase, SignalWindow window, Supplier<A> first, Supplier<B> second) {
+        long started = System.nanoTime();
+        try (var calls = new ParallelApiWindow()) {
+            if (window != null) window.requireUnexpired();
+            if (!AuthUserContext.requiresBoundOkxAccount()) {
+                A left = preflight(window,first);
+                return new Reads<>(left,preflight(window,second));
+            }
+            String owner = AuthUserContext.currentUsername().orElseThrow();
+            var right = CompletableFuture.supplyAsync(() -> calls.capture(
+                    () -> AuthUserContext.withBoundOkxAccount(owner, () -> preflight(window,second))), ALGO_READS);
+            // Even a caller-runs fallback or a failed first read must join the whole pair.
+            var left = CompletableFuture.supplyAsync(() -> calls.capture(() -> preflight(window,first)), Runnable::run);
+            try {
+                CompletableFuture.allOf(left, right).join();
+                return new Reads<>(left.join(), right.join());
+            } catch (CompletionException failure) {
+                if (failure.getCause() instanceof RuntimeException ex) throw ex;
+                if (failure.getCause() instanceof Error error) throw error;
+                throw failure;
+            }
+        } finally {
+            ExecutionSpan.stage(phase, System.nanoTime() - started);
         }
+    }
+
+    /** Fetch public evidence only after the complete flatness check. The requested tier table
+     * depends on the instrument family, not on the still unknown order size. Select a tier only
+     * after applying the actual price, cash, depth, lot and loss caps. Keep the book and sizing
+     * errors ahead of any deferred tier/mark rejection, as on the sequential path. */
+    record Quote(Book book, java.util.function.Function<BigDecimal, Reads<Tier, Mark>> prices) {}
+
+    private record Observation<T>(T value, RuntimeException failure) {
+        T require() {
+            if (failure != null) throw failure;
+            return value;
+        }
+    }
+
+    private static <T> CompletableFuture<Observation<T>> observe(ParallelApiWindow calls, String owner,
+                                                               SignalWindow window, Supplier<T> task) {
+        return CompletableFuture.supplyAsync(() -> calls.capture(() -> {
+            try {
+                return new Observation<>(AuthUserContext.withBoundOkxAccount(owner, () -> preflight(window,task)), null);
+            } catch (RuntimeException failure) {
+                return new Observation<>(null, failure);
+            }
+        }), ALGO_READS);
+    }
+
+    static Quote quote(OkxRestClient rest, String symbol, boolean longSide, BigDecimal slippagePct, SignalWindow window) {
+        Supplier<Book> depth = () -> book(rest, symbol, longSide, slippagePct);
+        if (!AuthUserContext.requiresBoundOkxAccount()) {
+            return new Quote(preflight(window, depth), qty -> readPair("risk_prices", window,
+                    () -> tier(rest,symbol,qty), () -> mark(rest,symbol)));
+        }
+        if (window != null) window.requireUnexpired();
+        String owner = AuthUserContext.currentUsername().orElseThrow();
+        long started = System.nanoTime();
+        try (var calls = new ParallelApiWindow()) {
+            var rows = observe(calls,owner,window,() -> tierRows(rest,symbol));
+            var price = observe(calls,owner,window,() -> mark(rest,symbol));
+            Book book;
+            try {
+                book = calls.capture(() -> preflight(window,depth));
+            } finally {
+                // Never release the account lease while a worker is still reading, even on failure.
+                CompletableFuture.allOf(rows,price).join();
+            }
+            var tiers = rows.join();
+            var mark = price.join();
+            if (window != null) window.requireUnexpired();
+            book.requireFresh();
+            return new Quote(book, qty -> new Reads<>(selectTier(symbol,qty,tiers.require()), mark.require()));
+        } finally {
+            ExecutionSpan.stage("risk_quote", System.nanoTime() - started);
+        }
+    }
+
+    static void requireFlat(OkxRestClient rest, String symbol, OkxPositionMode mode) {
+        requireFlat(rest, symbol, mode, null);
+    }
+
+    static void requireFlat(OkxRestClient rest, String symbol, OkxPositionMode mode, SignalWindow window) {
+        String id = OkxRestClient.encode(symbol);
+        long began = System.nanoTime();
+        try { requireAllAlgoGroups(rest, symbol, mode, window); }
+        finally { ExecutionSpan.stage("risk_algo_wall", System.nanoTime() - began); }
         // A formerly pending trigger may have turned into an ordinary order/position during those reads.
-        JsonNode positions = read("ENTRY_POSITION_UNKNOWN", () -> rest.privateGet("/api/v5/account/positions?instId=" + id));
+        if (window != null) window.requireUnexpired();
+        JsonNode positions = read("ENTRY_POSITION_UNKNOWN", () -> preflight(window,
+                () -> rest.privateGet("/api/v5/account/positions?instId=" + id)));
         for (JsonNode row : positions) {
             if (!symbol.equals(row.path("instId").asText()) || number(row, "pos", "ENTRY_POSITION_UNKNOWN").signum() != 0) {
                 throw new EntryRiskException("ENTRY_EXISTING_POSITION: 当前合约已有持仓或结果不匹配，无法估算独立新仓强平价");
             }
         }
-        JsonNode open = read("ENTRY_ORDERS_UNKNOWN", () -> rest.privateGet("/api/v5/trade/orders-pending?instId=" + id));
+        if (window != null) window.requireUnexpired();
+        JsonNode open = read("ENTRY_ORDERS_UNKNOWN", () -> preflight(window,
+                () -> rest.privateGet("/api/v5/trade/orders-pending?instId=" + id)));
         if (!open.isEmpty()) throw new EntryRiskException("ENTRY_OPEN_ORDERS: 合约尚有未完成委托，新增仓位风险不确定");
     }
 
-    private static void requireNoOpeningAlgos(OkxRestClient rest, String symbol, OkxPositionMode mode, String types) {
+    private static void requireAllAlgoGroups(OkxRestClient rest, String symbol, OkxPositionMode mode, SignalWindow window) {
+        String owner = AuthUserContext.requiresBoundOkxAccount()
+                ? AuthUserContext.currentUsername().orElseThrow() : null;
+        for (int start = 0; start < ALGO_GROUPS.size(); start += ALGO_BATCH) {
+            if (window != null) window.requireUnexpired();
+            int end = Math.min(start + ALGO_BATCH, ALGO_GROUPS.size());
+            List<String> batch = ALGO_GROUPS.subList(start, end);
+            long began = System.nanoTime();
+            try {
+                if (owner == null) {
+                    for (String types : batch) requireNoOpeningAlgos(rest, symbol, mode, types, window);
+                } else {
+                    checkBatch(rest, symbol, mode, owner, batch, window);
+                }
+            } finally {
+                ExecutionSpan.stage("risk_algo_" + (start / ALGO_BATCH + 1), System.nanoTime() - began);
+            }
+            if (Thread.currentThread().isInterrupted())
+                throw new EntryRiskException("ENTRY_ALGO_UNKNOWN: 条件委托查询中断");
+        }
+    }
+
+    private static void checkBatch(OkxRestClient rest, String symbol, OkxPositionMode mode,
+                                   String owner, List<String> typesInBatch, SignalWindow window) {
+        var reads = new ArrayList<CompletableFuture<Void>>(ALGO_BATCH);
+        try (var calls = new ParallelApiWindow()) {
+            try {
+                for (String types : typesInBatch) {
+                    reads.add(CompletableFuture.runAsync(calls.wrap(() ->
+                            AuthUserContext.withBoundOkxAccount(owner, () -> {
+                                requireNoOpeningAlgos(rest, symbol, mode, types, window);
+                                return null;
+                            })), ALGO_READS));
+                }
+            } finally {
+                // All in-flight pages must finish inside the account lock, including on rejection.
+                try {
+                    CompletableFuture.allOf(reads.toArray(CompletableFuture<?>[]::new)).join();
+                } catch (CompletionException failed) {
+                    if (failed.getCause() instanceof EntryRiskException risk) throw risk;
+                    if (failed.getCause() instanceof Error error) throw error;
+                    throw new EntryRiskException("ENTRY_ALGO_UNKNOWN: 条件委托查询失败", failed.getCause());
+                }
+            }
+        }
+    }
+
+    private static void requireNoOpeningAlgos(OkxRestClient rest, String symbol, OkxPositionMode mode, String types,
+                                              SignalWindow window) {
         String path = "/api/v5/trade/orders-algo-pending?instType=SWAP&instId=" + OkxRestClient.encode(symbol)
                 + "&ordType=" + OkxRestClient.encode(types) + "&limit=100";
         Set<String> expectedTypes = Set.of(types.split(","));
         Set<String> cursors = new HashSet<>();
         String after = "";
         for (int page = 0; page < 10; page++) {
+            if (window != null) window.requireUnexpired();
             String request = after.isEmpty() ? path : path + "&after=" + OkxRestClient.encode(after);
-            JsonNode rows = read("ENTRY_ALGO_UNKNOWN", () -> rest.privateGet(request));
+            JsonNode rows = read("ENTRY_ALGO_UNKNOWN", () -> preflight(window, () -> rest.privateGet(request)));
             for (JsonNode row : rows) {
                 String type = row.path("ordType").asText("");
                 String side = row.path("side").asText("");
@@ -293,10 +533,18 @@ final class SingleSymbolEntryRisk {
 
     record Tier(BigDecimal mmr, BigDecimal maxLeverage) {}
 
-    static Tier tier(OkxRestClient rest, String symbol, BigDecimal quantity) {
+    private static JsonNode tierRows(OkxRestClient rest, String symbol) {
         String family = symbol.substring(0, symbol.length() - "-SWAP".length());
-        JsonNode rows = read("ENTRY_TIER_UNKNOWN", () -> rest.publicGet(
+        return read("ENTRY_TIER_UNKNOWN", () -> rest.publicGet(
                 "/api/v5/public/position-tiers?instType=SWAP&tdMode=isolated&instFamily=" + OkxRestClient.encode(family)));
+    }
+
+    static Tier tier(OkxRestClient rest, String symbol, BigDecimal quantity) {
+        return selectTier(symbol,quantity,tierRows(rest,symbol));
+    }
+
+    private static Tier selectTier(String symbol, BigDecimal quantity, JsonNode rows) {
+        String family = symbol.substring(0, symbol.length() - "-SWAP".length());
         Tier chosen = null;
         for (JsonNode row : rows) {
             if (!family.equals(row.path("instFamily").asText())) continue;
@@ -355,6 +603,8 @@ final class SingleSymbolEntryRisk {
         JsonNode root;
         try {
             root = request.get();
+        } catch (SignalChanged stale) {
+            throw stale;
         } catch (RuntimeException ex) {
             throw new EntryRiskException(reason + ": 读取交易所风控数据失败", ex);
         }

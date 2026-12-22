@@ -106,8 +106,7 @@ class TradingAgentPlatformTest {
                 agentRepository,
                 runRepository,
                 agentService,
-                llmProfileService,
-                aiAnalysisService,
+                new com.example.quant.config.AgentProperties(),
                 okxCredentialStore,
                 mock(ContractAnalysisService.class),
                 mock(TradePlanService.class),
@@ -122,6 +121,9 @@ class TradingAgentPlatformTest {
         var entity = agents.get(0);
         entity.setRunMode(TradingAgentRunMode.PAPER);
         entity.setActiveSymbol(null);
+        var venue = mock(SingleSymbolTradeRecordRepository.class);
+        when(venue.settledAgentNet("alice", fixed.id(), "PAPER")).thenReturn(BigDecimal.ZERO);
+        agentService.configurePositionRepositories(venue, mock(SingleSymbolProtectionLegRepository.class));
         when(agentRepository.findByUserNameAndActiveSymbol("alice", "ETH-USDT-SWAP"))
                 .thenReturn(Optional.of(new TradingAgentEntity()), Optional.empty());
         assertThatThrownBy(() -> agentService.startForUser("alice", fixed.id())).hasMessageContaining("已绑定其他");
@@ -138,7 +140,7 @@ class TradingAgentPlatformTest {
     }
 
     @Test
-    void enforcesPlatformHardRiskCapsAndByokRequirementBeforeStart() {
+    void enforcesPlatformHardRiskCapsWithoutRequiringResearchModels() {
         TradingAgentView created = agentService.saveForUser("alice", new SaveTradingAgentRequest(
                 null, "HighRiskAttempt", "CUSTOM", "PAPER", null,
                 new BigDecimal("200"), 10, 150, 60, 60,
@@ -150,19 +152,65 @@ class TradingAgentPlatformTest {
         assertThat(created.maxOpenPositions()).isEqualTo(TradingAgentService.PLATFORM_HARD_MAX_POSITIONS);
         assertThat(created.maxDailyLossPct()).isEqualByComparingTo(TradingAgentService.PLATFORM_HARD_MAX_DAILY_LOSS_PCT);
 
-        when(llmProfileService.resolveRuntimeConfig("alice", null)).thenReturn(Optional.empty());
-        assertThatThrownBy(() -> agentService.startForUser("alice", created.id()))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("大模型 API");
-
-        when(llmProfileService.resolveRuntimeConfig("alice", null))
-                .thenReturn(Optional.of(new LlmRuntimeConfig("https://api.deepseek.com/v1", "sk-123", "deepseek-chat")));
         TradingAgentView started = agentService.startForUser("alice", created.id());
         assertThat(started.status()).isEqualTo("RUNNING");
+        org.mockito.Mockito.verifyNoInteractions(llmProfileService, aiAnalysisService);
+        assertThatThrownBy(() -> agentService.saveForUser("alice", new SaveTradingAgentRequest(
+                null, "OtherProfile", "CUSTOM", "PAPER", 9L, new BigDecimal("200"), 1, 5, 60, 60,
+                new BigDecimal("3.0"), "BOTH", "", "", "")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("大模型 API");
+        assertThat(agents).hasSize(1);
 
         assertThatThrownBy(() -> agentService.pauseForUser("bob", created.id()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("不存在");
+    }
+
+    @Test
+    void staleResearchSettingsCannotBlockEditingOrStartingButOkxOwnershipRemainsMandatory() {
+        var created = agentService.saveForUser("alice", new SaveTradingAgentRequest(
+                null, "Existing", "CUSTOM", "AUTO", null, new BigDecimal("200"), 1, 5, 60, 60,
+                new BigDecimal("3.0"), "BOTH", "", "", ""));
+        var entity = agents.get(0);
+        entity.setEntryDirection(AgentEntryDirection.REVERSE);
+        entity.setLlmProfileId(19L);
+        var edited = agentService.saveForUser("alice", new SaveTradingAgentRequest(
+                created.id(), "Edited", "CUSTOM", "AUTO", 19L, new BigDecimal("150"), 1, 5, 60, 60,
+                new BigDecimal("2.0"), "SHORT_ONLY", "", "", ""));
+        assertThat(edited.entryDirection()).isEqualTo(AgentEntryDirection.REVERSE);
+        assertThat(edited.llmProfileId()).isEqualTo(19L);
+        assertThatThrownBy(() -> agentService.startForUser("alice", created.id()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("OKX");
+        assertThatThrownBy(() -> agentService.startForUser("bob", created.id()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("不存在");
+        when(okxCredentialStore.findActive("alice")).thenReturn(Optional.of(new StoredOkxCredential("k", "s", "p", "mask")));
+        assertThat(agentService.startForUser("alice", created.id()).status()).isEqualTo("RUNNING");
+        org.mockito.Mockito.verifyNoInteractions(llmProfileService, aiAnalysisService);
+    }
+
+    @Test
+    void programRanksValidSymbolsWithoutProfileAndEnforcesDirectionAndExclusion() {
+        var agent = agentService.saveForUser("alice", new SaveTradingAgentRequest(
+                null, "Rule", "TREND_BALANCED", "PAPER", null,
+                new BigDecimal("100"), 2, 5, 60, 60,
+                new BigDecimal("3.0"), "LONG_ONLY", "", "", ""
+        ));
+        var entity = agents.stream().filter(a -> a.getId().equals(agent.id())).findFirst().orElseThrow();
+        org.mockito.Mockito.clearInvocations(llmProfileService, aiAnalysisService);
+        var lower = sampleCandidate("SOL-USDT-SWAP", 82, new BigDecimal("80"));
+        var higher = sampleCandidate("ETH-USDT-SWAP", 89, new BigDecimal("85"));
+        var claimed = new java.util.HashSet<String>();
+        var first = orchestrator.executeAgentRound(entity, "one", List.of(lower, higher), Map.of(), claimed);
+        assertThat(first.getDecision()).isEqualTo("PAPER_TRADE");
+        assertThat(first.getLlmModel()).isNull();
+        assertThat(first.getSelectedInstId()).isEqualTo(higher.instId());
+        assertThat(first.getSelectedDirection()).isEqualTo("LONG");
+        var next = orchestrator.executeAgentRound(entity, "two", List.of(higher, lower), Map.of(), claimed);
+        assertThat(next.getSelectedInstId()).isEqualTo(lower.instId());
+        entity.setDirectionPreference(TradingAgentDirection.SHORT_ONLY);
+        var shortOnly = orchestrator.executeAgentRound(entity, "three", List.of(higher, lower), Map.of(), new java.util.HashSet<>());
+        assertThat(shortOnly.getDecision()).isEqualTo("SKIP");
+        org.mockito.Mockito.verifyNoInteractions(llmProfileService, aiAnalysisService);
     }
 
     @Test
@@ -211,13 +259,16 @@ class TradingAgentPlatformTest {
         when(aiAnalysisService.completeJson(eq(aliceLlm), anyString(), anyString()))
                 .thenReturn(objectMapper.readTree("{\"action\":\"TRADE\",\"instId\":\"FAKE-USDT-SWAP\",\"reason\":\"hallucinated\"}"));
         orchestrator.dispatchScan("scan-2", List.of(sol), Map.of());
-        assertThat(runs.get(2).getDecision()).isEqualTo("BLOCKED");
-        assertThat(runs.get(2).getSummaryReason()).contains("FAKE-USDT-SWAP");
+        assertThat(runs.get(2).getDecision()).isEqualTo("PAPER_TRADE");
+        assertThat(runs.get(2).getSelectedInstId()).isEqualTo("SOL-USDT-SWAP");
+        assertThat(runs.get(2).getSummaryReason()).doesNotContain("FAKE-USDT-SWAP");
+        assertThat(runs.get(3).getDecision()).isEqualTo("SKIP");
+        org.mockito.Mockito.verifyNoInteractions(aiAnalysisService);
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void supportsBoundedReadOnlyToolCallingBeforeFinalDecision(boolean failOnFollowUp) throws Exception {
+    void neverCallsToolsOrFailoverEvenWhenEnabledAndModelWouldFail(boolean failOnFollowUp) throws Exception {
         LlmRuntimeConfig aliceLlm = new LlmRuntimeConfig("https://api.deepseek.com/v1", "sk-alice", "deepseek-chat");
         when(llmProfileService.resolveRuntimeConfig(eq("alice"), any())).thenReturn(Optional.of(aliceLlm));
 
@@ -243,21 +294,54 @@ class TradingAgentPlatformTest {
         }
 
         ContractCandidate sol = sampleCandidate("SOL-USDT-SWAP", 84, new BigDecimal("82"));
+        org.mockito.Mockito.clearInvocations(llmProfileService, aiAnalysisService);
         orchestrator.dispatchScan("scan-tool-1", List.of(sol), Map.of());
+        org.mockito.Mockito.verifyNoInteractions(llmProfileService, aiAnalysisService);
 
         assertThat(runs).hasSize(1);
         AgentRunView view = agentService.toRunView(runs.get(0));
-        assertThat(view.llmModel()).isEqualTo(failOnFollowUp ? backup.modelName() : aliceLlm.modelName());
+        assertThat(view.llmModel()).isNull();
         assertThat(view.decision()).isEqualTo("PAPER_TRADE");
         assertThat(view.steps()).extracting(AgentRunStep::stage)
-                .containsExactly("FILTER", "TOOL_CALL", "LLM_DECISION", "RISK_GATE", "EXECUTION");
+                .containsExactly("FILTER", "RULE_DECISION", "RISK_GATE", "EXECUTION");
+    }
+
+    @Test
+    void perAgentRejectionsKeepTheSymbolAndGateWithoutChangingTheSelectedSide() {
+        var source = new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                "jdbc:h2:mem:filter_" + java.util.UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.ClassPathResource("db/migration/V87__decision_journal.sql")).execute(source);
+        var events = new com.example.quant.agent.journal.DecisionJournal(
+                new org.springframework.jdbc.core.JdbcTemplate(source),
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(source),
+                objectMapper.findAndRegisterModules(),
+                new com.example.quant.config.TradingProperties(com.example.quant.config.TradingMode.DEMO, true, 60, false));
+        org.springframework.test.util.ReflectionTestUtils.setField(orchestrator, "journal", events);
+        var agent = agentService.saveForUser("alice", new SaveTradingAgentRequest(
+                null, "Monitor", "TREND_BALANCED", "PAPER", null, new BigDecimal("100"), 2, 5, 60, 60,
+                new BigDecimal("3.0"), "BOTH", "", "ETH", "", true));
+        agentService.startForUser("alice", agent.id());
+        var sol = sampleCandidate("SOL-USDT-SWAP", 84, new BigDecimal("82"));
+        var low = sampleCandidate("ADA-USDT-SWAP", 42, new BigDecimal("82"));
+        var blocked = sampleCandidate("ETH-USDT-SWAP", 95, new BigDecimal("91"));
+        orchestrator.dispatchScan("s", List.of(sol, low, blocked), Map.of());
+        assertThat(runs).singleElement().satisfies(r -> assertThat(r.getSelectedInstId()).isEqualTo(sol.instId()));
+        com.example.quant.auth.AuthUserContext.runAs("alice", () -> {
+            var rows = events.search(null, null, "REJECTED", null, 10);
+            assertThat(rows).hasSize(2);
+            assertThat(rows).extracting(e -> e.symbol() + "/" + e.reason())
+                    .containsExactlyInAnyOrder("ADA-USDT-SWAP/SCORE_TOO_LOW", "ETH-USDT-SWAP/BLACKLIST");
+            assertThat(rows).allMatch(e -> e.agentId().equals(agent.id()) && e.scanId().equals("s")
+                    && e.facts().path("runMode").asText().equals("PAPER"));
+        });
     }
 
     private static ContractCandidate sampleCandidate(String instId, int score, BigDecimal finalRank) {
         return new ContractCandidate(
                 MarketType.OKX_SWAP,
                 instId,
-                "SOL",
+                instId.split("-")[0],
                 "USDT",
                 new BigDecimal("150"),
                 new BigDecimal("4.2"),
@@ -287,7 +371,7 @@ class TradingAgentPlatformTest {
                 List.of(),
                 Instant.now(),
                 ContractSignalType.STRONG_LONG,
-                "TRADE",
+                "AUTO_TRADE_ALLOWED",
                 "LIMIT",
                 new BigDecimal("4.2"),
                 new BigDecimal("1.1"),
@@ -295,7 +379,42 @@ class TradingAgentPlatformTest {
                 finalRank,
                 null,
                 null,
-                null
+                com.example.quant.crypto.dto.ContractNewsRiskAnalysis.low()
         );
+    }
+
+
+    @Test void aFixedAgentStartsAndSizesAgainstItsOwnVenueWithoutErasingHistory() {
+        var saved = agentService.saveForUser("alice", fixedAgentRequest());
+        var entity = agents.get(0);
+        entity.setAllocatedBudgetUsdt(BigDecimal.TEN);
+        entity.setCumulativeRealizedPnlUsdt(BigDecimal.valueOf(-20));
+        var ledger = mock(SingleSymbolTradeRecordRepository.class);
+        agentService.configurePositionRepositories(ledger, mock(SingleSymbolProtectionLegRepository.class));
+        when(ledger.settledAgentNet("alice", saved.id(), "LIVE")).thenReturn(BigDecimal.ZERO);
+        when(ledger.settledAgentNet("alice", saved.id(), "PAPER")).thenReturn(BigDecimal.valueOf(-20));
+        when(okxCredentialStore.findActive("alice")).thenReturn(Optional.of(new StoredOkxCredential("k", "s", "p", "mask")));
+        org.springframework.test.util.ReflectionTestUtils.setField(agentService, "tradingSettings",
+                new com.example.quant.config.TradingProperties(com.example.quant.config.TradingMode.LIVE, true, 60, false));
+        assertThat(agentService.startForUser("alice", saved.id()).status()).isEqualTo("RUNNING");
+        org.mockito.Mockito.verify(ledger).settledAgentNet("alice", saved.id(), "LIVE");
+        entity.setStatus(TradingAgentStatus.PAUSED);
+        entity.setRunMode(TradingAgentRunMode.PAPER);
+        entity.setCumulativeRealizedPnlUsdt(BigDecimal.valueOf(30));
+        assertThatThrownBy(() -> agentService.startForUser("alice", saved.id())).hasMessageContaining("耗尽");
+        assertThat(entity.getCumulativeRealizedPnlUsdt()).isEqualByComparingTo("30");
+        assertThat(entity.getStatus()).isEqualTo(TradingAgentStatus.PAUSED);
+    }
+
+
+    @Test void missingVenueLedgerCannotTurnPositiveCrossVenueHistoryIntoStartPermission() {
+        var saved = agentService.saveForUser("alice", fixedAgentRequest());
+        var entity = agents.get(0);
+        entity.setRunMode(TradingAgentRunMode.PAPER);
+        entity.setCumulativeRealizedPnlUsdt(BigDecimal.valueOf(500));
+        assertThatThrownBy(() -> agentService.startForUser("alice", saved.id()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("账本");
+        assertThat(entity.getStatus()).isEqualTo(TradingAgentStatus.PAUSED);
+        assertThat(entity.getCumulativeRealizedPnlUsdt()).isEqualByComparingTo("500");
     }
 }

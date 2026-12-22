@@ -48,6 +48,8 @@ public class SystemControlEntity {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    Long stateVersion() { return stateVersion; }
+
     public String getId() {
         return id;
     }

@@ -31,11 +31,57 @@ public class AccountSnapshotService {
 
     /** Trading must never substitute spendable cash or available margin for account equity. */
     public BigDecimal verifiedEquity() {
+        return strictEquity(verifiedBalance());
+    }
+
+    /** Both limits are in USDT. Null means the applicable limit cannot be established. */
+    public record VerifiedFunds(BigDecimal equity, BigDecimal availableUsdt, BigDecimal singleAvailableUsdt) {}
+
+    /** One fresh exchange receipt for the entire final check. No summary fallback or local cache. */
+    public VerifiedFunds verifiedFunds() {
+        JsonNode account = verifiedBalance();
+        BigDecimal equity = strictEquity(account);
+        JsonNode details = account.path("details");
+        JsonNode usdt = null;
+        if (details.isArray()) for (var row : details) {
+            if (!"USDT".equalsIgnoreCase(row.path("ccy").asText(""))) continue;
+            if (usdt != null) return new VerifiedFunds(equity, null, null);
+            usdt = row;
+        }
+        if (usdt == null) return new VerifiedFunds(equity, null, null);
+        BigDecimal ordinary;
+        try {
+            ordinary = availableUsdt(account, usdt).value();
+        } catch (NumberFormatException invalid) {
+            return new VerifiedFunds(equity, null, null);
+        }
+        // SingleSymbolLiveEntry uses the smaller of both reported limits. Ordinary orders
+        // retain their existing availEq-first policy even if the secondary field is malformed.
+        BigDecimal single = ordinary;
+        try {
+            BigDecimal cashLimit = reportedDecimal(usdt, "availBal");
+            if (single != null && cashLimit != null) single = single.min(cashLimit);
+        } catch (NumberFormatException invalid) {
+            single = null;
+        }
+        return new VerifiedFunds(equity, ordinary, single);
+    }
+
+    private JsonNode verifiedBalance() {
         JsonNode response = okxRestClient.privateGet("/api/v5/account/balance");
         if (response == null || !"0".equals(response.path("code").asText())
                 || !response.path("data").isArray() || response.path("data").size() != 1)
             throw new IllegalStateException("ACCOUNT_EQUITY_UNAVAILABLE");
-        BigDecimal equity = reportedDecimal(response.path("data").get(0), "totalEq");
+        return response.path("data").get(0);
+    }
+
+    private static BigDecimal strictEquity(JsonNode account) {
+        BigDecimal equity;
+        try {
+            equity = reportedDecimal(account, "totalEq");
+        } catch (NumberFormatException invalid) {
+            throw new IllegalStateException("ACCOUNT_EQUITY_UNAVAILABLE");
+        }
         if (equity == null || equity.signum() <= 0) throw new IllegalStateException("ACCOUNT_EQUITY_UNAVAILABLE");
         return equity;
     }

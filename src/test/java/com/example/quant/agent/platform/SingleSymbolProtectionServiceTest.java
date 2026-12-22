@@ -76,6 +76,18 @@ class SingleSymbolProtectionServiceTest {
 
     @AfterEach void after() { AuthUserContext.clear(); }
 
+    @Test void positionIdentityAndReconciliationAreRequiredForAProtectionHeartbeat() {
+        var monitor = new com.example.quant.latency.ProtectionHeartbeat(new com.example.quant.config.AgentProperties());
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"heartbeats",monitor);
+        position("-150","5.896");
+        assertThatThrownBy(this::cycle).isInstanceOf(IllegalStateException.class);
+        assertThat(monitor.status("owner","DEMO",List.of(33L),false)).isEqualTo("UNKNOWN");
+        position("-100","5.896");
+        cycle();
+        assertThat(monitor.status("owner","DEMO",List.of(33L),false)).isEqualTo("ACTIVE");
+        assertThat(monitor.status("owner","LIVE",List.of(33L),false)).isEqualTo("UNKNOWN");
+    }
+
     @Test void confirmsStopBeforeTargetsAndUsesConfirmedPartialFillsToResizeAndTrail() {
         cycle();
         assertThat(trade.getConfirmedStopPrice()).isNull();
@@ -257,5 +269,151 @@ class SingleSymbolProtectionServiceTest {
     private void cycle() { service.reconcile(agent,symbol); }
     private JsonNode response(Map<String,?> data) {
         return mapper.valueToTree(Map.of("code","0","data",List.of(data)));
+    }
+
+
+    private SingleSymbolSystemExit legacyClose() {
+        assertThat(trade.getExitPolicyJson()).isNull();
+        trade.setStatus("OPEN");
+        trade.setContractSize(new BigDecimal("100"));
+        agent.setActiveSymbol(symbol);
+        agent.setStatus(TradingAgentStatus.RUNNING);
+        when(gateway.closePosition(any(), any())).thenAnswer(call -> {
+            Map<String, String> request = call.getArgument(0);
+            return response(Map.of("instId", symbol, "posSide", "net", "clOrdId", request.get("clOrdId"),
+                    "ordId", "733", "sCode", "0"));
+        });
+        return new SingleSymbolSystemExit(legs, gateway, TradingMode.DEMO);
+    }
+
+    private void legacyOrder(SingleSymbolProtectionLeg claim, String state, String quantity) {
+        var order = new HashMap<>(Map.of("instId", symbol, "posSide", "net", "side", "buy",
+                "ordId", "733", "ordType", "market", "clOrdId", claim.clientId, "state", state));
+        if (quantity != null) order.put("accFillSz", quantity);
+        when(gateway.queryOrder(Map.of("instId", symbol, "clOrdId", claim.clientId))).thenReturn(response(order));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"canceled", "mmp_canceled"})
+    void legacyCloseNeedsExplicitZeroFillCancellationBeforeRearming(String state) {
+        for (int i = 0; i < 4; i++) cycle();
+        var exit = legacyClose();
+        assertThat(exit.submit(agent, trade, OkxPositionMode.NET, new BigDecimal("5.95"), "TIME_STOP")).isTrue();
+        var claim = saved.get(saved.size() - 1);
+        assertThat(claim.clientId).startsWith("CLOSE");
+        legacyOrder(claim, "live", "0");
+        cycle();
+        assertThat(claim.terminal).isFalse();
+        assertThat(exit.latestCloseUnexecuted(trade.getId())).isFalse();
+        assertThat(exit.submit(agent, trade, OkxPositionMode.NET, new BigDecimal("5.95"), "TIME_STOP")).isFalse();
+        legacyOrder(claim, state, "0");
+        cycle();
+        assertThat(claim.exchangeState).isEqualTo(state);
+        assertThat(claim.confirmedFill).isZero();
+        assertThat(claim.terminal).isTrue();
+        assertThat(exit.latestCloseUnexecuted(trade.getId())).isTrue();
+        assertThat(trade.getProtectionStatus()).isEqualTo("PROTECTION_CONFIRMED");
+        assertThat(active.get(INITIAL_STOP).get("sz")).isEqualTo("100");
+        verify(gateway).closePosition(any(), any());
+        verify(gateway, never()).placeOrder(any(), any());
+        assertThat(exit.submit(agent, trade, OkxPositionMode.NET, new BigDecimal("5.96"), "TIME_STOP")).isTrue();
+        assertThat(saved.get(saved.size() - 1).clientId).isNotEqualTo(claim.clientId);
+        assertThat(exit.latestCloseUnexecuted(trade.getId())).isFalse();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"canceled,", "mmp_canceled,", "canceled,''", "mmp_canceled,' '"})
+    void legacyCloseCannotInterpretMissingQuantityAsZero(String state, String quantity) {
+        for (int i = 0; i < 4; i++) cycle();
+        var exit = legacyClose();
+        assertThat(exit.submit(agent, trade, OkxPositionMode.NET, new BigDecimal("5.95"), "TIME_STOP")).isTrue();
+        var claim = saved.get(saved.size() - 1);
+        legacyOrder(claim, state, quantity);
+        assertThatThrownBy(this::cycle).hasMessageContaining("accFillSz");
+        assertThat(claim.terminal).isFalse();
+        assertThat(trade.getProtectionStatus()).isEqualTo("RECONCILIATION_PENDING");
+        assertThat(trade.getConfirmedStopPrice()).isEqualByComparingTo("5.99");
+        assertThat(exit.latestCloseUnexecuted(trade.getId())).isFalse();
+        assertThat(exit.submit(agent, trade, OkxPositionMode.NET, new BigDecimal("5.96"), "TIME_STOP")).isFalse();
+        verify(gateway).closePosition(any(), any());
+        verify(gateway, never()).placeOrder(any(), any());
+        legacyOrder(claim, state, "0");
+        cycle();
+        assertThat(exit.latestCloseUnexecuted(trade.getId())).isTrue();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"canceled,0", "mmp_canceled,0", "canceled,10", "mmp_canceled,10"})
+    void legacyFlatRetirementRechecksOldSubmittingRowsEvenWhenIncorrectlyMarkedTerminal(String state, String quantity) {
+        var exit = legacyClose();
+        assertThat(exit.submit(agent, trade, OkxPositionMode.NET, new BigDecimal("5.95"), "TIME_STOP")).isTrue();
+        var claim = saved.get(0);
+        claim.terminal = true;
+        assertThat(claim.exchangeState).isEqualTo("submitting");
+        assertThat(exit.submit(agent, trade, OkxPositionMode.NET, new BigDecimal("5.96"), "TIME_STOP")).isFalse();
+        when(positions.verifiedPositions()).thenReturn(List.of());
+        legacyOrder(claim, state, null);
+        assertThatThrownBy(() -> service.retire(agent, symbol)).hasMessageContaining("accFillSz");
+        assertThat(exit.latestCloseUnexecuted(trade.getId())).isFalse();
+        legacyOrder(claim, state, quantity);
+        assertThat(service.retire(agent, symbol)).isEqualTo(SingleSymbolProtectionService.ExitResult.EXTERNAL_OR_UNATTRIBUTED);
+        assertThat(claim.exchangeState).isEqualTo(state);
+        assertThat(claim.terminal).isTrue();
+        assertThat(claim.confirmedFill).isEqualByComparingTo(quantity);
+        assertThat(exit.latestCloseUnexecuted(trade.getId())).isEqualTo("0".equals(quantity));
+        verify(gateway).closePosition(any(), any());
+        verify(legs, times(2)).saveAndFlush(claim);
+    }
+
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"canceled", "mmp_canceled"})
+    void legacyCanceledCloseCannotMaskAManualFlatSettlement(String state) {
+        legacyClose();
+        var now = java.time.Instant.now();
+        var opened = now.minusSeconds(7200);
+        trade.setOpenedAt(opened);
+        trade.setFeeUsdt(BigDecimal.ONE);
+        trade.setEntryPrice(new BigDecimal("5.896"));
+        trade.setInitialRisk(new BigDecimal(".094"));
+        agent.setActiveContractSize(trade.getContractSize());
+        agent.setActiveEntryPrice(trade.getEntryPrice());
+        var agents = mock(TradingAgentRepository.class);
+        var runs = mock(AgentRunRepository.class);
+        var feed = new com.example.quant.realtime.state.InMemoryMarketStateStore();
+        var rest = mock(com.example.quant.crypto.OkxRestClient.class);
+        var engine = new SingleSymbolRealtimeTradingEngine(agents, runs, feed, gateway, rules,
+                () -> OkxPositionMode.NET, positions, rest, null, null, mapper, null);
+        engine.configureSystemExit(legs, new TradingProperties(TradingMode.DEMO, true, 60, false));
+        engine.configureLedger(records);
+        engine.configureProtection(service, null, null);
+        when(agents.findById(7L)).thenReturn(Optional.of(agent));
+        when(runs.save(any())).thenAnswer(call -> call.getArgument(0));
+        when(rest.tradingMode()).thenReturn(TradingMode.DEMO);
+        var entry = new HashMap<String, Object>(Map.of("instId", symbol, "side", "sell", "posSide", "net",
+                "ordId", "42", "clOrdId", "SS7T4", "state", "filled", "avgPx", "5.896", "accFillSz", "100",
+                "cTime", opened.toEpochMilli(), "fillTime", opened.toEpochMilli()));
+        when(gateway.queryOrder(Map.of("instId", symbol, "ordId", "42"))).thenReturn(response(entry));
+        when(rest.privateGet(startsWith("/api/v5/account/positions-history"))).thenReturn(response(Map.of(
+                "instId", symbol, "posSide", "short", "mgnMode", "isolated", "type", "2", "closeTotalPos", "100",
+                "closeAvgPx", "5.86", "realizedPnl", "1", "fee", "-2",
+                "cTime", opened.toEpochMilli(), "uTime", now.toEpochMilli())));
+        var px = new BigDecimal("5.95");
+        feed.accept(new com.example.quant.realtime.event.MarketEvent.TickEvent(symbol, px, px, px, BigDecimal.ONE, now, now));
+        engine.evaluateActivePositionExit(agent, trade, symbol, now);
+        assertThat(agent.getLastSummary()).contains("超时");
+        var claim = saved.get(0);
+        when(positions.verifiedPositions()).thenReturn(List.of());
+        legacyOrder(claim, state, null);
+        assertThatThrownBy(() -> engine.processAgent(7L, false)).hasMessageContaining("accFillSz");
+        assertThat(agent.getActivePositionSide()).isEqualTo("short");
+        assertThat(trade.getStatus()).isEqualTo("OPEN");
+        legacyOrder(claim, state, "0");
+        var run = engine.processAgent(7L, false);
+        assertThat(run.getDecision()).isEqualTo("PAUSED_EXTERNAL_CLOSE");
+        assertThat(agent.getStatus()).isEqualTo(TradingAgentStatus.PAUSED);
+        assertThat(agent.getLastSummary()).contains("手动").doesNotContain("超时");
+        assertThat(trade.getStatus()).isEqualTo("CLOSED");
+        verify(gateway).closePosition(any(), any());
     }
 }

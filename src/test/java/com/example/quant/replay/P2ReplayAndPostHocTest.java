@@ -27,6 +27,50 @@ class P2ReplayAndPostHocTest {
     @Autowired
     private MarketCandle1mRepository candleRepository;
 
+    @Test void malformedRevisionsCannotEraseAConfirmedCloseOrInventVolume() {
+        String symbol = "INVALID-REST-USDT-SWAP";
+        var time = Instant.now().minusSeconds(7200).truncatedTo(ChronoUnit.MINUTES);
+        candleService.upsertCandles(symbol,List.of(candle(symbol,time,"100")));
+        var original = candleRepository.findBySymbolAndOpenTime(symbol,time).orElseThrow();
+        var bad = candle(symbol,time,"110");
+        for (var high : List.of(BigDecimal.ZERO,BigDecimal.valueOf(109))) {
+            bad.setHighPrice(high);
+            assertEquals(0,candleService.upsertCandles(symbol,List.of(bad)));
+        }
+        bad.setHighPrice(BigDecimal.valueOf(110));
+        bad.setLowPrice(BigDecimal.valueOf(111));
+        assertEquals(0,candleService.upsertCandles(symbol,List.of(bad)));
+        bad.setLowPrice(BigDecimal.valueOf(109));
+        bad.setVolume(BigDecimal.valueOf(-1));
+        assertEquals(0,candleService.upsertCandles(symbol,List.of(bad)));
+        assertEquals(original.getValueAvailableAt(),candleRepository.findBySymbolAndOpenTime(symbol,time)
+                .orElseThrow().getValueAvailableAt());
+    }
+
+    @Test void onlyNewPricesAdvanceTheVisibleTimeOfAConfirmedCandle() {
+        String symbol = "VERIFY-USDT-SWAP";
+        var time = Instant.now().minusSeconds(7200).truncatedTo(ChronoUnit.MINUTES);
+        candleService.upsertCandles(symbol,List.of(candle(symbol,time,"100")));
+        var original = candleRepository.findBySymbolAndOpenTime(symbol,time).orElseThrow();
+        assertTrue(original.getValueAvailableAt() != null);
+        var same = candle(symbol,time,"100.0000");
+        same.setSource("REST");
+        candleService.upsertCandles(symbol,List.of(same));
+        var repeated = candleRepository.findBySymbolAndOpenTime(symbol,time).orElseThrow();
+        assertEquals(original.getValueAvailableAt(), repeated.getValueAvailableAt());
+        var later = candle(symbol,time,"110");
+        var start = Instant.now();
+        candleService.upsertCandles(symbol,List.of(later));
+        var revised = candleRepository.findBySymbolAndOpenTime(symbol,time).orElseThrow();
+        assertEquals(original.getCreatedAt(),revised.getCreatedAt());
+        assertTrue(revised.getValueAvailableAt().compareTo(start) >= 0);
+        assertTrue(revised.getValueAvailableAt().isAfter(original.getValueAvailableAt()));
+        same.setConfirmed(false);
+        candleService.upsertCandles(symbol,List.of(same));
+        assertEquals(0,candleRepository.findBySymbolAndOpenTime(symbol,time).orElseThrow()
+                .getClosePrice().compareTo(new BigDecimal("110")));
+    }
+
     @Test
     void upserts1mCandlesIdempotentlyAndReplaysInStrictChronologicalOrder() {
         Instant t0 = Instant.parse("2026-11-30T00:00:00Z");

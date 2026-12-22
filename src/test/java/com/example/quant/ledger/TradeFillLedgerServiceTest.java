@@ -28,6 +28,8 @@ class TradeFillLedgerServiceTest {
         order.setPendingOrderId("pending-1");
         order.setOkxOrdId("ord-1");
         order.setClOrdId("cl-1");
+        order.setOrderRole("TAKE_PROFIT");
+        order.setProtectionTriggerPrice(new BigDecimal("100.31"));
         order.setInstId("BTC-USDT-SWAP");
         TradeFillLedgerService service = new TradeFillLedgerService(repository);
 
@@ -39,6 +41,8 @@ class TradeFillLedgerServiceTest {
         ArgumentCaptor<TradeFillEntity> captor = ArgumentCaptor.forClass(TradeFillEntity.class);
         verify(repository).saveAndFlush(captor.capture());
         assertThat(captor.getValue().getTradeId()).isEqualTo("trade-1");
+        assertThat(captor.getValue().getExecutionTime()).isEqualTo(Instant.parse("2026-08-09T12:00:00Z"));
+        assertThat(captor.getValue().getJournalReference()).isEqualByComparingTo("100.31");
         assertThat(captor.getValue().getFee()).isEqualByComparingTo("-0.02");
         assertThat(captor.getValue().getFillPnl()).isEqualByComparingTo("1.50");
     }

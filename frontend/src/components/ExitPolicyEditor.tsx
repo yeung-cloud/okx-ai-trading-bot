@@ -3,14 +3,14 @@ import { quantApi, type ExitOverrides, type FixedExitPolicy, type ResolvedExitPo
 import { t } from '../i18n';
 import { Field, Input, SelectInput } from './ui/field';
 
-type Setting = { key: keyof FixedExitPolicy; label: string; generated?: boolean; options?: string[]; integer?: boolean };
+type Setting = { key: keyof FixedExitPolicy; label: string; options?: string[]; integer?: boolean };
 const settings: Setting[] = [
-  { key: 'rPct', label: '初始止损距离 (%)', generated: true },
-  { key: 'tp1R', label: 'TP1 目标 (R)', generated: true }, { key: 'tp2R', label: 'TP2 目标 (R)', generated: true },
-  { key: 'tp3R', label: 'TP3 目标 (R)', generated: true },
-  { key: 'tp1Pct', label: 'TP1 平仓比例 (%)', generated: true }, { key: 'tp2Pct', label: 'TP2 平仓比例 (%)', generated: true },
-  { key: 'stage1LockR', label: '触及 TP1 后锁盈 (R)', generated: true },
-  { key: 'stage2LockR', label: '触及 TP2 后锁盈 (R)', generated: true },
+  { key: 'rPct', label: '初始止损距离 (%)' },
+  { key: 'tp1R', label: 'TP1 目标 (R)' }, { key: 'tp2R', label: 'TP2 目标 (R)' },
+  { key: 'tp3R', label: 'TP3 目标 (R)' },
+  { key: 'tp1Pct', label: 'TP1 平仓比例 (%)' }, { key: 'tp2Pct', label: 'TP2 平仓比例 (%)' },
+  { key: 'stage1LockR', label: '触及 TP1 后锁盈 (R)' },
+  { key: 'stage2LockR', label: '触及 TP2 后锁盈 (R)' },
   { key: 'feePct', label: '备用单边 Taker 费率 (%)' }, { key: 'slipPct', label: '单边滑点 (%)' },
   { key: 'liquidationBufferPct', label: '强平价安全距离 (%)' },
   { key: 'singleTpLevel', label: '小仓位单档止盈', options: ['1', '2', '3'] },
@@ -57,13 +57,13 @@ export function ExitPolicyEditor({ symbol, overrides, onChange }: {
   return (
     <details onToggle={(event) => setExpanded(event.currentTarget.open)} className="rounded-[20px] border border-line bg-raised p-4 sm:rounded-[24px] sm:p-6">
       <summary className="cursor-pointer font-semibold text-ink">{t('三档止盈和分段止损（选填）')}</summary>
-      <p className="mt-2 text-[12px] text-muted">{t('AI 在每次开仓前补全留空的策略参数，手填值优先。AI 方案缺失或无效时，本轮跳过开仓。')}</p>
+      <p className="mt-2 text-[12px] text-muted">{t('手填值优先。留空时按程序规则和合约默认值计算，开仓前冻结。参数冲突时跳过开仓。')}</p>
       {error && <p role="alert" className="mt-2 text-down">{t('无法读取合约默认值')}</p>}
       <div className="mt-4 grid gap-4 sm:grid-cols-2">
-        {settings.map(({ key, label, generated, options, integer }) => {
+        {settings.map(({ key, label, options, integer }) => {
           const value = overrides[key] ?? '';
           const inherited = defaults?.policy[key];
-          const source = value ? (key === 'feePct' ? 'AGENT_FALLBACK' : 'AGENT') : generated ? undefined : defaults?.sources[key];
+          const source = value ? (key === 'feePct' ? 'AGENT_FALLBACK' : 'AGENT') : defaults?.sources[key];
           const hint = source ? t(sources[source] ?? source) : undefined;
           const labelFor = (item: string) => t(orderTypes[item] ?? item);
           return (
@@ -75,7 +75,7 @@ export function ExitPolicyEditor({ symbol, overrides, onChange }: {
                 </SelectInput>
               ) : (
                 <Input type="number" min="0" step={integer ? '1' : 'any'} value={value}
-                  placeholder={generated ? t('AI 每笔生成') : inherited != null ? String(inherited) : undefined}
+                  placeholder={inherited != null ? String(inherited) : undefined}
                   onChange={(e) => update(key, e.target.value)} />
               )}
             </Field>

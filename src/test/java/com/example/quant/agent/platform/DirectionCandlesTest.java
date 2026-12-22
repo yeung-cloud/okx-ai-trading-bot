@@ -41,6 +41,8 @@ class DirectionCandlesTest {
                 .thenReturn(List.of(latest, candle(bucket), earlier, earlier, stale))
                 .thenReturn(List.of(latest));
         assertThat(cache.get("TEST", "5m", bucket.plusSeconds(299))).containsExactly(earlier, latest);
+        assertThat(cache.cached("TEST", "5m", bucket.plusSeconds(298))).isEmpty();
+        assertThat(cache.cached("TEST", "5m", bucket.plusSeconds(299))).containsExactly(earlier, latest);
         assertThat(cache.get("TEST", "5m", bucket.plusSeconds(300))).isEmpty();
     }
 

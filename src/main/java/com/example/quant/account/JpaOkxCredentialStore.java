@@ -20,7 +20,9 @@ public class JpaOkxCredentialStore implements OkxCredentialStore {
 
     @Override
     public Optional<StoredOkxCredential> findActive(String username) {
-        return repository.findFirstByUserNameAndActiveTrueOrderByUpdatedAtDesc(normalizeUsername(username))
+        String owner = normalizeUsername(username);
+        return repository.findFirstByUserNameAndActiveTrueOrderByUpdatedAtDesc(owner)
+                .filter(row -> owner.equals(row.getUserName()))
                 .map(this::toStoredCredential);
     }
 
@@ -58,7 +60,9 @@ public class JpaOkxCredentialStore implements OkxCredentialStore {
     @Transactional
     public void deleteActive(String username) {
         Instant now = Instant.now();
-        repository.findAllByUserNameAndActiveTrue(normalizeUsername(username)).forEach(entity -> {
+        String owner = normalizeUsername(username);
+        repository.findAllByUserNameAndActiveTrue(owner).forEach(entity -> {
+            if (!owner.equals(entity.getUserName())) return;
             entity.setActive(false);
             entity.setUpdatedAt(now);
             repository.save(entity);

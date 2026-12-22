@@ -11,6 +11,7 @@ import com.example.quant.agent.scan.ScanRunStatus;
 import com.example.quant.agent.gate.ContractTradeGate;
 import com.example.quant.okxtrade.OkxInstrumentRulesService;
 import com.example.quant.config.AgentProperties;
+import com.example.quant.crypto.scout.MarketScout;
 import com.example.quant.crypto.scan.ActiveEntryIntentInstIds;
 import com.example.quant.crypto.scan.DeepAnalysisTargetAllocator;
 import com.example.quant.crypto.scan.DeepAnalysisTargetAllocator.Visit;
@@ -80,6 +81,13 @@ public class OkxContractScanner {
     private final ShortTermOpenInterest oiWindow = new ShortTermOpenInterest();
     private final OkxRestClient okxRestClient;
     private final OkxMarketService okxMarketService;
+    private ScanCandleCache scanWindows;
+
+    @Autowired
+    void configureScanWindows(ScanCandleCache cache) {
+        this.scanWindows = cache;
+    }
+
     private final ContractSignalAnalyzer signalAnalyzer;
     private final ContractNewsAnalysisService contractNewsAnalysisService;
     private final OrderBookLiquidityService orderBookLiquidityService;
@@ -99,6 +107,8 @@ public class OkxContractScanner {
     private final DeepAnalysisTargetAllocator deepAnalysisTargetAllocator = new DeepAnalysisTargetAllocator();
     @Autowired
     private ScanCoverageStore coverageStore;
+    @Autowired
+    private MarketScout scout;
     private OkxInstrumentRulesService instrumentRulesService;
     private final Map<String, Visit> localVisits = new ConcurrentHashMap<>();
     private volatile ActiveEntryIntentInstIds activeEntryIntentInstIds = Set::of;
@@ -313,7 +323,7 @@ public class OkxContractScanner {
                     ? high24h.subtract(low24h).multiply(BigDecimal.valueOf(100)).divide(last, 4, RoundingMode.HALF_UP)
                     : BigDecimal.ZERO;
             snapshots.add(new TickerSnapshot(instId, baseCurrency(instId), last, open24h, turnover24h,
-                    change24h, range24h, null));
+                    change24h, range24h, null, null));
         }
         List<ContractCandidate> ranked = snapshots.stream()
                 .filter(snapshot -> snapshot.volume24h() != null
@@ -322,7 +332,7 @@ public class OkxContractScanner {
                         || snapshot.range24hPct().compareTo(agentProperties.market().max24hRangePct()) <= 0)
                 .sorted(Comparator.comparing(TickerSnapshot::change24h, Comparator.nullsLast(Comparator.reverseOrder()))
                         .thenComparing(TickerSnapshot::volume24h, Comparator.nullsLast(Comparator.reverseOrder())))
-                .map(snapshot -> analyzeSnapshot(snapshot, environment, null))
+                .map(snapshot -> analyzeSnapshot(snapshot, environment, null, null, ctx.supplemental()))
                 .filter(Objects::nonNull)
                 .sorted(Comparator.comparing((ContractCandidate candidate) -> firstPlaceEligible(candidate) ? 1 : 0)
                         .reversed()
@@ -339,8 +349,10 @@ public class OkxContractScanner {
     }
 
     private ContractCandidate analyzeSnapshot(TickerSnapshot snapshot, MarketEnvironment environment,
-                                               ContractKlineSet klineSet) {
-        BigDecimal fundingRate = safeFundingRate(snapshot.instId());
+                                               ContractKlineSet klineSet, Map<String, MarketScout.Rate> observations,
+                                               boolean supplemental) {
+        BigDecimal fundingRate = observations == null ? safeFundingRate(snapshot.instId())
+                : safeFundingRate(snapshot.instId(), observations);
         if (fundingRate == null) {
             log.debug("contract analysis skipped instId={} reason=FUNDING_RATE_UNAVAILABLE", snapshot.instId());
             return null;
@@ -359,7 +371,8 @@ public class OkxContractScanner {
                 snapshot.volume24h(),
                 fundingRate,
                 openInterest,
-                oiWindow.previous(snapshot.instId(), oiReading.timestamp, openInterest, System.currentTimeMillis()),
+                supplemental ? oiWindow.atClose(snapshot.instId(), oiReading.timestamp, openInterest, System.currentTimeMillis())
+                        : oiWindow.previous(snapshot.instId(), oiReading.timestamp, openInterest, System.currentTimeMillis()),
                 klineSet
         );
         ContractScoreBreakdown scoreBreakdown = adjustedScoreBreakdown(signal.scoreBreakdown(), liquidity, environment,
@@ -422,8 +435,9 @@ public class OkxContractScanner {
 
     private ContractCandidate analyzeSnapshotV2(TickerSnapshot snapshot, MarketEnvironment environment,
                                                  MarketCapSnapshot mcapSnap, String marketQualityNote,
-                                                 ContractKlineSet klineSet) {
-        ContractCandidate legacy = analyzeSnapshot(snapshot, environment, klineSet);
+                                                 ContractKlineSet klineSet, Map<String, MarketScout.Rate> observations,
+                                                 boolean supplemental) {
+        ContractCandidate legacy = analyzeSnapshot(snapshot, environment, klineSet, observations, supplemental);
         if (legacy == null) {
             return null;
         }
@@ -445,12 +459,47 @@ public class OkxContractScanner {
         return legacy.withV2MarketQuality(marketCapUsd, fdvUsd, circulationRatio, volumeMcapRatio, marketQualityNote);
     }
 
+    /** Public census only. Never updates scan caches, score maps, or the executable candidate set. */
+    void observeOnly(String scanId) {
+        if (scout == null || instrumentRulesService == null) return;
+        scout.observe(() -> {
+            Duration timeout = Duration.ofSeconds(5);
+            var inputs = new MarketScout.Inputs();
+            inputs.eligible().addAll(instrumentRulesService.observedCryptoUsdtSwapIds(timeout));
+            if (inputs.eligible().isEmpty()) return;
+            var snapshots = new ArrayList<TickerSnapshot>();
+            try {
+                readTickers(timeout, inputs, snapshots);
+            } finally {
+                snapshots.removeIf(row -> !inputs.eligible().contains(row.instId()));
+                archiveMarketOnly(scanId, inputs, snapshots);
+            }
+        });
+    }
+
+    private void archiveMarketOnly(String scanId, MarketScout.Inputs inputs, List<TickerSnapshot> snapshots) {
+        if (scout == null || inputs.eligible().isEmpty()) return;
+        var rows = snapshots.stream().map(s -> toFilterContext(s, null)).toList();
+        scout.capture(scanId, Instant.now(), "MARKET_ONLY", new FilterOutcome(rows, List.of(), null),
+                inputs, Set.of(), Map.of());
+    }
+
+    private void readTickers(Duration timeout, MarketScout.Inputs inputs, List<TickerSnapshot> snapshots) {
+        JsonNode root = okxRestClient.publicGet("/api/v5/market/tickers?instType=SWAP", timeout);
+        for (JsonNode item : root.path("data")) {
+            TickerSnapshot s = buildTickerSnapshot(item);
+            if (s == null || inputs.tickerTimes().containsKey(s.instId())) continue;
+            inputs.tickerTimes().put(s.instId(), s.observedAt());
+            snapshots.add(s);
+        }
+    }
+
     /**
      * V2 路径：拉取 broad universe → Universe Hard Filter → 按成交额选 top deep-analysis-limit → deep analysis。
      */
     private List<ContractCandidate> scanV2(ScanContext ctx) {
         log.info("scanV2 started scanId={} deadline={}", ctx.scanId(), ctx.deadline());
-        lastV2ScoreResults = Map.of();
+        if (!ctx.supplemental()) lastV2ScoreResults = Map.of();
         if (ctx.isExpired()) {
             return finishDeadlineExceeded(ctx, "init");
         }
@@ -461,19 +510,13 @@ public class OkxContractScanner {
         }
         ctx.setStage("fetch_tickers");
         List<TickerSnapshot> snapshots = new ArrayList<>();
+        var inputs = new MarketScout.Inputs();
         try {
-            JsonNode root = okxRestClient.publicGet(
-                    "/api/v5/market/tickers?instType=SWAP",
-                    ctx.requestTimeout());
-            for (JsonNode item : root.path("data")) {
-                TickerSnapshot s = buildTickerSnapshot(item);
-                if (s != null) {
-                    snapshots.add(s);
-                }
-            }
-            if (instrumentRulesService != null && !snapshots.isEmpty()) {
+            readTickers(ctx.requestTimeout(), inputs, snapshots);
+            if (instrumentRulesService != null && (!snapshots.isEmpty() || scout != null)) {
                 ctx.setStage("instrument_metadata");
                 Set<String> liveCrypto = instrumentRulesService.liveCryptoUsdtSwapIds(ctx.requestTimeout());
+                inputs.eligible().addAll(liveCrypto);
                 int usdtSwaps = snapshots.size();
                 snapshots.removeIf(ticker -> !liveCrypto.contains(ticker.instId()));
                 log.info("scanV2 instrument universe scanId={} usdtSwaps={} eligibleCrypto={} excluded={}",
@@ -493,10 +536,12 @@ public class OkxContractScanner {
             return List.of();
         }
         if (ctx.isExpired()) {
+            archiveMarketOnly(ctx.scanId(), inputs, snapshots);
             return finishDeadlineExceeded(ctx, ctx.currentStage());
         }
         if (snapshots.isEmpty()) {
             ctx.markFailed();
+            archive(ctx, new FilterOutcome(List.of(), List.of(), null), inputs, Set.of(), List.of(), Map.of(), 0, true);
             ScanRunReport report = ScanRunReport.failed(ctx.scanId(), ctx.startedAt(), ctx.currentStage(),
                     emptyDiagnostics());
             recordScanResult(ctx, new ContractScanResult(List.of(), report));
@@ -505,10 +550,8 @@ public class OkxContractScanner {
         }
         ctx.setStage("collect_market_cap");
         Map<String, ProviderResult<MarketCapSnapshot>> mcapByBase = collectMarketCaps(snapshots, ctx);
-        if (ctx.status() == ScanRunStatus.PARTIAL_TIMEOUT) {
-            return finishDeadlineExceeded(ctx, ctx.currentStage());
-        }
-        if (ctx.isExpired()) {
+        if (ctx.status() == ScanRunStatus.PARTIAL_TIMEOUT || ctx.isExpired()) {
+            archiveMarketOnly(ctx.scanId(), inputs, snapshots);
             return finishDeadlineExceeded(ctx, ctx.currentStage());
         }
         DataQuality providerStatus = overallMcapStatus(mcapByBase);
@@ -520,6 +563,7 @@ public class OkxContractScanner {
         ctx.setStage("order_book_prefilter");
         FilterOutcome outcome = orderBookPrefilter.apply(tickerOutcome, ctx);
         if (ctx.status() == ScanRunStatus.PARTIAL_TIMEOUT || ctx.isExpired()) {
+            archive(ctx, outcome, inputs, Set.of(), List.of(), Map.of(), 0, true);
             var diagnostics = ScanDiagnostics.fromV2(outcome, snapshots.size(), Map.of(),
                     0, 0, agentProperties.deepAnalysisLimit(), 0, 0, 0);
             ctx.markPartialTimeout();
@@ -556,6 +600,7 @@ public class OkxContractScanner {
         if (ctx.isExpired()) {
             ctx.markPartialTimeout();
             ctx.addSkippedByDeadline(deepTargets.size());
+            archive(ctx, outcome, inputs, Set.of(), List.of(), Map.of(), 0, true);
             ScanDiagnostics preTimeoutDiagnostics = ScanDiagnostics.fromV2(
                     outcome, snapshots.size(),
                     buildProviderStatus(providerStatus, Map.of(), Map.of(), Map.of(), Map.of(), 0),
@@ -581,7 +626,8 @@ public class OkxContractScanner {
                 relativeStrengthByInstId,
                 relativeStrengthQualityByInstId,
                 athBreakoutByInstId,
-                athBreakoutQualityByInstId);
+                athBreakoutQualityByInstId,
+                inputs.funding());
         Map<String, Visit> visits = new LinkedHashMap<>();
         for (String id : attempted) {
             Visit previous = history.get(id);
@@ -594,10 +640,10 @@ public class OkxContractScanner {
                 analyzed++;
             }
         }
-        if (coverageStore == null) {
-            localVisits.putAll(visits);
-        } else {
-            coverageStore.save(visits);
+        // Extra confirmed-close evaluations cannot consume the scheduled rotation.
+        if (!ctx.supplemental()) {
+            if (coverageStore == null) localVisits.putAll(visits);
+            else coverageStore.save(visits);
         }
         long recentCutoff = roundTime - Duration.ofMinutes(30).toMillis();
         int recentlyAnalyzed = 0;
@@ -611,6 +657,7 @@ public class OkxContractScanner {
         outcome.funnel().recordStage("rotation_targets", allocation.rotationCount());
         outcome.funnel().recordStage("analyzed_signals", analyzed);
         if (ctx.status() != ScanRunStatus.COMPLETED || ctx.isExpired()) {
+            archive(ctx, outcome, inputs, attempted, candidates, Map.of(), 0, true);
             ScanDiagnostics partialDiagnostics = ScanDiagnostics.fromV2(
                     outcome, snapshots.size(),
                     buildProviderStatus(providerStatus, oiByInstId, fundingByInstId,
@@ -655,7 +702,7 @@ public class OkxContractScanner {
         for (ContractCandidate candidate : candidates) {
             v2Scores.put(candidate.instId(), v2SelectionScoreCalculator.calculate(candidate));
         }
-        lastV2ScoreResults = Map.copyOf(v2Scores);
+        if (!ctx.supplemental()) lastV2ScoreResults = Map.copyOf(v2Scores);
         long scoreAvailable = v2Scores.values().stream().filter(result -> result.normalizedScore() != null).count();
         long scoreUnavailable = v2Scores.size() - scoreAvailable;
         log.debug("scanV2 selection scores candidates={} available={} unavailable={}",
@@ -712,6 +759,8 @@ public class OkxContractScanner {
                 scoreDist, rejectCounts,
                 outcome.funnel().stages());
         logScanFinished(ctx, report);
+        archive(ctx, outcome, inputs, attempted, rankedAll, v2Scores, publishedCount,
+                ctx.status() != ScanRunStatus.COMPLETED);
         if (ctx.status() != ScanRunStatus.COMPLETED) {
             recordScanResult(ctx, new ContractScanResult(List.of(), report));
             return List.of();
@@ -734,12 +783,10 @@ public class OkxContractScanner {
      * <ol>
      *   <li>{@link #TIER_PINNED}：已存在活跃等待入场意图。不进交付列表它就既不会触发也不会失效，
      *       只能静默到过期，所以必须保证名额；</li>
-     *   <li>{@link #TIER_TRADABLE_NOW}：AI 硬门控 + 计划门控 + <b>动作门控</b>全部通过，当前可以下单；</li>
+     *   <li>{@link #TIER_TRADABLE_NOW}：程序硬门控和动作门控均通过，优先交付下游检查；</li>
      *   <li>{@link #TIER_PLAN_ELIGIBLE}：计划条件合格但动作仍是 WAIT，需要等价格触发；</li>
      *   <li>{@link #TIER_OBSERVE_ONLY}：当前不可交易，仅供展示与观察。</li>
      * </ol>
-     * 档位 2 / 3 的判据分别对应 {@code AutoTradeService} 的 {@code autoGate} 与
-     * {@code aiEligibleCandidates}，避免两处标准漂移。
      *
      * <p>本层<b>只影响优先级，不放行任何东西</b>：所有硬门控（news / 风控 / refresh / 最终风险检查）
      * 仍在下游原位生效，进入交付列表不代表通过风控，pin 也不例外。
@@ -776,6 +823,29 @@ public class OkxContractScanner {
     private static final BigDecimal DELIVERY_LIQUIDITY_WEIGHT = new BigDecimal("0.05");
     private static final BigDecimal DELIVERY_V2_WEIGHT = BigDecimal.ONE.subtract(DELIVERY_LIQUIDITY_WEIGHT);
 
+    private void archive(ScanContext ctx, FilterOutcome outcome, MarketScout.Inputs inputs,
+                         Set<String> attempted, List<ContractCandidate> ranked, Map<String, V2SelectionScoreResult> scores,
+                         int published, boolean timeout) {
+        if (scout == null) return;
+        try {
+            Map<String, MarketScout.Assessment> rows = new LinkedHashMap<>();
+            for (int i = 0; i < ranked.size(); i++) {
+                var c = ranked.get(i);
+                int tier = deliveryTier(c, agentProperties, Set.of());
+                String stage = tier == TIER_OBSERVE_ONLY ? "DENIED" : tier == TIER_PLAN_ELIGIBLE ? "WAIT"
+                        : i < published ? "CANDIDATE" : "RESERVE";
+                var reasons = new java.util.LinkedHashSet<>(ContractTradeGate.hardDenyReasons(c, agentProperties));
+                reasons.addAll(ContractTradeGate.autoDenyReasons(c, agentProperties));
+                rows.put(c.instId(), new MarketScout.Assessment(c, stage, List.copyOf(reasons), scores.get(c.instId()),
+                        timeout ? null : i + 1));
+            }
+            String status = ctx.status() == ScanRunStatus.FAILED ? "FAILED" : timeout ? "PARTIAL_TIMEOUT" : "COMPLETED";
+            scout.capture(ctx.scanId(), Instant.now(), status, outcome, inputs, attempted, rows);
+        } catch (RuntimeException ex) {
+            log.warn("Radar observation failed scan={} cause={}", ctx.scanId(), ex.getClass().getSimpleName());
+        }
+    }
+
     private static final int TIER_OBSERVE_ONLY = 0;
     private static final int TIER_PLAN_ELIGIBLE = 1;
     private static final int TIER_TRADABLE_NOW = 2;
@@ -791,10 +861,7 @@ public class OkxContractScanner {
      * 占住优先组。反过来，只差一个动作触发的候选也不能和"信号根本不可交易"的候选混在一起，
      * 否则等待回调 / 回踩的正常生命周期会被挤掉。
      *
-     * <p>这里<b>刻意不用</b> {@code planDenyReasons} 划档：它在规则回退路径下由
-     * {@code ContractTradePlanBuilder} 当作 gateWarnings 处理，并不必然阻断下单，
-     * 拿它排除交付会误伤真正可成交的候选。AI 选择池那一侧的 {@code planDenyReasons} 过滤
-     * 仍由 {@code AutoTradeService.aiEligibleCandidates} 在交付列表上独立执行，未被削弱。
+     * <p>计划评分门槛由全局和个人交易策略分别校验，扫描层不据此提前剔除候选。
      */
     private static int deliveryTier(ContractCandidate candidate, AgentProperties agentProperties,
                                     Set<String> pinnedInstIds) {
@@ -802,7 +869,7 @@ public class OkxContractScanner {
             if (candidate != null && pinnedInstIds.contains(candidate.instId())) {
                 return TIER_PINNED;
             }
-            if (!ContractTradeGate.aiHardDenyReasons(candidate, agentProperties).isEmpty()) {
+            if (!ContractTradeGate.hardDenyReasons(candidate, agentProperties).isEmpty()) {
                 return TIER_OBSERVE_ONLY;
             }
             List<String> actionReasons = ContractTradeGate.autoDenyReasons(candidate, agentProperties);
@@ -862,7 +929,8 @@ public class OkxContractScanner {
             Map<String, RelativeStrengthSnapshot> relativeStrengthByInstId,
             Map<String, DataQuality> relativeStrengthQualityByInstId,
             Map<String, AthBreakoutSnapshot> athBreakoutByInstId,
-            Map<String, DataQuality> athBreakoutQualityByInstId) {
+            Map<String, DataQuality> athBreakoutQualityByInstId,
+            Map<String, MarketScout.Rate> observations) {
         if (deepTargets.isEmpty()) {
             return List.of();
         }
@@ -879,7 +947,7 @@ public class OkxContractScanner {
                     ctx.addSkippedByDeadline(deepTargets.size() - futures.size());
                     break;
                 }
-                futures.add(completed.submit(() -> analyzeDeepTarget(ctx, snapshot, attempted, environment, mcapByBase)));
+                futures.add(completed.submit(() -> analyzeDeepTarget(ctx, snapshot, attempted, environment, mcapByBase, observations)));
             }
             Instant hardStop = ctx.hardStopAt();
             for (int index = 0; index < futures.size(); index++) {
@@ -947,7 +1015,8 @@ public class OkxContractScanner {
             TickerSnapshot snapshot,
             Set<String> attempted,
             MarketEnvironment environment,
-            Map<String, ProviderResult<MarketCapSnapshot>> mcapByBase) {
+            Map<String, ProviderResult<MarketCapSnapshot>> mcapByBase,
+            Map<String, MarketScout.Rate> observations) {
         if (!ctx.acceptingResults() || ctx.isExpired()) {
             return null;
         }
@@ -973,7 +1042,8 @@ public class OkxContractScanner {
             if (!ctx.acceptingResults() || ctx.isExpired()) {
                 return null;
             }
-            ContractCandidate candidate = analyzeSnapshotV2(snapshot, environment, mcapSnap, note, klineSet);
+            ContractCandidate candidate = analyzeSnapshotV2(snapshot, environment, mcapSnap, note,
+                    klineSet, observations, ctx.supplemental());
             if (candidate == null || !ctx.acceptingResults()) {
                 return null;
             }
@@ -1130,6 +1200,7 @@ public class OkxContractScanner {
 
     private void recordScanResult(ScanContext context, ContractScanResult result) {
         context.recordResult(result);
+        if (context.supplemental()) return;
         lastDiagnostics.set(result.report().diagnostics());
         lastScanReport.set(result.report());
     }
@@ -1289,8 +1360,9 @@ public class OkxContractScanner {
                 ? askPx.subtract(bidPx).multiply(BigDecimal.valueOf(20_000))
                         .divide(askPx.add(bidPx), 4, RoundingMode.HALF_UP)
                 : null;
+        long exchangeMs = item.path("ts").asLong(0);
         return new TickerSnapshot(instId, baseCurrency(instId), last, open24h, turnover24h,
-                change24h, range24h, spreadBps);
+                change24h, range24h, spreadBps, exchangeMs > 0 ? Instant.ofEpochMilli(exchangeMs) : null);
     }
 
     private FilterContext toFilterContext(TickerSnapshot s, ProviderResult<MarketCapSnapshot> mcap) {
@@ -1588,6 +1660,7 @@ public class OkxContractScanner {
         }
         try {
             if (ctx != null) {
+                if (scanWindows != null) return scanWindows.candles(instId, bar, limit, ctx.requestTimeout());
                 return okxMarketService.candles(instId, bar, limit, ctx.requestTimeout());
             }
             return okxMarketService.candles(instId, bar, limit);
@@ -1639,11 +1712,22 @@ public class OkxContractScanner {
     }
 
     private BigDecimal safeFundingRate(String instId) {
+        return safeFundingRate(instId, null);
+    }
+
+    private BigDecimal safeFundingRate(String instId, Map<String, MarketScout.Rate> observations) {
         try {
             JsonNode root = okxRestClient.publicGet("/api/v5/public/funding-rate?instId=" + OkxRestClient.encode(instId));
             JsonNode data = root.path("data");
             if (data.isArray() && !data.isEmpty()) {
-                return nullableDecimal(data.get(0), "fundingRate");
+                JsonNode row = data.get(0);
+                BigDecimal value = nullableDecimal(row, "fundingRate");
+                if (observations != null && value != null && "0".equals(root.path("code").asText())
+                        && instId.equals(row.path("instId").asText())) {
+                    long ts = row.path("ts").asLong(0);
+                    if (ts > 0) observations.put(instId, new MarketScout.Rate(value, Instant.ofEpochMilli(ts), Instant.now()));
+                }
+                return value;
             }
         } catch (Exception ex) {
             log.debug("funding rate unavailable instId={} message={}", instId, ex.getMessage());
@@ -1854,7 +1938,8 @@ public class OkxContractScanner {
             BigDecimal volume24h,
             BigDecimal change24h,
             BigDecimal range24hPct,
-            BigDecimal spreadBps
+            BigDecimal spreadBps,
+            Instant observedAt
     ) {
     }
 }

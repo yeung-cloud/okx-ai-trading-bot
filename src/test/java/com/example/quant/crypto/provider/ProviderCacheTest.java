@@ -18,6 +18,22 @@ class ProviderCacheTest {
     }
 
     @Test
+    void optionalPreparationCannotWinAgainstDemandOrPoisonTheNegativeCache() {
+        var store = new ProviderCache<String,String>("sample", Duration.ofMinutes(1), Duration.ofMinutes(1));
+        assertThat(store.prepare("key", k -> {
+            assertThat(store.get(k,ignored -> ProviderResult.fresh("live","test")).data()).isEqualTo("live");
+            return ProviderResult.fresh("superseded","test");
+        })).isTrue();
+        assertThat(store.peek("key").orElseThrow().data()).isEqualTo("live");
+        assertThat(store.prepare("key", k -> { throw new AssertionError(); })).isFalse();
+        store.invalidate("key");
+        assertThat(store.prepare("key", k -> ProviderResult.notFound("missing"))).isTrue();
+        assertThat(store.peek("key")).isEmpty();
+        assertThat(store.prepare("key", k -> ProviderResult.fresh("ready","test"))).isTrue();
+        assertThat(store.get("key", k -> { throw new AssertionError(); }).data()).isEqualTo("ready");
+    }
+
+    @Test
     void freshEntryReturnsFreshQuality() {
         ProviderCache<String, MarketCapSnapshot> cache = new ProviderCache<>(
                 "test", Duration.ofSeconds(60), Duration.ofSeconds(600));

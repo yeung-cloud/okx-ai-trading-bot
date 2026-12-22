@@ -4,7 +4,13 @@ import {
   Bot,
   CandlestickChart,
   ChartNoAxesCombined,
+  ChartColumn,
+  ClipboardList,
+  History,
+  Gauge,
+  FlaskConical,
   KeyRound,
+  Radar,
   LayoutDashboard,
   ListChecks,
   LockKeyhole,
@@ -30,13 +36,19 @@ const trade = [
   { to: '/', label: '总览', icon: LayoutDashboard, end: true },
   { to: '/agents', label: '我的 Agent', icon: Bot },
   { to: '/fund', label: 'AI 量化基金', icon: ChartNoAxesCombined },
+  { to: '/radar', label: '市场雷达', icon: Radar },
   { to: '/contractCandidates', label: 'OKX合约', icon: CandlestickChart },
   { to: '/positions', label: '当前持仓', icon: Wallet },
   { to: '/currentOkxOrders', label: '当前委托/保护单', icon: Timer },
 ];
 
 const review = [
-  { to: '/autoTradeRecords', label: '交易复盘', icon: Activity },
+  { to: '/decisions', label: '决策中心', icon: ClipboardList },
+  { to: '/performance', label: '绩效分析', icon: ChartColumn },
+  { to: '/replay', label: '交易复盘', icon: History },
+  { to: '/shadow', label: '影子研究', icon: FlaskConical },
+  { to: '/latency', label: '交易性能监控', icon: Gauge },
+  { to: '/autoTradeRecords', label: '自动交易记录', icon: Activity },
   { to: '/autoTradeLifecycle', label: '生命周期', icon: Waypoints },
   { to: '/closePositionRecords', label: '平仓记录', icon: Bookmark },
 ];
@@ -114,7 +126,7 @@ function UserMenu() {
             <button type="button" className="flex h-9 w-full items-center gap-2 rounded-lg px-2 text-left text-[13px] hover:bg-sunken" onClick={() => { setOpen(false); navigate('/security'); }}>
               <LockKeyhole size={14} /> {t('账号安全')}
             </button>
-            <button type="button" className="flex h-9 w-full items-center rounded-lg px-2 text-left text-[13px] hover:bg-sunken" onClick={() => void logout()}>
+            <button type="button" className="flex h-9 w-full items-center rounded-lg px-2 text-left text-[13px] hover:bg-sunken" onClick={() => void logout({ explicit: true })}>
               {t('退出登录')}
             </button>
           </div>
@@ -147,7 +159,13 @@ function MobileNav() {
   const moreItems = [
     { label: 'AI 量化基金', path: '/fund', icon: ChartNoAxesCombined },
     { label: '当前委托/保护单', path: '/currentOkxOrders', icon: Timer },
-    { label: '交易复盘', path: '/autoTradeRecords', icon: Activity },
+    { label: '市场雷达', path: '/radar', icon: Radar },
+    { label: '决策中心', path: '/decisions', icon: ClipboardList },
+    { label: '绩效分析', path: '/performance', icon: ChartColumn },
+    { label: '交易复盘', path: '/replay', icon: History },
+    { label: '影子研究', path: '/shadow', icon: FlaskConical },
+    { label: '交易性能监控', path: '/latency', icon: Gauge },
+    { label: '自动交易记录', path: '/autoTradeRecords', icon: Activity },
     { label: '生命周期', path: '/autoTradeLifecycle', icon: Waypoints },
     { label: '平仓记录', path: '/closePositionRecords', icon: Bookmark },
     { label: '账户与风控', path: '/account-risk', icon: ScrollText },
@@ -245,11 +263,11 @@ export function AppLayout({ children }: { children?: ReactNode }) {
           <Sidebar />
         </div>
         <div className="min-w-0 pb-20 md:pb-0">
-          <header className="sticky top-0 z-20 flex h-[54px] items-center justify-end gap-1.5 border-b border-line bg-canvas/90 px-3 backdrop-blur-md sm:gap-3.5 sm:px-8 md:px-9">
+          <header className="sticky top-0 z-20 flex h-[54px] items-center justify-end gap-0.5 border-b border-line bg-canvas/90 px-3 backdrop-blur-md sm:gap-3.5 sm:px-8 md:px-9">
             <button type="button" className="mr-auto inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl py-1 pl-1 pr-2 text-[14px] font-semibold hover:bg-sunken md:hidden" onClick={() => setDrawer(true)}>
               <Menu size={17} className="text-muted" />
               <BrandMark tone="forest" size={20} />
-              <span className="font-serif text-[16px] font-medium tracking-[-0.02em] text-ink">Quant Desk</span>
+              <span className="hidden sm:inline font-serif text-[16px] font-medium tracking-[-0.02em] text-ink">Quant Desk</span>
             </button>
             <RuntimeStatusBar />
             <LanguageSwitch />

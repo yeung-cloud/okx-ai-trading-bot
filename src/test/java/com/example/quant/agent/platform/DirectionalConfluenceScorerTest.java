@@ -27,6 +27,7 @@ class DirectionalConfluenceScorerTest {
 
     @BeforeEach void market() {
         agent.setId(6L);
+        agent.setUserName("alice");
         structure(MacroBias.RANGE_BIAS, DirectionSetupType.NONE, "WAIT", 0.5, true, false);
         when(flows.analyzeBoth(symbol, null, now)).thenReturn(new DirectionalFlowAndAnchorAnalyzer.Both(flat, flat));
         when(news.compare(symbol, now, 0, 0)).thenReturn(new NewsDirectionGuard.Comparison(neutral, neutral, null));
@@ -229,7 +230,7 @@ class DirectionalConfluenceScorerTest {
     @Test void twoRecentLossesRemoveOnlyThatDirectionsEntireRegimeScore() {
         var loss = new SingleSymbolTradeRecordEntity();
         loss.setRealizedPnlUsdt(BigDecimal.ONE.negate());
-        when(trades.visibleSettlements(6L, "LONG", now.minusSeconds(7200), now,
+        when(trades.strategySettlements(6L, "alice", "PAPER", "LONG", now.minusSeconds(7200), now,
                 org.springframework.data.domain.PageRequest.of(0, 2))).thenReturn(List.of(loss, loss), List.of(loss));
         var afterTwo = evaluate("LONG", false);
         assertThat(afterTwo.longSide().regime()).isZero();

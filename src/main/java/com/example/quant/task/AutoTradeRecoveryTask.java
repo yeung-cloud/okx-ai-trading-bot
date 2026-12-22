@@ -1,6 +1,9 @@
 package com.example.quant.task;
 
 import com.example.quant.account.ClosePositionRecoveryService;
+import com.example.quant.account.JpaOkxCredentialRepository;
+import com.example.quant.account.OkxCredentialStore;
+import com.example.quant.agent.platform.SingleSymbolAccountLock;
 import com.example.quant.agent.budget.AutoTradeBudgetService;
 import com.example.quant.agent.budget.BudgetReservation;
 import com.example.quant.agent.budget.BudgetReservationStatus;
@@ -21,20 +24,34 @@ import java.time.Instant;
 import java.time.Duration;
 import java.util.EnumSet;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
 public class AutoTradeRecoveryTask {
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.example.quant.latency.ProtectionHeartbeat heartbeats;
     private String exchangeMode = "UNKNOWN";
+    private boolean writesEnabled;
+    private SingleSymbolAccountLock accountLock;
+    @Autowired
+    private com.example.quant.risk.DailyRiskService dailyClaims;
+    private JpaOkxCredentialRepository bindings;
+
+    @Autowired
+    void configureRecoverySafety(SingleSymbolAccountLock lock, JpaOkxCredentialRepository bindings) {
+        this.accountLock = lock;
+        this.bindings = bindings;
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     void configureExchangeMode(com.example.quant.config.TradingProperties properties) {
         exchangeMode = properties.mode().name();
+        writesEnabled = properties.mode().writesEnabled();
     }
 
     private static final Logger log = LoggerFactory.getLogger(AutoTradeRecoveryTask.class);
@@ -134,11 +151,7 @@ public class AutoTradeRecoveryTask {
         this.pendingOrderRepository = pendingOrderRepository;
     }
 
-    @Scheduled(
-            fixedRateString = "${quant.agent.recovery.interval-seconds:30}",
-            initialDelayString = "${quant.agent.recovery.interval-seconds:30}",
-            timeUnit = TimeUnit.SECONDS
-    )
+    /** Synchronous entry for direct callers. RecoveryDispatch owns the isolated fixed-rate schedule. */
     public void runScheduled() {
         runOnce();
         recoverActiveAgentOwners();
@@ -147,60 +160,109 @@ public class AutoTradeRecoveryTask {
     private static final Set<String> ACTIVE_LIFECYCLE_ORDER_STATUSES = Set.of(
             OrderStatus.BUDGET_RESERVED.name(),
             OrderStatus.CONFIRMING.name(),
+            OrderStatus.CONFIRMED.name(),
             OrderStatus.SUBMITTING.name(),
             OrderStatus.UNKNOWN_SUBMIT_STATUS.name(),
             OrderStatus.SUBMITTED.name(),
+            OrderStatus.ENTRY_FILLED.name(),
+            OrderStatus.PROTECTION_PENDING.name(),
+            OrderStatus.PROTECTION_FAILED.name(),
+            OrderStatus.PROTECTION_REPLAN_REQUIRED.name(),
+            OrderStatus.PROTECTION_RULES_STALE.name(),
+            OrderStatus.CLOSE_SUBMITTED.name(),
+            OrderStatus.CLOSED_RECONCILING.name(),
+            OrderStatus.SIDEWAYS_TIMEOUT.name(),
+            OrderStatus.MAX_HOLD_TIMEOUT.name(),
+            OrderStatus.EMERGENCY_ATTENTION_REQUIRED.name(),
             OrderStatus.PROTECTION_SUBMITTED.name(),
             OrderStatus.ACTIVE.name(),
             OrderStatus.ACTIVE_WITH_TP_WARNING.name(),
             OrderStatus.SIDEWAYS_TIMEOUT_TP_ADJUSTED.name()
     );
 
+    private static final Set<String> PRIVATE_RECOVERY_STATUSES = ACTIVE_LIFECYCLE_ORDER_STATUSES.stream()
+            .filter(status -> !preSubmission(status))
+            .collect(java.util.stream.Collectors.toUnmodifiableSet());
+
+    private static boolean preSubmission(String status) {
+        return OrderStatus.BUDGET_RESERVED.name().equals(status)
+                || OrderStatus.CONFIRMING.name().equals(status)
+                || OrderStatus.CONFIRMED.name().equals(status)
+                || OrderStatus.PENDING_CONFIRM.name().equals(status);
+    }
+
     void recoverActiveAgentOwners() {
-        if (!agentProperties.recovery().enabled()) {
-            return;
+        if (!agentProperties.recovery().enabled()) return;
+        String primary = systemControlService == null ? "" : systemControlService.autoTradeOwnerUsername();
+        forEachAdditionalOwner(primary, owner -> {
+            try {
+                runOnceForOwner(owner);
+            } catch (RuntimeException ex) {
+                reportFailure(owner, ex);
+            }
+        });
+    }
+
+    void forEachScheduledOwner(Consumer<String> offer) {
+        if (!agentProperties.recovery().enabled()) return;
+        String primary = null;
+        try {
+            primary = systemControlService.autoTradeOwnerUsername();
+            if (hasText(primary)) offer.accept(primary);
+            else recordRecoveryFailed(null, null, "AUTO_TRADE_OWNER_MISSING", "autoTradeOwnerUsername missing");
+        } catch (RuntimeException failure) {
+            reportFailure(null, failure);
         }
-        String primaryOwner = systemControlService == null ? "" : systemControlService.autoTradeOwnerUsername();
+        forEachAdditionalOwner(primary, offer);
+    }
+
+    private void forEachAdditionalOwner(String primaryOwner, Consumer<String> offer) {
         java.util.LinkedHashSet<String> ownersToRecover = new java.util.LinkedHashSet<>();
         if (tradingAgentRepository != null) {
-            tradingAgentRepository.findByStatusOrderByUpdatedAtAsc(com.example.quant.agent.platform.TradingAgentStatus.RUNNING)
+            discover(() -> tradingAgentRepository.findByStatusOrderByUpdatedAtAsc(com.example.quant.agent.platform.TradingAgentStatus.RUNNING)
                     .stream()
                     .filter(agent -> agent.getRunMode() != com.example.quant.agent.platform.TradingAgentRunMode.PAPER)
                     .map(com.example.quant.agent.platform.TradingAgentEntity::getUserName)
                     .filter(AutoTradeRecoveryTask::hasText)
-                    .forEach(ownersToRecover::add);
+                    .forEach(ownersToRecover::add));
         }
         // 即使所有 Agent 已暂停或删除，只要账户仍有未平持仓或未完结订单，仍必须继续执行生命周期保护与超时平仓
         if (exchangePositionRepository != null) {
-            exchangePositionRepository.findByOwnershipNot("CLOSED").stream()
+            discover(() -> exchangePositionRepository.findByOwnershipNot("CLOSED").stream()
                     .filter(row -> exchangeMode.equals(row.getExchangeMode()))
-                    .filter(pos -> pos.getSize() != null && pos.getSize().signum() > 0)
+                    .filter(pos -> pos.getSize() != null && pos.getSize().signum() != 0)
                     .map(com.example.quant.account.ExchangePositionEntity::getUserName)
                     .filter(AutoTradeRecoveryTask::hasText)
-                    .forEach(ownersToRecover::add);
+                    .forEach(ownersToRecover::add));
         }
         if (pendingOrderRepository != null) {
-            pendingOrderRepository.findByStatusIn(ACTIVE_LIFECYCLE_ORDER_STATUSES).stream()
+            discover(() -> pendingOrderRepository.findByStatusIn(ACTIVE_LIFECYCLE_ORDER_STATUSES).stream()
                     .filter(row -> exchangeMode.equals(row.getExchangeMode()))
                     .map(com.example.quant.order.PendingOrderEntity::getUserName)
                     .filter(AutoTradeRecoveryTask::hasText)
-                    .forEach(ownersToRecover::add);
+                    .forEach(ownersToRecover::add));
         }
         if (closePositionRecoveryService != null) {
-            closePositionRecoveryService.ownersWithUnresolvedCloses().stream()
+            discover(() -> closePositionRecoveryService.ownersWithUnresolvedCloses().stream()
                     .filter(AutoTradeRecoveryTask::hasText)
-                    .forEach(ownersToRecover::add);
+                    .forEach(ownersToRecover::add));
         }
-        ownersToRecover.stream()
-                .filter(user -> !user.equals(primaryOwner))
-                .forEach(user -> {
-                    try {
-                        runOnceForOwner(user);
-                    } catch (RuntimeException ex) {
-                        log.warn("Isolated agent recovery failed for user={}: {}", user, ex.getMessage());
-                        recordRecoveryFailed(user, null, "AGENT_USER_RECOVERY_FAILED", ex.getMessage());
-                    }
-                });
+        ownersToRecover.remove(primaryOwner);
+        ownersToRecover.forEach(offer);
+    }
+
+    private void discover(Runnable source) {
+        try {
+            source.run();
+        } catch (RuntimeException ex) {
+            reportFailure(null, ex);
+        }
+    }
+
+    void reportFailure(String owner, RuntimeException ex) {
+        String cause = ex.getClass().getSimpleName();
+        log.warn("AutoTrade recovery failed cause={}", cause);
+        recordRecoveryFailed(owner, null, "AGENT_USER_RECOVERY_FAILED", cause);
     }
 
     public RecoveryResult runOnce() {
@@ -216,7 +278,7 @@ public class AutoTradeRecoveryTask {
                 return new RecoveryResult(0, 0, 1, 0, false);
             }
             try {
-                return AuthUserContext.callAs(ownerUsername, () -> runOnceAsOwner(now));
+                return runOnceForOwner(ownerUsername);
             } catch (RuntimeException ex) {
                 log.warn("AutoTrade recovery skipped for owner={} because recovery context failed: {}",
                         ownerUsername, ex.getMessage(), ex);
@@ -224,7 +286,8 @@ public class AutoTradeRecoveryTask {
                 return new RecoveryResult(0, 0, 1, 0, false);
             }
         }
-        return runOnceAsOwner(now);
+        if (writesEnabled) return runOnceForOwner(AuthUserContext.currentUsername().orElse(""));
+        return runOnceAsOwner(now, false);
     }
 
     public RecoveryResult runOnceForOwner(String ownerUsername) {
@@ -234,7 +297,64 @@ public class AutoTradeRecoveryTask {
         if (!hasText(ownerUsername)) {
             return new RecoveryResult(0, 0, 1, 0, false);
         }
-        return AuthUserContext.callAs(ownerUsername, () -> runOnceAsOwner(Instant.now()));
+        RecoveryResult result = runOnceForOwner(ownerUsername.trim(), false, () -> true);
+        return result == null ? new RecoveryResult(0, 0, 1, 0, false) : result;
+    }
+
+    /** False only on a busy account. The dispatch lane keeps that wake-up for a later turn. */
+    boolean recoverDispatched(String owner, boolean privatePulse, BooleanSupplier current) {
+        if (!agentProperties.recovery().enabled() || !hasText(owner) || !owner.equals(owner.trim())
+                || !current.getAsBoolean() || privatePulse && !writesEnabled) return true;
+        if (privatePulse && !AuthUserContext.callAs(owner, () -> needsPrivateRecovery(owner))) return true;
+        return runOnceForOwner(owner, privatePulse, current) != null;
+    }
+
+    // A fixed-symbol agent has its own protection lane. Avoid taking its entry lock for unrelated
+    // balance/position traffic. The periodic pass still covers every owner, including paused agents.
+    private boolean needsPrivateRecovery(String owner) {
+        return pendingOrderRepository.countByUserNameAndExchangeModeAndStatusIn(
+                    owner, exchangeMode, PRIVATE_RECOVERY_STATUSES) > 0
+                || closePositionRecoveryService.unresolvedCloseIntentCount() > 0
+                || exchangePositionRepository.findByUserName(owner).stream()
+                    .anyMatch(row -> owner.equals(row.getUserName()) && exchangeMode.equals(row.getExchangeMode())
+                            && !"CLOSED".equals(row.getOwnership()) && row.getSize() != null && row.getSize().signum() != 0
+                            && !"SINGLE_SYMBOL_AGENT_MANAGED".equals(row.getReason()));
+    }
+
+    private RecoveryResult runOnceForOwner(String owner, boolean privatePulse, BooleanSupplier current) {
+        try (var priority = com.example.quant.crypto.OkxRequestPriority.protection(true)) {
+            return recoverWithPriority(owner,privatePulse,current);
+        }
+    }
+
+    private RecoveryResult recoverWithPriority(String owner, boolean privatePulse, BooleanSupplier current) {
+        return AuthUserContext.callAs(owner, () -> {
+            // Standalone in-memory callers have no Spring infrastructure. Production injection is required.
+            if (accountLock == null) {
+                if (writesEnabled) throw new IllegalStateException("RECOVERY_ACCOUNT_LOCK_REQUIRED");
+                return runOnceAsOwner(Instant.now(), false);
+            }
+            return accountLock.run(owner, () -> {
+                if (!current.getAsBoolean()) return new RecoveryResult(0, 0, 0, 0, false);
+                if (!writesEnabled) return refreshedRecovery(false);
+                var ids = bindings.activeBindingIds(owner);
+                if (ids != null && ids.size() == 1 && ids.get(0) != null) {
+                    return AuthUserContext.withBoundOkxAccount(owner, () -> refreshedRecovery(privatePulse));
+                }
+                // Environment credentials are valid only for a never-bound, legacy system owner.
+                if (!privatePulse && ids != null && ids.isEmpty() && OkxCredentialStore.SYSTEM_USER.equals(owner)
+                        && !bindings.existsByUserName(owner)) return refreshedRecovery(false);
+                log.warn("AutoTrade recovery requires a unique active binding");
+                recordRecoveryFailed(owner, null, "RECOVERY_BINDING_UNAVAILABLE",
+                        "未取得唯一有效账户绑定，保留未决意图");
+                return new RecoveryResult(0, 0, 1, 0, false);
+            });
+        });
+    }
+
+    private RecoveryResult refreshedRecovery(boolean privatePulse) {
+        pendingOrderService.refreshForRecovery();
+        return runOnceAsOwner(Instant.now(), privatePulse);
     }
 
     /** Active pre-canonical lifecycles are not reconstructed from legacy fields. */
@@ -266,21 +386,34 @@ public class AutoTradeRecoveryTask {
                 ? 0 : closePositionRecoveryService.unresolvedCloseIntentCount();
     }
 
-    private RecoveryResult runOnceAsOwner(Instant now) {
+    private RecoveryResult runOnceAsOwner(Instant now, boolean privatePulse) {
         int expiredOrders = 0;
         int releasedReservations = 0;
         int attentionRequired = 0;
         int recoveredUnknownSubmits = 0;
-        boolean exchangeSynchronized = syncCurrentOkxOrders();
-        for (PendingOrder order : pendingOrderService.allOrders()) {
-        synchronized (order) {
+        var pending = pendingOrderService.allOrders();
+        int missingEntries = repairAcknowledgedEntries(pending);
+        attentionRequired += missingEntries;
+        // The ordinary synchronizer can now fetch terminal fills in this same recovery pass.
+        boolean exchangeSynchronized = syncCurrentOkxOrders() && missingEntries == 0;
+        String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
+        for (PendingOrder order : pending) {
+            // Confirmation takes the order monitor before acquiring the account lock. Never wait
+            // for its risk checks while holding that account lock.
+            if (pendingOrderService.isConfirming(owner, order.id())
+                    || privatePulse && preSubmission(order.status().name())) continue;
+            synchronized (order) {
                 // CONFIRMING is persisted before risk checks and before any exchange call.
                 // A restart in this state can therefore safely resume from the existing reservation.
-                if (order.status() == OrderStatus.CONFIRMING) {
-                    order.transition(OrderStatus.CONFIRMING, OrderStatus.BUDGET_RESERVED);
-                }
-                if (order.status() == OrderStatus.CONFIRMED) {
-                    order.transition(OrderStatus.CONFIRMED, OrderStatus.BUDGET_RESERVED);
+                if (order.status() == OrderStatus.CONFIRMING || order.status() == OrderStatus.CONFIRMED) {
+                    try {
+                        if (dailyClaims != null) dailyClaims.releaseDefinitiveFailure(owner,order.id().toString(),now);
+                        order.transition(order.status(), OrderStatus.BUDGET_RESERVED);
+                    } catch (RuntimeException incomplete) {
+                        attentionRequired++;
+                        log.warn("Pre-submit recovery incomplete order={} type={}",order.id(),incomplete.getClass().getSimpleName());
+                        continue;
+                    }
                 }
                 if (isReservablePendingStatus(order.status()) && order.isExpired(now)) {
                     order.markExpired();
@@ -318,21 +451,53 @@ public class AutoTradeRecoveryTask {
                 }
             }
         }
-        if (lifecycleService != null) {
-            lifecycleService.runOnce(now);
+        try {
+            if (lifecycleService != null) lifecycleService.runOnce(now);
+        } finally {
+            if (closePositionRecoveryService != null) closePositionRecoveryService.runOnce(now);
         }
-        if (closePositionRecoveryService != null) {
-            closePositionRecoveryService.runOnce(now);
+        if (heartbeats != null && writesEnabled && currentOrderSyncService != null && lifecycleService != null
+                && exchangeSynchronized && attentionRequired == 0) {
+            heartbeats.ordinary(owner,exchangeMode);
         }
         return new RecoveryResult(expiredOrders, releasedReservations, attentionRequired, recoveredUnknownSubmits,
                 exchangeSynchronized);
+    }
+
+    private int repairAcknowledgedEntries(java.util.List<PendingOrder> pending) {
+        if (okxTradeAdapter == null || AuthUserContext.currentUsername().isEmpty()) return 0;
+        int unresolved = 0;
+        String owner = AuthUserContext.currentUsername().orElseThrow();
+        for (var order : pending) {
+            if (order.submittedAt() == null || pendingOrderService.isConfirming(owner, order.id())) continue;
+            synchronized (order) {
+                if (order.submittedAt() == null || !hasText(order.externalOrderId())
+                        || !ACTIVE_LIFECYCLE_ORDER_STATUSES.contains(order.status().name())
+                        || order.status() == OrderStatus.UNKNOWN_SUBMIT_STATUS
+                        || order.status() == OrderStatus.SUBMITTING) continue;
+                try {
+                    if (okxTradeAdapter.reconcileAcknowledgedEntry(order)) continue;
+                } catch (RuntimeException failure) {
+                    log.warn("Acknowledged entry awaiting local reconciliation order={} cause={}",
+                            order.id(),failure.getClass().getSimpleName());
+                }
+                unresolved++;
+            }
+        }
+        return unresolved;
     }
 
     private boolean syncCurrentOkxOrders() {
         if (currentOrderSyncService == null) {
             return true;
         }
-        OkxCurrentOrderSyncService.SyncResult result = currentOrderSyncService.syncOnce();
+        OkxCurrentOrderSyncService.SyncResult result;
+        try {
+            result = currentOrderSyncService.syncOnce();
+        } catch (RuntimeException failure) {
+            recordRecoveryFailed(null, null, "CURRENT_OKX_ORDER_SYNC_FAILED", failure.getClass().getSimpleName());
+            return false;
+        }
         if (result == null || result.failed() || result.errorMessage() != null) {
             String message = result == null ? "NULL_SYNC_RESULT" : result.errorMessage();
             log.warn("AutoTrade recovery current OKX order sync failed: {}", message);
@@ -383,36 +548,35 @@ public class AutoTradeRecoveryTask {
     }
 
     private int releaseReservedBudget(PendingOrder order, String reason) {
-        if (order.budgetReservationId() == null) {
-            return 0;
-        }
-        return budgetService.reservation(order.budgetReservationId())
-                .filter(reservation -> reservation.status() == BudgetReservationStatus.RESERVED)
-                .map(reservation -> {
-                    budgetService.release(reservation.reservationId(), reason);
-                    log.warn("AutoTrade recovery released reserved budget: symbol={}, pendingOrderId={}, reservationId={}, reason={}",
-                            order.instId(), order.id(), reservation.reservationId(), reason);
-                    recordEvent(order, TradeEventType.BUDGET_RELEASED, order.status().name(), order.status().name(),
-                            reason, reason, null, order.clientOrderId(), null);
-                    return 1;
-                })
-                .orElse(0);
+        return releaseBudget(order, reason, true);
     }
 
     private int releaseAnyBudget(PendingOrder order, String reason) {
+        return releaseBudget(order, reason, false);
+    }
+
+    private int releaseBudget(PendingOrder order, String reason, boolean reservedOnly) {
         if (order.budgetReservationId() == null) {
             return 0;
         }
-        BudgetReservation before = budgetService.reservation(order.budgetReservationId()).orElse(null);
-        if (before == null || before.status() == BudgetReservationStatus.RELEASED) {
-            return 0;
+        try {
+            BudgetReservation before = budgetService.reservation(order.budgetReservationId()).orElse(null);
+            if (before != null && (before.status() == BudgetReservationStatus.RELEASED
+                    || reservedOnly && before.status() != BudgetReservationStatus.RESERVED)) return 0;
+            if (before != null && budgetService.releaseForOrder(before.reservationId(), order.id(), reason)) {
+                log.warn("AutoTrade recovery released budget: symbol={}, pendingOrderId={}, previousStatus={}, reason={}",
+                        order.instId(), order.id(), before.status(), reason);
+                recordEvent(order, TradeEventType.BUDGET_RELEASED, before.status().name(), "RELEASED",
+                        reason, reason, null, order.clientOrderId(), null);
+                return 1;
+            }
+        } catch (RuntimeException unavailable) {
+            // A failed bookkeeping read must not bypass protection of other positions in this recovery pass.
+            log.warn("Budget release unavailable pendingOrderId={} cause={}", order.id(), unavailable.getClass().getSimpleName());
         }
-        budgetService.release(before.reservationId(), reason);
-        log.warn("AutoTrade recovery released budget: symbol={}, pendingOrderId={}, reservationId={}, previousStatus={}, reason={}",
-                order.instId(), order.id(), before.reservationId(), before.status(), reason);
-        recordEvent(order, TradeEventType.BUDGET_RELEASED, before.status().name(), "RELEASED",
-                reason, reason, null, order.clientOrderId(), null);
-        return 1;
+        recordEvent(order, TradeEventType.RECOVERY_FAILED, order.status().name(), order.status().name(),
+                "BUDGET_RELEASE_UNCONFIRMED", "预算释放尚未确认，等待核账", null, order.clientOrderId(), null);
+        return 0;
     }
 
     private void recordRecoveryFailed(String userName, String instId, String reasonCode, String message) {

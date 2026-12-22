@@ -17,6 +17,7 @@ public interface TradeOrderRepository extends JpaRepository<TradeOrderEntity, Lo
     Optional<TradeOrderEntity> findFirstByUserNameAndClOrdIdAndExchangeMode(String userName, String clOrdId, String exchangeMode);
 
     List<TradeOrderEntity> findByStatus(String status);
+    List<TradeOrderEntity> findByUserNameAndExchangeModeAndFillFactsPendingTrue(String owner, String mode);
 
     long countByUserNameAndStatusInAndExchangeMode(String userName, Collection<String> statuses, String exchangeMode);
 

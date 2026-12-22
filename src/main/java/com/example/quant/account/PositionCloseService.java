@@ -25,6 +25,8 @@ import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class PositionCloseService {
@@ -104,7 +106,14 @@ public class PositionCloseService {
         this.tradeEventService = tradeEventService;
     }
 
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public OrderExecutionResult closePosition(String instId, String posSide, String marginMode) {
+        try (var priority = com.example.quant.crypto.OkxRequestPriority.protection(true)) {
+            return closeWithPriority(instId,posSide,marginMode);
+        }
+    }
+
+    private OrderExecutionResult closeWithPriority(String instId, String posSide, String marginMode) {
         if (!hasText(instId)) {
             throw new IllegalArgumentException("平仓合约不能为空");
         }
@@ -140,37 +149,17 @@ public class PositionCloseService {
         boundOrder.ifPresent(okxTradeAdapter::settleEntryBeforeClose);
         boundOrder.map(PendingOrder::tradePlanId).map(UUID::toString).ifPresent(record::setTradePlanId);
         save(record);
+        OrderExecutionResult result;
         try {
-            OrderExecutionResult result = okxTradeAdapter.closePosition(
+            result = okxTradeAdapter.closePosition(
                     position.instId(), position.posSide(), closeMarginMode, closeClOrdId,
                     TradingOperationContext.of(TradingOperationType.CLOSE_POSITION,
                             record.getUserName(), record.getPendingOrderId(),
                             boundOrder.map(PendingOrder::tradePlanId).map(UUID::toString).orElse("MANUAL_CLOSE"))
                             .withDirection(closePosSide));
-            record.setCloseOrderId(result.externalOrderId());
-            if (positionReconciliationService != null) {
-                try {
-                    PositionReconciliationService.Result rec = positionReconciliationService.reconcile();
-                    if (tradingReadinessService != null && rec.unmanagedPositions() == 0) {
-                        tradingReadinessService.updateStartup(
-                                com.example.quant.system.TradingEngineState.READY, "MANUAL_CLOSE_RECONCILED");
-                    }
-                } catch (Exception recEx) {
-                    log.warn("Post-manual-close reconciliation warning: {}", recEx.getMessage());
-                }
-            }
-            record.setStatus("CLOSE_SUBMITTED");
-            record.setRequestSent(true);
-            record.setErrorClass(null);
-            record.setRecoveryResult("ACK_SUBMITTED");
-            record.setUpdatedAt(Instant.now());
-            boundOrder.ifPresent(order -> order.markCloseSubmitted(
-                    result.externalOrderId(), "MANUAL_CLOSE_SUBMITTED"));
-            save(record);
-            recordManualCloseSubmitted(record);
-            return result;
+            requireSubmission(result);
         } catch (RuntimeException ex) {
-            boolean beforeSend = beforeSendFailure(ex);
+            boolean beforeSend = ex instanceof OrderNotSubmittedException;
             boolean rejected = ex instanceof OkxApiRejectedException;
             record.setStatus(beforeSend ? "CLOSE_FAILED_BEFORE_SEND" : rejected ? "CLOSE_REJECTED" : "CLOSE_SUBMIT_UNKNOWN");
             record.setRequestSent(!beforeSend);
@@ -184,6 +173,27 @@ public class PositionCloseService {
             save(record);
             throw ex;
         }
+        record.setCloseOrderId(result.externalOrderId());
+        record.setStatus("CLOSE_SUBMITTED");
+        record.setRequestSent(true);
+        record.setErrorClass(null);
+        record.setRecoveryResult("ACK_SUBMITTED");
+        record.setUpdatedAt(Instant.now());
+        boundOrder.ifPresent(order -> order.markCloseSubmitted(result.externalOrderId(), "MANUAL_CLOSE_SUBMITTED"));
+        save(record);
+        if (positionReconciliationService != null) {
+            try {
+                PositionReconciliationService.Result rec = positionReconciliationService.reconcile();
+                if (tradingReadinessService != null && rec.unmanagedPositions() == 0) {
+                    tradingReadinessService.updateStartup(
+                            com.example.quant.system.TradingEngineState.READY, "MANUAL_CLOSE_RECONCILED");
+                }
+            } catch (Exception recEx) {
+                log.warn("Post-manual-close reconciliation warning: {}", recEx.getMessage());
+            }
+        }
+        recordManualCloseSubmitted(record);
+        return result;
     }
 
     /**
@@ -192,19 +202,42 @@ public class PositionCloseService {
      * deterministic so an UNKNOWN response is recovered by the existing close
      * reconciliation flow instead of submitting a second close order.
      */
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public OrderExecutionResult closePositionForSafety(PendingOrder order, PositionSummary position, String reason) {
-        if (order == null || position == null || decimal(position.size()).signum() == 0) {
+        try (var priority = com.example.quant.crypto.OkxRequestPriority.protection(true)) {
+            return closeSafetyWithPriority(order,position,reason);
+        }
+    }
+
+    private OrderExecutionResult closeSafetyWithPriority(PendingOrder order, PositionSummary position, String reason) {
+        if (order == null || position == null || !PositionSideMatcher.matches(order.instId(), order.posSide(),
+                order.side(), position) || hasText(position.marginMode()) && hasText(order.tdMode())
+                && !position.marginMode().equalsIgnoreCase(order.tdMode())) {
             throw new IllegalArgumentException("安全减仓要求已有正向持仓");
         }
+        if (closePositionRecordRepository == null) throw new IllegalStateException("SAFETY_CLOSE_STORE_UNAVAILABLE");
         String username = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
         String safetyReason = hasText(reason) ? reason : "CANONICAL_SL_UNEXPRESSIBLE_AFTER_ENTRY";
-        String closeClOrdId = safetyCloseClientOrderId(order, safetyReason);
+        String closeClOrdId = safetyCloseClientOrderId(order);
         Instant attemptAt = Instant.now();
-        ClosePositionRecordEntity existing = closePositionRecordRepository == null ? null
-                : closePositionRecordRepository.findByUserNameAndCloseClOrdIdAndExchangeMode(username, closeClOrdId, exchangeMode).orElse(null);
+        ClosePositionRecordEntity existing = closePositionRecordRepository
+                .findByUserNameAndCloseClOrdIdAndExchangeMode(username, closeClOrdId, exchangeMode)
+                .or(() -> closePositionRecordRepository.findByUserNameAndPendingOrderIdOrderByCreatedAtDesc(
+                        username, order.id().toString()).stream()
+                        .filter(row -> exchangeMode.equals(row.getExchangeMode())).findFirst())
+                .orElse(null);
         if (existing != null) {
-            if (List.of("CLOSE_SUBMITTING", "CLOSE_SUBMIT_UNKNOWN", "CLOSE_SUBMITTED", "CLOSED")
-                    .contains(existing.getStatus())) {
+            if (!username.equals(existing.getUserName()) || !exchangeMode.equals(existing.getExchangeMode())
+                    || !order.id().toString().equals(existing.getPendingOrderId())
+                    || !PositionSideMatcher.matches(existing.getInstId(), existing.getPosSide(), order.side(), position)
+                    || !hasText(existing.getMarginMode())
+                    || !existing.getMarginMode().equalsIgnoreCase(hasText(position.marginMode()) ? position.marginMode() : order.tdMode())) {
+                throw new IllegalStateException("SAFETY_CLOSE_IDENTITY_MISMATCH");
+            }
+            if ("CLOSE_SUBMITTING".equals(existing.getStatus()) || "CLOSE_SUBMIT_UNKNOWN".equals(existing.getStatus())) {
+                return OrderExecutionResult.unknown("SAFETY_CLOSE_QUERY_REQUIRED");
+            }
+            if ("CLOSE_SUBMITTED".equals(existing.getStatus()) || "CLOSED".equals(existing.getStatus())) {
                 return OrderExecutionResult.submitted(existing.getCloseOrderId(),
                         "SAFETY_CLOSE_ALREADY_RECORDED: " + safetyReason);
             }
@@ -213,14 +246,23 @@ public class PositionCloseService {
             }
             if ("EMERGENCY_ATTENTION_REQUIRED".equals(existing.getStatus())
                     || existing.getRetryCount() >= SAFETY_CLOSE_MAX_ATTEMPTS) {
-                existing.setStatus("EMERGENCY_ATTENTION_REQUIRED");
-                existing.setNextAttemptAt(null);
-                existing.setUpdatedAt(attemptAt);
-                save(existing);
                 throw new IllegalStateException("SAFETY_CLOSE_RETRY_EXHAUSTED: " + safetyReason);
+            }
+            // Old text-derived NOT_SENT classifications cannot authorize a new POST.
+            if (!"SAFETY".equals(existing.getSource()) || !closeClOrdId.equals(existing.getCloseClOrdId())
+                    || !"CLOSE_FAILED_BEFORE_SEND".equals(existing.getStatus())
+                    || !Boolean.FALSE.equals(existing.getRequestSent()) || existing.getCloseOrderId() != null
+                    || !"LOCAL_VALIDATION".equals(existing.getErrorClass())
+                    || !"SAFETY_NOT_SENT_CONFIRMED".equals(existing.getRecoveryResult())
+                    || existing.getRetryCount() < 1 || existing.getNextAttemptAt() == null
+                    || existing.getNextAttemptAt().isAfter(attemptAt)
+                    || closePositionRecordRepository.claimSafetyRetry(existing.getId(), existing.getRetryCount(),
+                            SAFETY_CLOSE_MAX_ATTEMPTS, attemptAt) != 1) {
+                throw new IllegalStateException("SAFETY_CLOSE_RETRY_NOT_CLAIMED");
             }
             existing.setStatus("CLOSE_SUBMITTING");
             existing.setRequestSent(false);
+            existing.setErrorClass(null);
             existing.setErrorMessage(safetyReason);
             existing.setRecoveryResult("SAFETY_RETRY_CLAIMED");
             existing.setRetryCount(existing.getRetryCount() + 1);
@@ -234,6 +276,7 @@ public class PositionCloseService {
         if (existing == null) {
             record.setRetryCount(1);
             record.setLastAttemptAt(attemptAt);
+            save(record);
         }
         try {
             okxTradeAdapter.settleEntryBeforeClose(order);
@@ -241,29 +284,19 @@ public class PositionCloseService {
             // An unresolved entry must not prevent emergency reduction of existing exposure.
             log.warn("Emergency close requires entry reconciliation pendingOrderId={}", order.id(), entryFailure);
         }
-        save(record);
+        OrderExecutionResult result;
         try {
-            OrderExecutionResult result = okxTradeAdapter.closePosition(
+            result = okxTradeAdapter.closePosition(
                     position.instId(), position.posSide(),
                     hasText(position.marginMode()) ? position.marginMode() : order.tdMode(),
                     closeClOrdId,
                     TradingOperationContext.of(TradingOperationType.CLOSE_POSITION,
                             username, order.id().toString(),
                             order.tradePlanId() == null ? null : order.tradePlanId().toString()).withDirection(order.posSide()));
-            record.setCloseOrderId(result.externalOrderId());
-            record.setStatus("CLOSE_SUBMITTED");
-            record.setRequestSent(true);
-            record.setErrorClass(null);
-            record.setRecoveryResult("SAFETY_CLOSE_ACK_SUBMITTED");
-            record.setErrorMessage(safetyReason);
-            record.setNextAttemptAt(null);
-            record.setUpdatedAt(attemptAt);
-            order.markCloseSubmitted(result.externalOrderId(), safetyReason);
-            save(record);
-            return result;
+            requireSubmission(result);
         } catch (RuntimeException ex) {
-            boolean beforeSend = beforeSendFailure(ex);
-            boolean rejected = exchangeRejected(ex);
+            boolean beforeSend = ex instanceof OrderNotSubmittedException;
+            boolean rejected = ex instanceof OkxApiRejectedException;
             boolean retryable = beforeSend && retryableSafetyFailure(ex);
             boolean exhausted = record.getRetryCount() >= SAFETY_CLOSE_MAX_ATTEMPTS;
             record.setStatus(retryable && !exhausted ? "CLOSE_FAILED_BEFORE_SEND"
@@ -271,7 +304,7 @@ public class PositionCloseService {
             record.setRequestSent(!beforeSend);
             record.setErrorClass(beforeSend ? "LOCAL_VALIDATION"
                     : rejected ? "EXCHANGE_REJECTED" : "UNKNOWN_AFTER_SEND");
-            record.setRecoveryResult(retryable && !exhausted ? "SAFETY_RETRY_SCHEDULED"
+            record.setRecoveryResult(retryable && !exhausted ? "SAFETY_NOT_SENT_CONFIRMED"
                     : beforeSend ? "SAFETY_TERMINAL_ATTENTION"
                     : rejected ? "SAFETY_TERMINAL_REJECTED" : "SAFETY_QUERY_REQUIRED");
             record.setErrorMessage(safetyReason + ": " + compact(ex.getMessage()));
@@ -279,7 +312,9 @@ public class PositionCloseService {
             record.setNextAttemptAt(retryable && !exhausted
                     ? attemptAt.plusSeconds(SAFETY_CLOSE_RETRY_BACKOFF_SECONDS) : null);
             record.setUpdatedAt(attemptAt);
-            if (beforeSend) {
+            if (rejected) {
+                order.markEmergencyAttentionRequired("SAFETY_CLOSE_REJECTED: " + safetyReason);
+            } else if (beforeSend) {
                 order.markEmergencyAttentionRequired((retryable && !exhausted
                         ? "SAFETY_CLOSE_RETRYABLE_NOT_SENT: " : "SAFETY_CLOSE_NOT_SENT: ") + safetyReason);
             } else {
@@ -288,6 +323,17 @@ public class PositionCloseService {
             save(record);
             throw ex;
         }
+        record.setCloseOrderId(result.externalOrderId());
+        record.setStatus("CLOSE_SUBMITTED");
+        record.setRequestSent(true);
+        record.setErrorClass(null);
+        record.setRecoveryResult("SAFETY_CLOSE_ACK_SUBMITTED");
+        record.setErrorMessage(safetyReason);
+        record.setNextAttemptAt(null);
+        record.setUpdatedAt(Instant.now());
+        order.markCloseSubmitted(result.externalOrderId(), safetyReason);
+        save(record);
+        return result;
     }
 
     private static boolean retryableSafetyFailure(RuntimeException ex) {
@@ -364,11 +410,9 @@ public class PositionCloseService {
         return "CLOSE" + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
     }
 
-    private static String safetyCloseClientOrderId(PendingOrder order, String reason) {
-        String reasonCode = reason == null ? "SLU"
-                : reason.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
-        reasonCode = reasonCode.length() <= 3 ? reasonCode : reasonCode.substring(0, 3);
-        return "SAFE" + order.id().toString().replace("-", "").substring(0, 24) + reasonCode;
+    private static String safetyCloseClientOrderId(PendingOrder order) {
+        // Preserve the canonical stop id across restarts, even if the reported failure changes.
+        return "SAFE" + order.id().toString().replace("-", "").substring(0, 24) + "CAN";
     }
 
     private Optional<PendingOrder> bindAutoTradeReference(ClosePositionRecordEntity record, PositionSummary position) {
@@ -471,18 +515,9 @@ public class PositionCloseService {
         return value.length() <= 500 ? value : value.substring(0, 500);
     }
 
-    private static boolean beforeSendFailure(RuntimeException ex) {
-        String message = ex == null ? "" : String.valueOf(ex.getMessage()).toLowerCase();
-        return ex instanceof OrderNotSubmittedException || message.contains("未发送") || message.contains("未向交易所发送") || message.contains("not sent")
-                || message.contains("position_not_confirmed")
-                || message.contains("trading_mode_mismatch")
-                || message.contains("owner_mismatch")
-                || message.contains("reduction_");
-    }
-
-    private static boolean exchangeRejected(RuntimeException ex) {
-        String message = ex == null ? "" : String.valueOf(ex.getMessage()).toLowerCase();
-        return message.contains("okx code=") || message.contains("okx http ")
-                || message.contains("s_code=") || message.contains("smsg=");
+    private static void requireSubmission(OrderExecutionResult result) {
+        if (result == null || !result.submitted() || result.unknown() || result.partiallyFilled()) {
+            throw new IllegalStateException("CLOSE_RESULT_UNKNOWN");
+        }
     }
 }

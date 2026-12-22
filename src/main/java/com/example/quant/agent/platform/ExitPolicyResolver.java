@@ -47,6 +47,40 @@ public class ExitPolicyResolver {
 
     record EntryPolicy(ExitPolicy policy, String reason) {}
 
+    /** 只读取已解析的策略、成本和手填值。没有模型建议时也能冻结完整的交易参数。 */
+    static EntryPolicy forProgramTrade(TradingAgentEntity agent, ExitPolicy configured) {
+        if (configured == null) return new EntryPolicy(null, "缺少可验证的退出策略");
+        var manual = overrides(agent);
+        ObjectNode values = ExitPolicy.JSON.valueToTree(configured);
+        for (String field : STRATEGY_FIELDS) {
+            if (manual.containsKey(field)) values.put(field, manual.get(field));
+        }
+        try {
+            // 单独手填的大比例不能被继承值覆盖。超出剩余额度时，两档未指定的目标等分余量。
+            BigDecimal first = new BigDecimal(values.path("tp1Pct").asText());
+            BigDecimal second = new BigDecimal(values.path("tp2Pct").asText());
+            if (first.add(second).compareTo(BigDecimal.valueOf(100)) >= 0) {
+                if (!manual.containsKey("tp2Pct")) values.put("tp2Pct", BigDecimal.valueOf(100).subtract(first).divide(BigDecimal.valueOf(2)));
+                else if (!manual.containsKey("tp1Pct")) values.put("tp1Pct", BigDecimal.valueOf(100).subtract(second).divide(BigDecimal.valueOf(2)));
+            }
+            ExitPolicy policy = ExitPolicy.JSON.treeToValue(values, ExitPolicy.class);
+            if (!manual.containsKey("rPct")) {
+                if (policy.rPct().compareTo(new BigDecimal("4.5")) > 0) throw new IllegalArgumentException("risk");
+                policy = policy.withRiskPct(policy.rPct().max(AUTO_STOP_FLOOR_PCT));
+            }
+            for (String field : List.of("tp1R", "tp2R", "tp3R")) {
+                if (!manual.containsKey(field) && new BigDecimal(values.path(field).asText()).compareTo(BigDecimal.TEN) > 0)
+                    throw new IllegalArgumentException("target");
+            }
+            validateStopTargets(policy);
+            return new EntryPolicy(policy, "按手填参数与程序规则冻结止盈止损");
+        } catch (IllegalArgumentException | JsonProcessingException invalid) {
+            return new EntryPolicy(null, "止盈止损手填值与程序参数冲突，跳过开仓");
+        }
+    }
+
+    /** 历史模型方案只能用于离线复核。交易引擎使用 forProgramTrade。 */
+    @Deprecated
     static EntryPolicy forTrade(TradingAgentEntity agent, ExitPolicy configured, JsonNode proposal) {
         var overrides = overrides(agent);
         var missing = STRATEGY_FIELDS.stream().filter(field -> !overrides.containsKey(field)).toList();
@@ -220,7 +254,7 @@ public class ExitPolicyResolver {
             for (String field : STRATEGY_FIELDS) {
                 if (!field.equals("rPct") && overrides.containsKey(field)) {
                     values.put(field, inherited.get(field));
-                    sources.put(field, "PENDING_AI");
+                    sources.put(field, "PENDING_VALIDATION");
                 }
             }
             policy = ExitPolicy.JSON.convertValue(values, ExitPolicy.class);

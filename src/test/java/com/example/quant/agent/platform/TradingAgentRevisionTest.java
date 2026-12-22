@@ -21,6 +21,36 @@ class TradingAgentRevisionTest {
     @Autowired TradingAgentRepository agents;
     @Autowired PlatformTransactionManager transactions;
 
+    @Test void queuedDispatchChecksCommittedOwnerModeStatusAndRevisionAgain() {
+        var row = new TradingAgentEntity();
+        row.setName("guard-probe");
+        row.setUserName("guard-probe");
+        row.setCreatedAt(Instant.now());
+        row.setUpdatedAt(row.getCreatedAt());
+        row.setStatus(TradingAgentStatus.RUNNING);
+        row.setRunMode(TradingAgentRunMode.AUTO);
+        row = agents.saveAndFlush(row);
+        var id = row.getId();
+        var approval = AgentEntryGuard.capture(row, false);
+        try {
+            assertThat(agents.executionRevision(id, "guard-probe", TradingAgentStatus.RUNNING)).contains(row.getRevision());
+            assertThat(agents.executionRevision(id, "other-owner", TradingAgentStatus.RUNNING)).isEmpty();
+            assertThatThrownBy(() -> approval.execute(agents, () -> {
+                var updated = agents.findById(id).orElseThrow();
+                updated.setStatus(TradingAgentStatus.PAUSED);
+                agents.saveAndFlush(updated);
+                AgentEntryGuard.requireUnchanged(agents);
+                return true;
+            })).hasMessage("AGENT_AUTHORIZATION_CHANGED");
+            var resumed = agents.findById(id).orElseThrow();
+            resumed.setStatus(TradingAgentStatus.RUNNING);
+            agents.saveAndFlush(resumed);
+            assertThatThrownBy(() -> approval.execute(agents, () -> true)).hasMessage("AGENT_AUTHORIZATION_CHANGED");
+            assertThat(AgentEntryGuard.capture(agents.findById(id).orElseThrow(), false)
+                    .execute(agents, () -> true)).isTrue();
+        } finally { agents.deleteById(id); }
+    }
+
     @Test void oldPauseSnapshotCannotEraseCommittedExchangeIntent() {
         TradingAgentEntity created = new TradingAgentEntity();
         created.setUserName("revision-test");
@@ -62,6 +92,65 @@ class TradingAgentRevisionTest {
             assertThat(latest.getRevision()).isEqualTo(execution.getRevision());
             assertThat(latest.getActiveOrderId()).isEqualTo("confirmed-order");
             assertThat(latest.getPendingEntryJson()).isNull();
+        } finally {
+            agents.deleteById(id);
+        }
+    }
+
+    @Test void fixedEntryMustStillBelongToTheSameRunningAutomaticAgentAndRevision() {
+        var row = new TradingAgentEntity();
+        row.setUserName("fixed-execution");
+        row.setName("fixed-execution");
+        row.setActiveSymbol("ETH-USDT-SWAP");
+        row.setCreatedAt(Instant.now());
+        row.setUpdatedAt(row.getCreatedAt());
+        row.setRunMode(TradingAgentRunMode.AUTO);
+        row.setMode(TradingAgentMode.SINGLE_SYMBOL);
+        row.setStatus(TradingAgentStatus.RUNNING);
+        var id = agents.saveAndFlush(row).getId();
+        try {
+            assertThat(agents.fixedExecutionRevision(id, row.getUserName())).isEmpty();
+            var before = agents.fixedApprovalRevision(id,row.getUserName(),row.getActiveSymbol()).orElseThrow();
+            assertThat(agents.fixedApprovalRevision(id,"different",row.getActiveSymbol())).isEmpty();
+            assertThat(agents.fixedApprovalRevision(id,row.getUserName(),"BTC-USDT-SWAP")).isEmpty();
+            row.setMaxLeverage(5);
+            row.setRevision(agents.flushRevision(row));
+            assertThat(agents.fixedApprovalRevision(id,row.getUserName(),row.getActiveSymbol()).orElseThrow()).isGreaterThan(before);
+            row.setStatus(TradingAgentStatus.PAUSED);
+            row.setRevision(agents.flushRevision(row));
+            assertThat(agents.fixedApprovalRevision(id,row.getUserName(),row.getActiveSymbol())).isEmpty();
+            row.setStatus(TradingAgentStatus.RUNNING);
+            row.setPendingEntryJson("{}");
+            var approved = agents.flushRevision(row);
+            assertThat(agents.fixedApprovalRevision(id,row.getUserName(),row.getActiveSymbol())).isEmpty();
+            assertThat(agents.fixedExecutionRevision(id, row.getUserName())).contains(approved);
+            assertThat(agents.fixedExecutionRevision(id, "another-owner")).isEmpty();
+            var changed = agents.findById(id).orElseThrow();
+            changed.setStatus(TradingAgentStatus.PAUSED);
+            changed.setRevision(agents.flushRevision(changed));
+            assertThat(agents.fixedExecutionRevision(id, row.getUserName())).isEmpty();
+            changed.setStatus(TradingAgentStatus.RUNNING);
+            changed.setRevision(agents.flushRevision(changed));
+            assertThat(agents.fixedExecutionRevision(id, row.getUserName())).contains(changed.getRevision());
+            assertThat(changed.getRevision()).isGreaterThan(approved);
+            changed.setExitOnly(true);
+            changed.setRevision(agents.flushRevision(changed));
+            assertThat(agents.fixedExecutionRevision(id, row.getUserName())).isEmpty();
+            changed.setExitOnly(false);
+            changed.setActivePositionSide("");
+            changed.setRevision(agents.flushRevision(changed));
+            assertThat(agents.fixedExecutionRevision(id, row.getUserName())).contains(changed.getRevision());
+            changed.setActivePositionSide("long");
+            changed.setRevision(agents.flushRevision(changed));
+            assertThat(agents.fixedExecutionRevision(id, row.getUserName())).isEmpty();
+            changed.setActivePositionSide(null);
+            changed.setRunMode(TradingAgentRunMode.PAPER);
+            changed.setRevision(agents.flushRevision(changed));
+            assertThat(agents.fixedExecutionRevision(id, row.getUserName())).isEmpty();
+            changed.setRunMode(TradingAgentRunMode.AUTO);
+            changed.setMode(TradingAgentMode.MULTI_SYMBOL);
+            changed.setRevision(agents.flushRevision(changed));
+            assertThat(agents.fixedExecutionRevision(id, row.getUserName())).isEmpty();
         } finally {
             agents.deleteById(id);
         }

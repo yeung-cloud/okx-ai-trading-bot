@@ -75,14 +75,28 @@ public class AccountRiskGuardService {
         this.runtimeKillSwitch.set(this.properties.killSwitch());
     }
 
+    public record Limits(BigDecimal maxGrossUsdt, int maxSameDirection, int maxMajors, int maxAlts,
+                         BigDecimal maxDailyLossWithUnrealizedPct, AccountRiskProperties.DailyLossAction action) {}
+
+    /** Immutable non-secret limits stamped into each authorization. */
+    public Limits limits() {
+        return new Limits(properties.accountMaxGrossExposureUsdt(), properties.maxSameDirectionPositions(),
+                properties.maxMajorsGroupPositions(), properties.maxAltsGroupPositions(),
+                properties.maxDailyLossPctWithUnrealized(), properties.dailyLossAction());
+    }
+
     public boolean isKillSwitchActive() {
         return runtimeKillSwitch.get()
                 || properties.killSwitch()
                 || (systemControlService != null && systemControlService.emergencyStopEnabled());
     }
 
+    public boolean entriesHalted() {
+        return isKillSwitchActive() || (systemControlService != null && systemControlService.emergencyStopAtSubmission());
+    }
+
     public void requireEntriesEnabled() {
-        if (isKillSwitchActive() || (systemControlService != null && systemControlService.emergencyStopAtSubmission()))
+        if (entriesHalted())
             throw new IllegalStateException("KILL_SWITCH_ACTIVE");
     }
 

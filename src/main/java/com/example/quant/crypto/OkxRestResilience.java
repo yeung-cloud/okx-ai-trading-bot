@@ -8,7 +8,6 @@ import io.github.resilience4j.core.IntervalFunction;
 import io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetrics;
 import io.github.resilience4j.micrometer.tagged.TaggedRateLimiterMetrics;
 import io.github.resilience4j.micrometer.tagged.TaggedRetryMetrics;
-import io.github.resilience4j.ratelimiter.RateLimiter;
 import io.github.resilience4j.ratelimiter.RateLimiterConfig;
 import io.github.resilience4j.ratelimiter.RateLimiterRegistry;
 import io.github.resilience4j.retry.Retry;
@@ -38,8 +37,8 @@ import org.springframework.stereotype.Component;
  *   <li>{@code MARKET_OTHER} ({@code /api/v5/market/*}): 官方 20/2s -> 18/2s</li>
  *   <li>{@code PUBLIC_DATA} ({@code /api/v5/public/*}, {@code /api/v5/support/*}): 官方 20/2s -> 18/2s</li>
  *   <li>{@code RUBIK_STAT} ({@code /api/v5/rubik/*}): 官方 10/2s -> 9/2s</li>
- *   <li>{@code ACCOUNT} ({@code /api/v5/account/*}): 官方 10/2s -> 9/2s</li>
- *   <li>{@code TRADE} ({@code /api/v5/trade/*}): 官方 60/2s -> 50/2s</li>
+ *   <li>{@code ACCOUNT} 余额、持仓、最大数量、杠杆各 9/2s，账户配置 4/2s，其他合用 9/2s。</li>
+ *   <li>{@code TRADE} 常规交易共 50/2s。保护和一键平仓按接口另限 20/2s，策略挂单列表独立 20/2s。</li>
  * </ul>
  *
  * <p>重试安全规则：
@@ -85,11 +84,44 @@ public class OkxRestResilience {
         }
     }
 
+    // OKX private limits are per endpoint and User ID. Unknown identities share every rolling
+    // window. Never create a new budget for a query string, key alias, unknown path or retry.
+    // The ACCOUNT circuit and request metrics still cover the whole group.
+    private enum AccountEndpoint {
+        BALANCE("balance",9), POSITIONS("positions",9), CONFIG("config",4),
+        MAX_SIZE("max-size",9), SET_LEVERAGE("set-leverage",9);
+
+        final String path;
+        final int permits;
+        AccountEndpoint(String resource,int permits) {
+            this.path = "/api/v5/account/" + resource;
+            this.permits = permits;
+        }
+        static AccountEndpoint match(String path) {
+            int index = path.indexOf('?');
+            String route = index < 0 ? path : path.substring(0,index);
+            for (var endpoint : values()) if (endpoint.path.equals(route)) return endpoint;
+            return null;
+        }
+    }
+
+    private final OkxPermitQueue algoListReads;
+    private final Map<AccountEndpoint, OkxPermitQueue> privateEndpoints = new EnumMap<>(AccountEndpoint.class);
     private final RateLimiterRegistry rateLimiterRegistry;
     private final RetryRegistry retryRegistry;
     private final CircuitBreakerRegistry circuitBreakerRegistry;
     private final MeterRegistry meterRegistry;
-    private final Map<EndpointGroup, RateLimiter> rateLimiters = new EnumMap<>(EndpointGroup.class);
+    private final Map<EndpointGroup, OkxPermitQueue> admissions = new EnumMap<>(EndpointGroup.class);
+    private com.example.quant.latency.ExecutionPulse pulse;
+
+    @Autowired(required = false)
+    void monitor(com.example.quant.latency.ExecutionPulse pulse) {
+        this.pulse = pulse;
+        algoListReads.monitor(pulse,"rest_algo_list");
+        privateEndpoints.forEach((endpoint,queue) -> queue.monitor(pulse,
+                "rest_account_" + endpoint.name().toLowerCase(java.util.Locale.ROOT)));
+        admissions.forEach((group,queue) -> queue.monitor(pulse,"rest_" + group.name().toLowerCase(java.util.Locale.ROOT)));
+    }
     private final Map<EndpointGroup, CircuitBreaker> circuitBreakers = new EnumMap<>(EndpointGroup.class);
     private final Map<EndpointGroup, Retry> getRetries = new EnumMap<>(EndpointGroup.class);
     private final Map<EndpointGroup, Retry> postRetries = new EnumMap<>(EndpointGroup.class);
@@ -118,7 +150,7 @@ public class OkxRestResilience {
                     .limitRefreshPeriod(group.refreshPeriod())
                     .timeoutDuration(rateLimitTimeout)
                     .build();
-            rateLimiters.put(group, rateLimiterRegistry.rateLimiter(group.id(), rlConfig));
+            admissions.put(group, new OkxPermitQueue(rateLimiterRegistry.rateLimiter(group.id(), rlConfig)));
 
             CircuitBreakerConfig cbConfig = CircuitBreakerConfig.custom()
                     .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
@@ -146,7 +178,8 @@ public class OkxRestResilience {
             RetryConfig postRetryConfig = RetryConfig.custom()
                     .maxAttempts(Math.max(1, maxAttempts))
                     .intervalFunction(backoff)
-                    .retryOnException(OkxRestResilience::isRateLimitFailure)
+                    // HTTP status and human-readable messages can contradict the actual order result.
+                    .retryOnException(OkxApiRejectedException.RateLimit.class::isInstance)
                     .build();
             Retry postRetry = retryRegistry.retry(group.id() + "-post", postRetryConfig);
             postRetry.getEventPublisher().onRetry(event ->
@@ -156,15 +189,69 @@ public class OkxRestResilience {
             postRetries.put(group, postRetry);
         }
 
+        var algoConfig = RateLimiterConfig.custom()
+                .limitForPeriod(20)
+                .limitRefreshPeriod(EndpointGroup.TRADE.refreshPeriod())
+                .timeoutDuration(rateLimitTimeout)
+                .build();
+        algoListReads = new OkxPermitQueue(rateLimiterRegistry.rateLimiter("okx-trade-algo-list", algoConfig),20,true);
+        for (var endpoint : AccountEndpoint.values()) {
+            var config = RateLimiterConfig.custom()
+                    .limitForPeriod(endpoint.permits)
+                    .limitRefreshPeriod(EndpointGroup.ACCOUNT.refreshPeriod())
+                    .timeoutDuration(rateLimitTimeout)
+                    .build();
+            var name = "okx-account-" + endpoint.name().toLowerCase(java.util.Locale.ROOT);
+            privateEndpoints.put(endpoint, new OkxPermitQueue(rateLimiterRegistry.rateLimiter(name,config),endpoint.permits,true));
+        }
         TaggedRateLimiterMetrics.ofRateLimiterRegistry(rateLimiterRegistry).bindTo(this.meterRegistry);
         TaggedRetryMetrics.ofRetryRegistry(retryRegistry).bindTo(this.meterRegistry);
         TaggedCircuitBreakerMetrics.ofCircuitBreakerRegistry(circuitBreakerRegistry).bindTo(this.meterRegistry);
     }
 
+    static boolean scopedEndpoint(String path,String method) {
+        return pendingAlgo(path,method) || (path != null && AccountEndpoint.match(path) != null);
+    }
+
+    static boolean pendingAlgo(String path,String method) {
+        return "GET".equalsIgnoreCase(method) && path != null && (path.equals("/api/v5/trade/orders-algo-pending")
+                || path.startsWith("/api/v5/trade/orders-algo-pending?"));
+    }
+
+    // Lower-volume trade resources retain the shared TRADE budget too. Only one algo is sent
+    // per cancellation in OkxRestOrderGateway. Count across all instruments conservatively.
+    private static String restrictedTradeRoute(String path, boolean post) {
+        if (path == null) return null;
+        int query = path.indexOf('?');
+        String route = query < 0 ? path : path.substring(0, query);
+        return switch (route) {
+            case "/api/v5/trade/order-algo" -> post ? "PLACE_ALGO" : "ALGO_DETAIL";
+            case "/api/v5/trade/cancel-algos", "/api/v5/trade/amend-algos",
+                    "/api/v5/trade/close-position" -> route;
+            default -> null;
+        };
+    }
+
+    public boolean sparePublicReads(EndpointGroup group) {
+        if (group != EndpointGroup.MARKET_CANDLES && group != EndpointGroup.PUBLIC_DATA
+                && group != EndpointGroup.RUBIK_STAT) return false;
+        return circuitBreakers.get(group).getState() == CircuitBreaker.State.CLOSED
+                && admissions.get(group).idleCapacity();
+    }
+
     public <T> T execute(String path, String method, Supplier<T> supplier) {
+        return executeForAccount(path,method,"",supplier);
+    }
+
+    <T> T executeForAccount(String path,String method,String account,Supplier<T> supplier) {
         EndpointGroup group = classify(path);
         boolean isPost = "POST".equalsIgnoreCase(method);
-        RateLimiter rateLimiter = rateLimiters.get(group);
+        var endpoint = group == EndpointGroup.ACCOUNT ? AccountEndpoint.match(path.trim()) : null;
+        boolean algoList = pendingAlgo(path,method);
+        var admission = endpoint != null ? privateEndpoints.get(endpoint)
+                : algoList ? algoListReads : admissions.get(group);
+        String scope = endpoint != null || algoList ? java.util.Objects.toString(account,"")
+                : group == EndpointGroup.TRADE ? restrictedTradeRoute(path,isPost) : null;
         CircuitBreaker circuitBreaker = circuitBreakers.get(group);
         Retry retry = isPost ? postRetries.get(group) : getRetries.get(group);
 
@@ -184,7 +271,17 @@ public class OkxRestResilience {
             }
         };
 
-        Supplier<T> withRateLimiter = RateLimiter.decorateSupplier(rateLimiter, guarded);
+        Supplier<T> withRateLimiter = () -> {
+            boolean limited = OkxEntryRead.limited(path,method);
+            admission.acquire(OkxRequestPriority.urgent(path,isPost),pulse,scope,limited);
+            try {
+                return guarded.get();
+            } catch (RuntimeException failure) {
+                // Once the signal expired, no retry or backoff can revive this read.
+                if (limited) OkxEntryRead.nanos();
+                throw failure;
+            }
+        };
         Supplier<T> withCircuitBreaker = CircuitBreaker.decorateSupplier(circuitBreaker, withRateLimiter);
         Supplier<T> withRetry = Retry.decorateSupplier(retry, withCircuitBreaker);
         return withRetry.get();
@@ -283,8 +380,7 @@ public class OkxRestResilience {
         if (ex == null) {
             return false;
         }
-        String msg = ex.getMessage();
-        return msg != null && (msg.contains("code=50011") || msg.contains("sCode=50011") || msg.contains("\"50011\""));
+        return ex instanceof OkxApiRejectedException.RateLimit;
     }
 
     private void incrementRateLimitHit(EndpointGroup group, String code) {

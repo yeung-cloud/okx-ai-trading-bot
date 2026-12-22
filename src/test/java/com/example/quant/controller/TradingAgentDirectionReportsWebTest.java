@@ -18,6 +18,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @WebMvcTest(TradingAgentController.DirectionReports.class)
 class TradingAgentDirectionReportsWebTest {
     @Autowired MockMvc mvc;
+    @MockBean org.springframework.jdbc.core.JdbcTemplate environmentStorage;
     @MockBean AuthSessionService auth;
     @MockBean DirectionSignalAuditService audit;
     @MockBean NewsDirectionGuard news;

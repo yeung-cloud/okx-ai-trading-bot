@@ -43,13 +43,17 @@ public class DirectionSignalAuditService {
                              BigDecimal aiConfidence, String newsState, BigDecimal entryRefPrice,
                              Instant evaluatedAt) {}
 
-    public void record(Evaluation evaluation) {
-        if (!enabled) return;
+    public enum Receipt { COMMITTED, DISABLED, FAILED }
+
+    public Receipt record(Evaluation evaluation) {
+        if (!enabled) return Receipt.DISABLED;
         try {
             repository.saveAndFlush(new DirectionSignalAuditEntity(evaluation));
+            return Receipt.COMMITTED;
         } catch (RuntimeException ex) {
             log.warn("Direction audit insert failed for agent {} ({})",
                     evaluation.agentId(), ex.getClass().getSimpleName());
+            return Receipt.FAILED;
         }
     }
 

@@ -22,6 +22,86 @@ import static org.mockito.Mockito.when;
 class AutoTradeBudgetServiceTest {
 
     @Test
+    void aKnownIdDoesNotAuthorizeAnotherUsersReadOrMutation() {
+        var service = new AutoTradeBudgetService(new AgentProperties());
+        var order = UUID.randomUUID();
+        var held = AuthUserContext.callAs("alice", () -> service.reserveAgentBudget(3L, UUID.randomUUID(),
+                order, "BTC-USDT-SWAP", BigDecimal.ONE, BigDecimal.TEN));
+        var id = held.reservationId();
+        AuthUserContext.runAs("bob", () -> {
+            assertThat(service.reservation(id)).isEmpty();
+            assertThat(service.reservationByPendingOrder(order)).isEmpty();
+            assertThat(service.isReserved(id,order)).isFalse();
+            assertThat(service.markUsed(id)).isNull();
+            assertThat(service.release(id,"wrong owner")).isNull();
+        });
+        AuthUserContext.runAs("alice", () -> assertThat(service.isReserved(id,order)).isTrue());
+    }
+
+    @Test
+    void pendingOrderIsNotReservedTwiceOrResurrectedAfterRelease() {
+        var service = new AutoTradeBudgetService(new AgentProperties());
+        UUID plan = UUID.randomUUID(), pending = UUID.randomUUID();
+        var first = service.reserveBudget(plan,pending,"BTC",BigDecimal.ONE,BigDecimal.TEN);
+        assertThat(service.reserveBudget(plan,pending,"BTC",BigDecimal.ONE,BigDecimal.TEN).reserved()).isFalse();
+        assertThat(service.reserveAgentBudget(9L,UUID.randomUUID(),pending,"ETH",BigDecimal.ONE,BigDecimal.TEN)
+                .reserved()).isFalse();
+        assertThat(service.reservedBudget()).isEqualByComparingTo("1");
+        service.release(first.reservationId(),"CANCELLED");
+        assertThat(service.reserveBudget(plan,pending,"BTC",BigDecimal.ONE,BigDecimal.TEN).reserved()).isFalse();
+        assertThat(service.reservedBudget()).isZero();
+    }
+
+    @Test
+    void agentSlotsCountReservedAndUsedAtFullMarginAndAreIndependent() {
+        var service = new AutoTradeBudgetService(new AgentProperties());
+        var first = service.reserveAgentBudget(1L,UUID.randomUUID(),UUID.randomUUID(),"BTC",BigDecimal.ONE,BigDecimal.TEN,2);
+        service.markUsed(first.reservationId());
+        var pending = UUID.randomUUID();
+        var second = service.reserveAgentBudget(1L,UUID.randomUUID(),pending,"ETH",BigDecimal.ONE,BigDecimal.TEN,2);
+        assertThat(second.reserved()).isTrue();
+        var id = second.reservationId();
+        assertThat(service.matchesReserved(id,pending,1L,"ETH",new BigDecimal("1.000"))).isTrue();
+        assertThat(service.matchesReserved(id,pending,2L,"ETH",BigDecimal.ONE)).isFalse();
+        assertThat(service.matchesReserved(id,pending,1L,"ETH",BigDecimal.TEN)).isFalse();
+        assertThat(service.matchesReserved(id,pending,1L,"BTC",BigDecimal.ONE)).isFalse();
+        assertThat(service.matchesReserved(id,UUID.randomUUID(),1L,"ETH",BigDecimal.ONE)).isFalse();
+        assertThat(service.reserveAgentBudget(1L,UUID.randomUUID(),UUID.randomUUID(),"SOL",BigDecimal.ONE,BigDecimal.TEN,2)
+                .reserved()).isFalse();
+        assertThat(service.reserveAgentBudget(2L,UUID.randomUUID(),UUID.randomUUID(),"SOL",BigDecimal.ONE,BigDecimal.TEN,2)
+                .reserved()).isTrue();
+        service.release(first.reservationId(),"POSITION_CLOSED");
+        assertThat(service.reserveAgentBudget(1L,UUID.randomUUID(),UUID.randomUUID(),"XRP",BigDecimal.ONE,BigDecimal.TEN,2)
+                .reserved()).isTrue();
+    }
+
+    @Test
+    void releaseReceiptMustMatchItsPendingOrder() {
+        var service = new AutoTradeBudgetService(new AgentProperties());
+        var pending = UUID.randomUUID();
+        var held = service.reserveBudget(UUID.randomUUID(), pending, "BTC", BigDecimal.ONE, BigDecimal.TEN);
+        assertThat(service.releaseForOrder(held.reservationId(), UUID.randomUUID(), "EXPIRED")).isFalse();
+        assertThat(service.reservedBudget()).isEqualByComparingTo("1");
+        assertThat(service.releaseForOrder(held.reservationId(), pending, "EXPIRED")).isTrue();
+        assertThat(service.reservedBudget()).isZero();
+    }
+
+    @Test
+    void releasedObjectsDoNotAccumulateInTheActiveIndexes() {
+        var service = new AutoTradeBudgetService(new AgentProperties());
+        for (int i=0; i<1024; i++) {
+            var r = service.reserveAgentBudget(1L,UUID.randomUUID(),UUID.randomUUID(),"BTC",BigDecimal.ONE,BigDecimal.TEN);
+            service.release(r.reservationId(),"CANCELLED");
+            assertThat(service.release(r.reservationId(),"AGAIN").reason()).isEqualTo("CANCELLED");
+        }
+        for (String field : List.of("reservations", "reservationAgentIds")) {
+            assertThat((java.util.Map<?,?>)org.springframework.test.util.ReflectionTestUtils.getField(service,field)).isEmpty();
+        }
+        assertThat((java.util.Map<?,?>)org.springframework.test.util.ReflectionTestUtils.getField(service,"receipts"))
+                .hasSizeLessThanOrEqualTo(128);
+    }
+
+    @Test
     void persistsReservationAndRestoresReservedBudgetInFreshServiceInstance() {
         BudgetReservationRepository repository = mock(BudgetReservationRepository.class);
         when(repository.findByUserNameAndStatusIn("local-admin", java.util.List.of("RESERVED", "USED")))
@@ -59,10 +139,15 @@ class AutoTradeBudgetServiceTest {
     void persistedReservationsAreScopedByCurrentUser() {
         BudgetReservationEntity alice = persistedReservation("alice", "10");
         BudgetReservationRepository repository = mock(BudgetReservationRepository.class);
+        List<BudgetReservationEntity> persisted = new ArrayList<>(List.of(alice));
         when(repository.findByUserNameAndStatusIn("alice", java.util.List.of("RESERVED", "USED")))
-                .thenReturn(java.util.List.of(alice));
+                .thenAnswer(invocation -> List.copyOf(persisted));
         when(repository.findByUserNameAndReservationId(any(), any())).thenReturn(java.util.Optional.empty());
-        when(repository.save(any(BudgetReservationEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(repository.save(any(BudgetReservationEntity.class))).thenAnswer(invocation -> {
+            BudgetReservationEntity row = invocation.getArgument(0);
+            persisted.add(row);
+            return row;
+        });
 
         AutoTradeBudgetService service = AuthUserContext.callAs("alice",
                 () -> new AutoTradeBudgetService(new AgentProperties(), repository));

@@ -86,9 +86,9 @@ class TradingSafetyRegressionTest {
         OkxOrderGateway gateway = mock(OkxOrderGateway.class);
         when(gateway.currentAlgoOrders(any())).thenReturn(JSON.readTree("""
                 {"code":"0","data":[
-                  {"instId":"BTC-USDT-SWAP","algoClOrdId":"manualOtherSL","posSide":"short","side":"buy","slTriggerPx":"110","sz":"5","state":"live"},
-                  {"instId":"BTC-USDT-SWAP","algoClOrdId":"otherStrategySL","posSide":"long","side":"sell","slTriggerPx":"98","sz":"5","state":"live"},
-                  {"instId":"BTC-USDT-SWAP","algoClOrdId":"OWN","posSide":"net","side":"sell","slTriggerPx":"98","sz":"5","state":"live"}]}
+                  {"instId":"BTC-USDT-SWAP","algoClOrdId":"manualOtherSL","posSide":"short","side":"buy","slTriggerPx":"110","slOrdPx":"-1","sz":"5","state":"live"},
+                  {"instId":"BTC-USDT-SWAP","algoClOrdId":"otherStrategySL","posSide":"long","side":"sell","slTriggerPx":"98","slOrdPx":"-1","sz":"5","state":"live"},
+                  {"instId":"BTC-USDT-SWAP","algoClOrdId":"OWN","posSide":"net","side":"sell","slTriggerPx":"98","slOrdPx":"-1","sz":"5","state":"live"}]}
                 """.replace("OWN", ownId)));
         when(gateway.cancelAlgoOrder(any())).thenReturn(cancelResponse("0"));
         invoke(lifecycle(gateway, null), "reconcilePositionGone", pending, Instant.now());
@@ -102,7 +102,7 @@ class TradingSafetyRegressionTest {
         OkxOrderGateway gateway = mock(OkxOrderGateway.class);
         when(gateway.currentAlgoOrders(any())).thenReturn(JSON.readTree("""
                 {"code":"0","data":[{"instId":"BTC-USDT-SWAP","algoClOrdId":"OWN",
-                "posSide":"short","side":"buy","slTriggerPx":"110","sz":"5","state":"live"}]}
+                "posSide":"short","side":"buy","slTriggerPx":"110","slOrdPx":"-1","sz":"5","state":"live"}]}
                 """.replace("OWN", OkxTradeAdapter.attachedStopLossClientOrderId(pending))));
         invoke(lifecycle(gateway, null), "reconcilePositionGone", pending, Instant.now());
         verify(gateway, never()).cancelAlgoOrder(any());
@@ -157,7 +157,7 @@ class TradingSafetyRegressionTest {
         OkxOrderGateway gateway = mock(OkxOrderGateway.class);
         when(gateway.currentAlgoOrders(any())).thenReturn(JSON.readTree("""
                 {"code":"0","data":[{"instId":"BTC-USDT-SWAP","algoClOrdId":"OWN",
-                "posSide":"long","side":"sell","slTriggerPx":"98","sz":"5","state":"live"}]}
+                "posSide":"long","side":"sell","slTriggerPx":"98","slOrdPx":"-1","sz":"5","state":"live"}]}
                 """.replace("OWN", OkxTradeAdapter.attachedStopLossClientOrderId(pending))));
         when(gateway.cancelAlgoOrder(any())).thenReturn(cancelResponse("51400"));
         invoke(lifecycle(gateway, null), "reconcilePositionGone", pending, Instant.now());
@@ -194,6 +194,7 @@ class TradingSafetyRegressionTest {
         AutoTradeBudgetService budget = mock(AutoTradeBudgetService.class);
         pending.applyBudgetReservation(new BigDecimal("100"), UUID.randomUUID(), null, "safety-reset");
         OkxOrderGateway gateway = mock(OkxOrderGateway.class);
+        when(gateway.setEntryLeverage(any(), anyString())).thenAnswer(c -> OkxTestReceipts.leverage(c.getArgument(0)));
         when(gateway.placeOrder(any())).thenThrow(new IllegalStateException("Connection reset"));
         assertThatThrownBy(() -> confirm(pending, new OkxTradeAdapter(gateway), null, budget)
                 .confirm(pending.id(), new BigDecimal("100"), ContractRiskRequest.safeDefaults()))
@@ -206,10 +207,15 @@ class TradingSafetyRegressionTest {
     void connectionResetQueriesExchangeAndRetainsRecoveredAcknowledgement() throws Exception {
         PendingOrder pending = order(false);
         OkxOrderGateway gateway = mock(OkxOrderGateway.class);
-        when(gateway.placeOrder(any())).thenThrow(new IllegalStateException("Connection reset"));
-        when(gateway.queryOrder(any())).thenReturn(JSON.readTree("""
-                {"code":"0","data":[{"ordId":"ACK1","clOrdId":"CLIENT","state":"live","accFillSz":"0"}]}
-                """.replace("CLIENT", pending.clientOrderId())));
+        when(gateway.setEntryLeverage(any(), anyString())).thenAnswer(c -> OkxTestReceipts.leverage(c.getArgument(0)));
+        var response = JSON.createObjectNode().put("code","0");
+        when(gateway.placeOrder(any())).thenAnswer(call -> {
+            com.fasterxml.jackson.databind.node.ObjectNode sent = JSON.valueToTree(call.getArgument(0,Object.class));
+            response.putArray("data").add(sent.put("ordId","ACK1").put("state","live")
+                    .put("accFillSz","0").put("reduceOnly",false));
+            throw new IllegalStateException("Connection reset");
+        });
+        when(gateway.queryOrder(any())).thenReturn(response);
         OrderExecutionResult result = confirm(pending, new OkxTradeAdapter(gateway), null, null)
                 .confirm(pending.id(), new BigDecimal("100"), ContractRiskRequest.safeDefaults());
         assertThat(result.submitted()).isTrue();
@@ -314,6 +320,7 @@ class TradingSafetyRegressionTest {
     void exchangeTimeoutCodeKeepsUnknownAndBudget(String response) throws Exception {
         PendingOrder pending = order(false);
         OkxOrderGateway gateway = mock(OkxOrderGateway.class);
+        when(gateway.setEntryLeverage(any(), anyString())).thenAnswer(c -> OkxTestReceipts.leverage(c.getArgument(0)));
         when(gateway.placeOrder(any())).thenReturn(JSON.readTree(response));
         AutoTradeBudgetService budget = mock(AutoTradeBudgetService.class);
         assertThatThrownBy(() -> confirm(pending, new OkxTradeAdapter(gateway), null, budget)
@@ -343,6 +350,7 @@ class TradingSafetyRegressionTest {
     void explicitExchangeRejectionReleasesBudget() throws Exception {
         PendingOrder pending = order(false);
         OkxOrderGateway gateway = mock(OkxOrderGateway.class);
+        when(gateway.setEntryLeverage(any(), anyString())).thenAnswer(c -> OkxTestReceipts.leverage(c.getArgument(0)));
         when(gateway.placeOrder(any())).thenReturn(JSON.readTree(
                 "{\"code\":\"0\",\"data\":[{\"sCode\":\"51008\",\"sMsg\":\"insufficient balance\"}]}"));
         AutoTradeBudgetService budget = mock(AutoTradeBudgetService.class);
@@ -411,7 +419,8 @@ class TradingSafetyRegressionTest {
 
     private static OkxTradeAdapter ackAdapter(TradeOrderRecordService records) throws Exception {
         OkxOrderGateway gateway = mock(OkxOrderGateway.class);
-        when(gateway.placeOrder(any())).thenReturn(JSON.readTree("{\"code\":\"0\",\"data\":[{\"ordId\":\"ACK1\",\"sCode\":\"0\"}]}"));
+        when(gateway.setEntryLeverage(any(), anyString())).thenAnswer(c -> OkxTestReceipts.leverage(c.getArgument(0)));
+        when(gateway.placeOrder(any())).thenAnswer(c -> OkxTestReceipts.accepted(c.getArgument(0), "ACK1"));
         return new OkxTradeAdapter(gateway, records, OkxInstrumentRules::defaultFor,
                 () -> OkxPositionMode.LONG_SHORT, new AgentProperties());
     }

@@ -167,7 +167,9 @@ public class SingleSymbolExecutionFillService {
         }
         if (sum(known.values()).compareTo(order.expected()) > 0)
             throw new IllegalStateException("Fill archive ahead of confirmed order quantity");
-        if (!inserted.isEmpty()) fills.saveAllAndFlush(inserted);
+        if (!inserted.isEmpty()) {
+            fills.saveAllAndFlush(inserted);
+        }
         return List.copyOf(known.values());
     }
 

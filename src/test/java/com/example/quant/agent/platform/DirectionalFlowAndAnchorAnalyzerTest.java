@@ -85,6 +85,42 @@ class DirectionalFlowAndAnchorAnalyzerTest {
         verify(store, never()).snapshot(BTC);
     }
 
+    @Test void earlyDerivativeReadsStayBoundToTheAccountAndOnlyObservedDataCanScore() {
+        var latest = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+        var asOf = Instant.now().plusSeconds(60);
+        var client = mock(OkxRestClient.class);
+        attachProviders(client,latest,120,.003);
+        var scope = new DirectionCandles.Instrument("DEMO","alpha",true,27L,ALT);
+        when(candles.instrument(ALT)).thenReturn(scope);
+        var last = List.of(bar(latest.minusSeconds(3600),100,101,100));
+        when(candles.get(eq(ALT),eq("1H"),any())).thenReturn(last);
+        var before = Instant.now().minusSeconds(1);
+        assertThat(analyzer.prepareOi(scope)).isTrue();
+        assertThat(analyzer.prepareFunding(scope)).isTrue();
+        assertThat(analyzer.prepareOi(scope)).isFalse();
+        assertThat(analyzer.prepareFunding(scope)).isFalse();
+        assertThat(analyzer.analyze(ALT,"LONG",null,before).oiQuadrant()).isNull();
+        assertThat(analyzer.analyze(ALT,"LONG",null,before).fundingHealthy()).isNull();
+        assertThat(analyzer.analyze(ALT,"LONG",null,asOf).oiQuadrant()).isEqualTo(OIDirection.LEADING);
+        assertThat(analyzer.analyze(ALT,"LONG",null,asOf).fundingHealthy()).isFalse();
+        verify(client,times(2)).publicGet(anyString(),any(Duration.class));
+        when(client.publicGet(anyString(),any(Duration.class))).thenReturn(null);
+        for (var next : List.of(new DirectionCandles.Instrument("DEMO","beta",true,27L,ALT),
+                new DirectionCandles.Instrument("LIVE","alpha",true,27L,ALT),
+                new DirectionCandles.Instrument("DEMO","alpha",true,28L,ALT))) {
+            when(candles.instrument(ALT)).thenReturn(next);
+            var missing = analyzer.analyze(ALT,"LONG",null,asOf);
+            assertThat(missing.oiQuadrant()).isNull();
+            assertThat(missing.fundingHealthy()).isNull();
+        }
+        analyzer.rebound(new com.example.quant.account.OkxAccountBoundEvent("alpha"));
+        when(candles.instrument(ALT)).thenReturn(scope);
+        var after = analyzer.analyze(ALT,"LONG",null,asOf);
+        assertThat(after.oiQuadrant()).isNull();
+        assertThat(after.fundingHealthy()).isNull();
+        verify(client,times(10)).publicGet(anyString(),any(Duration.class));
+    }
+
     @Test void btcSelfScoresItsTrendFromOneSnapshotForBothSides() {
         when(candles.get(BTC, "15m", NOW)).thenReturn(btcBreak(-1, 200));
         when(candles.get(BTC, "1H", NOW)).thenReturn(List.of(bar(HOUR.minusSeconds(3600), 100, 99, 100)));
@@ -124,16 +160,26 @@ class DirectionalFlowAndAnchorAnalyzerTest {
     @Test void oneAndFiveMinuteFlashRangesIncludeCurrentBtcCandleAndExcludeOldOutlier() {
         var live = List.of(minute(BTC, 5, 100, 160, 40, 100),
                 minute(BTC, 4, 100, 101, 97, 100), minute(BTC, 0, 100, 103, 99, 101));
-        when(store.snapshot(BTC)).thenReturn(view(BTC, live, 0, 0, NOW));
+        when(store.intrabarMinutesAt(BTC, NOW)).thenReturn(live);
         when(candles.get(BTC, "1m", NOW)).thenReturn(List.of(bar(HOUR.minusSeconds(60), 100, 100, 1)));
         var flash = analyzer.analyze(ALT, "LONG", null, NOW);
         assertThat(flash.btc1mRange()).isCloseTo(.04, within(1e-10));
         assertThat(flash.btc5mRange()).isCloseTo(.06, within(1e-10));
     }
 
+    @Test void lateBtcShockCannotTripTheEarlierBrake() {
+        var minute = minute(BTC, 0, 100, 150, 50, 104);
+        var late = new CandleEvent(BTC, "1m", minute.openTime(), minute.open(), minute.high(), minute.low(),
+                minute.close(), minute.volume(), false, HOUR, NOW.plusSeconds(1));
+        when(store.intrabarMinutesAt(BTC, NOW)).thenReturn(List.of(late));
+        var assessment = analyzer.analyzeBoth(ALT, null, NOW);
+        assertThat(assessment.longSide().btc1mRange()).isZero();
+        assertThat(assessment.shortSide().btc5mRange()).isZero();
+    }
+
     @Test void oldLiveShockStillCountsInFiveMinuteWindowButCannotTriggerOneMinuteBrake() {
         var earlierShock = minute(BTC, 3, 100, 104, 98, 101);
-        when(store.snapshot(BTC)).thenReturn(view(BTC, List.of(earlierShock), 0, 0, NOW));
+        when(store.intrabarMinutesAt(BTC, NOW)).thenReturn(List.of(earlierShock));
         when(candles.get(BTC, "1m", NOW)).thenReturn(List.of(bar(HOUR.minusSeconds(60), 100, 100, 1)));
         var result = analyzer.analyze(ALT, "SHORT", null, NOW);
         assertThat(result.btc5mRange()).isCloseTo(.06, within(1e-10));
@@ -168,23 +214,27 @@ class DirectionalFlowAndAnchorAnalyzerTest {
 
     @ParameterizedTest @CsvSource({"1,120,LEADING", "1,80,FOLLOWING_WEAK", "-1,120,CAPITULATION", "-1,80,WEAK_DOWN"})
     void providerSamplesUseMatchingPriceHourAndSideSpecificFundingBoundary(int sign, int latestOi, OIDirection expected) {
+        var latest = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+        var asOf = Instant.now().plusSeconds(60);
         var client = mock(OkxRestClient.class);
-        attachProviders(client, HOUR, latestOi, sign * .003);
-        when(candles.get(ALT, "1H", NOW)).thenReturn(List.of(
-                bar(HOUR.minusSeconds(7200), 100, 100 - sign, 100),
-                bar(HOUR.minusSeconds(3600), 100, 100 + sign, 100)));
-        var measured = analyzer.analyze(ALT, side(sign), null, NOW);
+        attachProviders(client, latest, latestOi, sign * .003);
+        when(candles.get(ALT, "1H", asOf)).thenReturn(List.of(
+                bar(latest.minusSeconds(7200), 100, 100 - sign, 100),
+                bar(latest.minusSeconds(3600), 100, 100 + sign, 100)));
+        var measured = analyzer.analyze(ALT, side(sign), null, asOf);
         assertThat(measured.oiQuadrant()).isEqualTo(expected);
         assertThat(measured.fundingHealthy()).isFalse();
-        assertThat(analyzer.analyze(ALT, side(-sign), null, NOW).fundingHealthy()).isTrue();
-        when(candles.get(ALT, "1H", NOW)).thenReturn(List.of(bar(HOUR.minusSeconds(7200), 100, 100 + sign, 100)));
-        assertThat(analyzer.analyze(ALT, side(sign), null, NOW).oiQuadrant()).isNull();
+        assertThat(analyzer.analyze(ALT, side(-sign), null, asOf).fundingHealthy()).isTrue();
+        when(candles.get(ALT, "1H", asOf)).thenReturn(List.of(bar(latest.minusSeconds(7200), 100, 100 + sign, 100)));
+        assertThat(analyzer.analyze(ALT, side(sign), null, asOf).oiQuadrant()).isNull();
     }
 
     @Test void oldProviderMeasurementsRemainUnknownEvenWhenTheFetchSucceeds() {
-        attachProviders(mock(OkxRestClient.class), HOUR.minusSeconds(36000), 150, .0001);
-        when(candles.get(ALT, "1H", NOW)).thenReturn(List.of(bar(HOUR.minusSeconds(39600), 100, 101, 100)));
-        var stale = analyzer.analyze(ALT, "LONG", null, NOW);
+        var latest = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+        var asOf = Instant.now().plusSeconds(60);
+        attachProviders(mock(OkxRestClient.class), latest.minusSeconds(36000), 150, .0001);
+        when(candles.get(ALT, "1H", asOf)).thenReturn(List.of(bar(latest.minusSeconds(39600), 100, 101, 100)));
+        var stale = analyzer.analyze(ALT, "LONG", null, asOf);
         assertThat(stale.oiQuadrant()).isNull();
         assertThat(stale.fundingHealthy()).isNull();
     }
@@ -231,4 +281,29 @@ class DirectionalFlowAndAnchorAnalyzerTest {
 
     private static BigDecimal bd(double value) { return BigDecimal.valueOf(value); }
     private static String side(int sign) { return sign > 0 ? "LONG" : "SHORT"; }
+
+
+    @Test void selfBtcBrakeReadsTheCurrentObservedRangeWithoutLeakingItIntoClosedFeatures() {
+        var feed = new InMemoryMarketStateStore();
+        var current = minute(BTC, 0, 100, 105, 98, 104);
+        feed.accept(current);
+        feed.accept(new CandleEvent(BTC, "1m", HOUR, bd(100), bd(180), bd(10), bd(110), bd(100),
+                false, HOUR, NOW.plusSeconds(1)));
+        var closed = feed.decisionSnapshot(BTC, NOW);
+        assertThat(closed.candles1m()).isEmpty();
+        var result = new DirectionalFlowAndAnchorAnalyzer(candles, feed).analyzeBoth(BTC, closed, NOW);
+        assertThat(result.longSide().btc1mRange()).isCloseTo(.07, within(1e-10));
+        assertThat(result.shortSide().btc5mRange()).isCloseTo(.07, within(1e-10));
+        assertThat(result.longSide().cvdAligned()).isFalse();
+        assertThat(result.shortSide().cvdAligned()).isFalse();
+    }
+
+    @Test void aSuccessfulColdFetchAfterTheDecisionTimeDoesNotRewriteThatDecision() {
+        attachProviders(mock(OkxRestClient.class), HOUR, 150, .0001);
+        when(candles.get(ALT, "1H", NOW)).thenReturn(List.of(bar(HOUR.minusSeconds(3600), 100, 101, 100)));
+        var result = analyzer.analyzeBoth(ALT, null, NOW);
+        assertThat(result.longSide().oiQuadrant()).isNull();
+        assertThat(result.longSide().fundingHealthy()).isNull();
+        assertThat(result.shortSide().fundingHealthy()).isNull();
+    }
 }

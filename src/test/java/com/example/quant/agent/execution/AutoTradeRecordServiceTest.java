@@ -37,6 +37,9 @@ class AutoTradeRecordServiceTest {
         var saved = ArgumentCaptor.forClass(AutoTradeRecordEntity.class);
         verify(repository).save(saved.capture());
         assertThat(saved.getValue().getStage()).isEqualTo(stage);
+        assertThat(saved.getValue().getDecisionSource()).isEqualTo("RULE");
+        assertThat(saved.getValue().getAiConfidence()).isNull();
+        assertThat(saved.getValue().getAiDirection()).isNull();
         var historical = saved.getValue();
         historical.setStage("SCAN");
         historical.setReasonMessage(null);

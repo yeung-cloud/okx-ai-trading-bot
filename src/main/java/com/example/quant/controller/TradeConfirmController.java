@@ -1,5 +1,6 @@
 package com.example.quant.controller;
 
+import com.example.quant.auth.AuthUserContext;
 import com.example.quant.order.OrderConfirmService;
 import com.example.quant.order.OrderExecutionResult;
 import java.math.BigDecimal;
@@ -25,7 +26,8 @@ public class TradeConfirmController {
     @PostMapping("/confirm")
     public Object confirm(@RequestParam UUID id, @RequestParam BigDecimal marginAmount) {
         log.info("HTTP confirm order id={} marginAmount={}", id, marginAmount);
-        OrderExecutionResult result = orderConfirmService.confirm(id, marginAmount);
+        OrderExecutionResult result = AuthUserContext.withBoundOkxAccount(AuthUserContext.currentUsername().orElseThrow(),
+                () -> orderConfirmService.confirm(id, marginAmount));
         if (!result.executed()) {
             throw new IllegalArgumentException(result.message());
         }
@@ -35,6 +37,7 @@ public class TradeConfirmController {
     @PostMapping("/recover-unknown")
     public Object recoverUnknown(@RequestParam UUID id) {
         log.warn("HTTP explicit unknown-submit recovery id={}", id);
-        return orderConfirmService.resolveUnknownSubmit(id);
+        return AuthUserContext.withBoundOkxAccount(AuthUserContext.currentUsername().orElseThrow(),
+                () -> orderConfirmService.resolveUnknownSubmit(id));
     }
 }

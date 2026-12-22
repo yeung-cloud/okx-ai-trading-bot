@@ -16,6 +16,12 @@ import com.example.quant.agent.market.OrderBookLiquidityService;
 import com.example.quant.agent.scan.ScanDiagnostics;
 import com.example.quant.agent.scan.ScanContext;
 import com.example.quant.config.AgentProperties;
+import com.example.quant.config.TradingMode;
+import com.example.quant.config.TradingProperties;
+import com.example.quant.crypto.scout.MarketScout;
+import com.example.quant.realtime.ws.OkxRealtimeMarketWebSocketClient;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 import com.example.quant.crypto.dto.ContractCandidate;
 import com.example.quant.crypto.dto.ContractCandle;
 import com.example.quant.crypto.filter.CirculationFilter;
@@ -80,6 +86,78 @@ class OkxContractScannerV2Test {
         assertThat(fixture.scanner.scan()).extracting(ContractCandidate::instId)
                 .containsExactly("BTC-USDT-SWAP");
         assertThat(fixture.scanner.lastV2ScoreResults()).containsOnlyKeys("BTC-USDT-SWAP");
+    }
+
+    @Test
+    void scoutCoversEligibleMetadataEvenWhenTickerIsMissingWithoutExpandingExecutionUniverse() {
+        var provider = new StubProvider();
+        provider.snapshot("BTC", qualitySnapshot("BTC"));
+        var broken = ticker("SOL-USDT-SWAP", VOL_HIGH);
+        broken.remove("volCcy24h");
+        broken.put("vol24h", "1000000000");
+        var fixture = V2Fixture.builder().provider(provider).tickers(List.of(
+                ticker("BTC-USDT-SWAP", VOL_HIGH), ticker("STOCK-USDT-SWAP", VOL_HIGH), broken)).build();
+        var metadata = mock(OkxInstrumentRulesService.class);
+        when(metadata.liveCryptoUsdtSwapIds(any())).thenReturn(java.util.Set.of(
+                "BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP"));
+        fixture.scanner.configureInstrumentRulesService(metadata);
+        try (var radar = new MarketScout(mock(JdbcTemplate.class), new TradingProperties(TradingMode.DEMO, true, 60, false),
+                new ObjectMapper().findAndRegisterModules(), mock(OkxRealtimeMarketWebSocketClient.class))) {
+            ReflectionTestUtils.setField(fixture.scanner, "scout", radar);
+            assertThat(fixture.scanner.scan(ScanContext.unbounded("scan-some"))).extracting(ContractCandidate::instId)
+                    .containsExactly("BTC-USDT-SWAP");
+            var rows = radar.frame("scan-some").bySymbol();
+            assertThat(rows).containsOnlyKeys("BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP");
+            for (String id : List.of("ETH-USDT-SWAP", "SOL-USDT-SWAP")) {
+                assertThat(rows.get(id).stage()).isEqualTo("MISSING");
+                assertThat(rows.get(id).reasons()).containsExactly("NO_VALID_TICKER");
+                assertThat(rows.get(id).metrics().get("turnover24h").status()).isEqualTo("MISSING");
+            }
+            var rate = rows.get("BTC-USDT-SWAP").metrics().get("funding");
+            assertThat(rate.observedAt()).isEqualTo(Instant.ofEpochMilli(1672531200000L));
+            assertThat(rate.status()).isEqualTo("STALE");
+            assertThat(rate.value()).isNull();
+
+            var empty = V2Fixture.builder().provider(provider).tickers(List.of()).build().scanner;
+            empty.configureInstrumentRulesService(metadata);
+            ReflectionTestUtils.setField(empty, "scout", radar);
+            assertThat(empty.scan(ScanContext.unbounded("scan-empty"))).isEmpty();
+            assertThat(radar.frame("scan-empty").status()).isEqualTo("FAILED");
+            assertThat(radar.frame("scan-empty").signals()).hasSize(3).allMatch(r -> r.stage().equals("MISSING"));
+        }
+    }
+
+    @Test
+    void marketOnlyScanCannotPromoteTickersOrReplaceExecutionState() {
+        var provider = mock(MarketCapProvider.class);
+        var scanner = V2Fixture.builder().provider(provider).tickers(List.of(
+                ticker("BTC-USDT-SWAP", VOL_HIGH), ticker("BTC-USDT-SWAP", VOL_HIGH),
+                ticker("STOCK-USDT-SWAP", VOL_HIGH))).build().scanner;
+        var metadata = mock(OkxInstrumentRulesService.class);
+        when(metadata.observedCryptoUsdtSwapIds(any())).thenReturn(java.util.Set.of("BTC-USDT-SWAP","ETH-USDT-SWAP"));
+        scanner.configureInstrumentRulesService(metadata);
+        var ws = mock(OkxRealtimeMarketWebSocketClient.class);
+        var oldReport = scanner.lastScanReport();
+        var oldScores = scanner.lastV2ScoreResults();
+        try (var radar = new MarketScout(mock(JdbcTemplate.class), new TradingProperties(TradingMode.DEMO, true, 60, false),
+                new ObjectMapper().findAndRegisterModules(), ws)) {
+            ReflectionTestUtils.setField(scanner, "scout", radar);
+            scanner.observeOnly("public");
+            org.mockito.Mockito.verify(ws, org.mockito.Mockito.timeout(3000))
+                    .setScoutSymbols(java.util.Set.of("BTC-USDT-SWAP"));
+            var frame = radar.frame("public");
+            assertThat(frame.status()).isEqualTo("MARKET_ONLY");
+            assertThat(frame.signals()).hasSize(2);
+            assertThat(frame.bySymbol().get("BTC-USDT-SWAP").stage()).isEqualTo("MARKET_ONLY");
+            assertThat(frame.bySymbol().get("ETH-USDT-SWAP").stage()).isEqualTo("MISSING");
+            assertThat(scanner.lastScanReport()).isSameAs(oldReport);
+            assertThat(scanner.lastV2ScoreResults()).isEqualTo(oldScores);
+            org.mockito.Mockito.verify(provider, org.mockito.Mockito.never()).fetch(any());
+            ReflectionTestUtils.setField(radar, "enabled", false);
+            scanner.observeOnly("disabled");
+            org.mockito.Mockito.verify(metadata, org.mockito.Mockito.times(1)).observedCryptoUsdtSwapIds(any());
+            org.mockito.Mockito.verify(metadata, org.mockito.Mockito.never()).liveCryptoUsdtSwapIds(any());
+        }
     }
 
     @Test
@@ -517,6 +595,11 @@ class OkxContractScannerV2Test {
                 if (requestPath.startsWith("/api/v5/public/funding-rate")) {
                     if (failFundingRate) {
                         throw new IllegalStateException("funding unavailable");
+                    }
+                    if (requestPath.endsWith("=BTC-USDT-SWAP")) {
+                        return objectMapper.readTree("""
+                                {"code":"0","data":[{"instId":"BTC-USDT-SWAP","fundingRate":"0.0001","ts":"1672531200000"}]}
+                                """);
                     }
                     return objectMapper.readTree("""
                             {"code":"0","data":[{"fundingRate":"0.0001"}]}

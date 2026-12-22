@@ -34,6 +34,60 @@ public class SystemControlService {
     private volatile String autoTradeOwnerUsername = OkxCredentialStore.SYSTEM_USER;
     private volatile Instant updatedAt = Instant.now();
     private final SystemControlRepository repository;
+    private Long persistedVersion;
+
+    /** The ordinary auto-trader has its own switch. Manual entries and independent agents
+     * are outside this scope. A round never acquires a newly enabled operator's authority. */
+    public final class AutoEntryPermit {
+        private final SystemStatus settings = status();
+        private final Long version = persistedVersion;
+
+        private SystemControlService control() { return SystemControlService.this; }
+
+        public String owner() { return settings.autoTradeOwnerUsername(); }
+
+        public boolean unchanged() {
+            synchronized (SystemControlService.this) {
+                return settings.equals(status()) && java.util.Objects.equals(version, persistedVersion);
+            }
+        }
+
+        public AutoScope activate() {
+            var previous = ACTIVE_AUTO.get();
+            if (previous != null && previous != this) throw new IllegalStateException("AUTO_SCOPE_CONFLICT");
+            ACTIVE_AUTO.set(this);
+            return () -> {
+                if (previous == null) ACTIVE_AUTO.remove();
+                else ACTIVE_AUTO.set(previous);
+            };
+        }
+
+        private void verify() {
+            if (!settings.autoTradeEnabled() || settings.emergencyStop()
+                    || settings.autoTradeRiskMode() != AutoTradeRiskMode.STRICT || !unchanged()
+                    || !owner().equals(AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER))
+                    || (repository != null && (version == null
+                        || repository.automaticEntryVersion(owner()).filter(version::equals).isEmpty()))
+                    || !unchanged()) throw new IllegalStateException("AUTO_TRADE_AUTHORIZATION_CHANGED");
+        }
+    }
+
+    @FunctionalInterface public interface AutoScope extends AutoCloseable {
+        @Override void close();
+    }
+
+    private static final ThreadLocal<AutoEntryPermit> ACTIVE_AUTO = new ThreadLocal<>();
+
+    public synchronized AutoEntryPermit autoEntryPermit() {
+        var active = ACTIVE_AUTO.get();
+        if (active != null && active.control() != this) throw new IllegalStateException("AUTO_SCOPE_CONFLICT");
+        return active == null ? new AutoEntryPermit() : active;
+    }
+
+    public static void requireCurrentAutoEntry() {
+        var active = ACTIVE_AUTO.get();
+        if (active != null) active.verify();
+    }
 
     public SystemControlService(TradingProperties tradingProperties) {
         this(tradingProperties, null);
@@ -46,7 +100,7 @@ public class SystemControlService {
         loadPersistedState();
     }
 
-    public SystemStatus status() {
+    public synchronized SystemStatus status() {
         return new SystemStatus(emergencyStop.get(), autoTradeEnabled.get(), autoTradeMarginUsdt,
                 autoTradeBudgetMode, autoTradeMarginPct, autoTradeRiskMode, noRiskMinScore,
                 autoTradeMinLeverage, autoTradeOwnerUsername, updatedAt);
@@ -109,10 +163,12 @@ public class SystemControlService {
         return autoTradeOwnerUsername;
     }
 
-    public SystemStatus selectTradingOwner(String username) {
+    public synchronized SystemStatus selectTradingOwner(String username) {
         if (username == null || username.isBlank()) {
             throw new IllegalArgumentException("交易账户用户不能为空");
         }
+        // Binding an exchange account never transfers permission from the prior account.
+        autoTradeEnabled.set(false);
         autoTradeOwnerUsername = username.trim();
         updatedAt = Instant.now();
         persist();
@@ -141,7 +197,8 @@ public class SystemControlService {
         return status();
     }
 
-    public SystemStatus enableAutoTrade() {
+    public synchronized SystemStatus enableAutoTrade() {
+        validateEnable(AutoTradeRiskMode.STRICT, null, null);
         return finishEnable(AutoTradeRiskMode.STRICT, null, null);
     }
 
@@ -157,11 +214,12 @@ public class SystemControlService {
         return enableAutoTrade(marginUsdt, riskMode, requestedNoRiskMinScore, null);
     }
 
-    public SystemStatus enableAutoTrade(BigDecimal marginUsdt, AutoTradeRiskMode riskMode, Integer requestedNoRiskMinScore,
+    public synchronized SystemStatus enableAutoTrade(BigDecimal marginUsdt, AutoTradeRiskMode riskMode, Integer requestedNoRiskMinScore,
                                         Integer requestedAutoTradeMinLeverage) {
         if (marginUsdt == null || marginUsdt.signum() <= 0) {
             throw new IllegalArgumentException("自动交易总保证金目标预算必须大于0");
         }
+        validateEnable(riskMode, requestedNoRiskMinScore, requestedAutoTradeMinLeverage);
         autoTradeBudgetMode = AutoTradeBudgetMode.FIXED_USDT;
         autoTradeMarginUsdt = marginUsdt;
         autoTradeMarginPct = BigDecimal.ZERO;
@@ -172,18 +230,19 @@ public class SystemControlService {
         return enableAutoTradePercent(marginPct, riskMode, null, null);
     }
 
-    public SystemStatus enableAutoTradePercent(BigDecimal marginPct, AutoTradeRiskMode riskMode,
+    public synchronized SystemStatus enableAutoTradePercent(BigDecimal marginPct, AutoTradeRiskMode riskMode,
                                                Integer requestedNoRiskMinScore, Integer requestedAutoTradeMinLeverage) {
         if (marginPct == null || marginPct.signum() <= 0 || marginPct.compareTo(BigDecimal.valueOf(100)) > 0) {
             throw new IllegalArgumentException("可用余额百分比必须在0到100之间");
         }
+        validateEnable(riskMode, requestedNoRiskMinScore, requestedAutoTradeMinLeverage);
         autoTradeBudgetMode = AutoTradeBudgetMode.AVAILABLE_BALANCE_PERCENT;
         autoTradeMarginPct = marginPct.stripTrailingZeros();
         autoTradeMarginUsdt = BigDecimal.ZERO;
         return finishEnable(riskMode, requestedNoRiskMinScore, requestedAutoTradeMinLeverage);
     }
 
-    private SystemStatus finishEnable(AutoTradeRiskMode riskMode, Integer requestedNoRiskMinScore,
+    private void validateEnable(AutoTradeRiskMode riskMode, Integer requestedNoRiskMinScore,
                                       Integer requestedAutoTradeMinLeverage) {
         if (emergencyStop.get()) {
             throw new IllegalArgumentException("紧急停止状态下不能开启自动交易");
@@ -195,26 +254,35 @@ public class SystemControlService {
             if (requestedNoRiskMinScore < MIN_NO_RISK_SCORE || requestedNoRiskMinScore > MAX_NO_RISK_SCORE) {
                 throw new IllegalArgumentException("Shadow 最低观察分数必须在60到100之间");
             }
-            noRiskMinScore = requestedNoRiskMinScore;
         }
         if (requestedAutoTradeMinLeverage != null) {
             if (requestedAutoTradeMinLeverage < MIN_AUTO_TRADE_MIN_LEVERAGE
                     || requestedAutoTradeMinLeverage > MAX_AUTO_TRADE_MIN_LEVERAGE) {
                 throw new IllegalArgumentException("自动交易最低杠杆倍数必须在1到20之间");
             }
-            autoTradeMinLeverage = requestedAutoTradeMinLeverage;
         }
+    }
+
+    private SystemStatus finishEnable(AutoTradeRiskMode riskMode, Integer requestedNoRiskMinScore,
+                                      Integer requestedAutoTradeMinLeverage) {
+        if (requestedNoRiskMinScore != null) noRiskMinScore = requestedNoRiskMinScore;
+        if (requestedAutoTradeMinLeverage != null) autoTradeMinLeverage = requestedAutoTradeMinLeverage;
         autoTradeRiskMode = riskMode;
         autoTradeOwnerUsername = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
         autoTradeEnabled.set(true);
         updatedAt = Instant.now();
-        persist(false, true);
+        try {
+            persist(false, true);
+        } catch (RuntimeException failure) {
+            autoTradeEnabled.set(false);
+            throw failure;
+        }
         log.warn("Auto trade runtime switch enabled by user action, fixedBudgetUsdt={}, balancePercent={}, budgetMode={}, riskMode={}, noRiskMinScore={}, minLeverage={}",
                 autoTradeMarginUsdt, autoTradeMarginPct, autoTradeBudgetMode, autoTradeRiskMode, noRiskMinScore, autoTradeMinLeverage);
         return status();
     }
 
-    public SystemStatus disableAutoTrade() {
+    public synchronized SystemStatus disableAutoTrade() {
         autoTradeEnabled.set(false);
         updatedAt = Instant.now();
         persist();
@@ -227,6 +295,7 @@ public class SystemControlService {
             return;
         }
         repository.findById(CONTROL_ID).ifPresent(entity -> {
+            persistedVersion = entity.stateVersion();
             emergencyStop.set(entity.isEmergencyStop());
             autoTradeEnabled.set(entity.isAutoTradeEnabled());
             autoTradeOwnerUsername = hasText(entity.getAutoTradeOwnerUsername())
@@ -292,7 +361,8 @@ public class SystemControlService {
         entity.setNoRiskMinScore(noRiskMinScore);
         entity.setAutoTradeMinLeverage(autoTradeMinLeverage);
         entity.setUpdatedAt(updatedAt);
-        repository.save(entity);
+        var stored = repository.save(entity);
+        persistedVersion = stored == null ? null : stored.stateVersion();
     }
 
     private static AutoTradeRiskMode parseRiskMode(String value) {

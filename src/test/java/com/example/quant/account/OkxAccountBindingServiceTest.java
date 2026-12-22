@@ -18,6 +18,39 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
 class OkxAccountBindingServiceTest {
+    @Test void accountBusyRejectsBothBindingChangesWithoutTouchingExistingCredentials() {
+        var store = new InMemoryOkxCredentialStore();
+        var service = newService(store);
+        var lock = mock(com.example.quant.agent.platform.SingleSymbolAccountLock.class);
+        AuthUserContext.runAs("alice", () -> {
+            service.bind(new OkxAccountBindRequest("existing-fixture","s","p"));
+            var current = store.findActive("alice");
+            org.springframework.test.util.ReflectionTestUtils.setField(service,"accountLock",lock);
+            assertThrows(IllegalStateException.class, service::unbind);
+            assertThrows(IllegalStateException.class,
+                    () -> service.bind(new OkxAccountBindRequest("replacement","s","p")));
+            assertEquals(current, store.findActive("alice"));
+            verify(lock,org.mockito.Mockito.times(2)).run(org.mockito.ArgumentMatchers.eq("alice"),
+                    org.mockito.ArgumentMatchers.any());
+        });
+    }
+
+    @Test
+    void legacyReadCannotReactivateARevokedBindingDuringReconnect() {
+        var store = mock(OkxCredentialStore.class);
+        var service = newService(store);
+        var legacy = java.util.Base64.getEncoder().encodeToString("fixture".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var revoked = new StoredOkxCredential(legacy, legacy, legacy, "****");
+        org.mockito.Mockito.when(store.findActive("alice"))
+                .thenReturn(Optional.of(revoked)).thenReturn(Optional.empty());
+        AuthUserContext.runAs("alice", () -> {
+            assertTrue(service.credentials().isPresent());
+            assertTrue(service.readOnlyCredentials().isEmpty());
+            verify(store,org.mockito.Mockito.never()).saveActive(
+                    org.mockito.ArgumentMatchers.anyString(),org.mockito.ArgumentMatchers.any());
+        });
+    }
+
     @Test
     void bindsCredentialsIntoStoreAndReturnsMaskedStatus() {
         InMemoryOkxCredentialStore store = new InMemoryOkxCredentialStore();

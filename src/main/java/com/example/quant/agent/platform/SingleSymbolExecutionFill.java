@@ -22,6 +22,7 @@ public class SingleSymbolExecutionFill {
     @Column(name = "executed_at") private Instant executedAt;
     @Column(name = "reference_price") private BigDecimal referencePrice;
     @Column(name = "trigger_price") private BigDecimal triggerPrice;
+    @Column(name = "journal_pending", updatable = false) private Boolean journalPending;
 
     protected SingleSymbolExecutionFill() {}
 
@@ -40,6 +41,7 @@ public class SingleSymbolExecutionFill {
         this.executedAt = executedAt;
         this.referencePrice = referencePrice;
         this.triggerPrice = triggerPrice;
+        this.journalPending = true;
     }
 
     @JsonIgnore public Long getTradeRecordId() { return tradeRecordId; }

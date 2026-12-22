@@ -41,6 +41,28 @@ final class SingleSymbolLiveEntry {
     }
     record Fill(Intent intent, String orderId, BigDecimal quantity, BigDecimal price, boolean terminal) {}
 
+    /** Only the agent's own budget can justify a pause. A wallet cap applies to this attempt alone. */
+    record MarginBudget(BigDecimal fixed, BigDecimal usable) {
+        MarginBudget {
+            usable = fixed.min(usable).max(BigDecimal.ZERO);
+        }
+
+        void requireMinimum(OkxInstrumentRules rules, BigDecimal price, int leverage, BigDecimal fee) {
+            BigDecimal minimum = rules.minSize().divide(rules.lotSize(), 0, RoundingMode.UP).multiply(rules.lotSize());
+            BigDecimal notional = minimum.multiply(rules.contractValue());
+            if (!rules.contractValueInQuoteCurrencyForAudit()) notional = notional.multiply(price);
+            BigDecimal lever = BigDecimal.valueOf(leverage);
+            BigDecimal cost = notional.multiply(BigDecimal.ONE.add(fee.multiply(lever)));
+            BigDecimal capacity = lever.multiply(FEE_BUFFER_FACTOR);
+            // Compare before rounding to cents for display. Exchange size caps stay in size().
+            if (fixed.multiply(capacity).compareTo(cost) < 0)
+                throw new BelowMinimumMargin(cost.divide(capacity, 2, RoundingMode.UP));
+        }
+    }
+
+    private static final BigDecimal FEE_BUFFER_FACTOR = new BigDecimal("0.98");
+    private static final long MAKER_LIFETIME_MS = 10_000;
+    private static final long MAKER_POLL_MS = 1_000;
     private final ExitPolicyResolver policies;
     private final OkxRestClient rest;
     private final OkxOrderGateway gateway;
@@ -90,19 +112,41 @@ final class SingleSymbolLiveEntry {
     Fill open(TradingAgentEntity agent, String symbol, String side, BigDecimal budget, BigDecimal reference,
               BigDecimal suggestedStop, ExitPolicy policy, String model, String reason, SingleSymbolAiAdvisor.Signal signal,
               OkxInstrumentRules rules, List<Integer> leverageTiers, boolean preferMaker) {
+        return open(agent, symbol, side, budget, reference, suggestedStop, policy, model, reason, signal, rules,
+                leverageTiers, preferMaker, null);
+    }
+
+    Fill open(TradingAgentEntity agent, String symbol, String side, BigDecimal budget, BigDecimal reference,
+              BigDecimal suggestedStop, ExitPolicy policy, String model, String reason, SingleSymbolAiAdvisor.Signal signal,
+              OkxInstrumentRules rules, List<Integer> leverageTiers, boolean preferMaker,
+              SingleSymbolEntryRisk.SignalWindow window) {
+        return open(agent, symbol, side, new MarginBudget(budget, budget), reference, suggestedStop, policy,
+                model, reason, signal, rules, leverageTiers, preferMaker, window);
+    }
+
+    Fill open(TradingAgentEntity agent, String symbol, String side, MarginBudget budget, BigDecimal reference,
+              BigDecimal suggestedStop, ExitPolicy policy, String model, String reason, SingleSymbolAiAdvisor.Signal signal,
+              OkxInstrumentRules rules, List<Integer> leverageTiers, boolean preferMaker,
+              SingleSymbolEntryRisk.SignalWindow window) {
+        if (window != null) window.requireUnexpired();
         // Include stopped agents: an ambiguous submission still consumes wallet capacity.
         boolean reserved = agents.findByUserNameOrderByUpdatedAtDesc(agent.getUserName()).stream()
                 .anyMatch(other -> !agent.getId().equals(other.getId()) && other.getPendingEntryJson() != null);
         if (reserved) throw new IllegalStateException("账户有其他待对账开仓单");
         String exchangeMode = FixedSymbolExchangeScope.capture(rest.tradingMode());
-        OkxPositionMode mode = modes.positionMode();
+        OkxPositionMode mode = SingleSymbolEntryRisk.preflight(window,modes::positionMode);
         if (mode == null) throw new IllegalStateException("持仓模式不可用");
         BigDecimal fee = policy.feePct().movePointLeft(2);
         tiers: for (int leverage : leverageTiers) {
             boolean leverageConfirmed = false;
             BigDecimal previousSize = null;
             for (int attempt = 0; attempt < 2; attempt++) {
-                JsonNode balance = requireSuccess(rest.privateGet("/api/v5/account/balance")).path("data").path(0);
+                var wallet = SingleSymbolEntryRisk.readPair("risk_wallet", window,
+                        () -> rest.privateGet("/api/v5/account/balance"),
+                        () -> rest.privateGet("/api/v5/account/max-size?instId=" + OkxRestClient.encode(symbol)
+                                + "&tdMode=isolated&leverage=" + leverage));
+                if (window != null) window.requireUnexpired();
+                JsonNode balance = requireSuccess(wallet.first()).path("data").path(0);
                 BigDecimal available = spendableUsdt(balance);
                 BigDecimal equity;
                 try {
@@ -111,31 +155,43 @@ final class SingleSymbolLiveEntry {
                     throw new EntryRiskException("ENTRY_EQUITY_UNKNOWN: 账户净值无法确认", ex);
                 }
                 if (equity.signum() <= 0) throw new EntryRiskException("ENTRY_EQUITY_UNKNOWN: 账户净值非正");
-                JsonNode limits = rest.privateGet("/api/v5/account/max-size?instId=" + OkxRestClient.encode(symbol)
-                        + "&tdMode=isolated&leverage=" + leverage);
-                JsonNode row = requireSuccess(limits).path("data").path(0);
+                JsonNode row = requireSuccess(wallet.second()).path("data").path(0);
                 if (!symbol.equals(row.path("instId").asText())) throw new IllegalStateException("交易所限额合约不匹配");
                 BigDecimal max = decimal(row, side.equals("long") ? "maxBuy" : "maxSell");
-                SingleSymbolEntryRisk.requireFlat(rest, symbol, mode);
-                var book = SingleSymbolEntryRisk.book(rest, symbol, "long".equals(side), policy.slipPct());
+                SingleSymbolEntryRisk.requireFlat(rest, symbol, mode, window);
+                if (window != null) window.requireUnexpired();
+                var quote = SingleSymbolEntryRisk.quote(rest, symbol, "long".equals(side), policy.slipPct(), window);
+                var book = quote.book();
+                BigDecimal makerPx = preferMaker && book.makerPrice() != null && book.makerPrice().signum() > 0
+                        ? rules.normalizePrice(book.makerPrice()) : null;
+                boolean useMaker = makerPx != null && makerPx.signum() > 0;
+                // The attached stop, loss budget and persisted intent must share the actual post-only limit.
+                BigDecimal orderPrice = useMaker ? makerPx : book.entry();
+                if (window != null) window.requireCurrent(reference, orderPrice);
+                // A retry after an exchange rejection must not pause the agent at a lower leverage.
+                if (attempt == 0 && leverage == leverageTiers.get(0)) {
+                    budget.requireMinimum(rules, orderPrice, leverage, fee);
+                }
                 SingleSymbolEntryRisk.Plan plan;
                 try {
-                    plan = SingleSymbolEntryRisk.plan(agent, symbol, side, book.entry(), rules, policy,
+                    plan = SingleSymbolEntryRisk.plan(agent, symbol, side, orderPrice, rules, policy,
                             reference, suggestedStop, leverage);
                 } catch (ExitPolicyResolver.LeveragePolicyConflict conflict) {
                     if (leverage != leverageTiers.get(leverageTiers.size() - 1)) continue tiers;
                     throw conflict;
                 }
                 BigDecimal lossCap = SingleSymbolEntryRisk.lossLimitedSize(agent, equity, singleLossRate, plan, rules);
-                BigDecimal size = size(rules, budget, available, book.entry(), leverage, fee,
+                BigDecimal size = size(rules, budget.usable(), available, plan.entry(), leverage, fee,
                         max.min(plan.maxContracts()).min(book.contracts()).min(lossCap));
                 if (previousSize != null) {
                     size = size.min(rules.floorToLot(previousSize.multiply(new BigDecimal("0.98"))))
                             .min(previousSize.subtract(rules.lotSize()));
                 }
                 if (size.compareTo(rules.minSize()) < 0) throw new EntryRiskException("ENTRY_MIN_SIZE: 可用余额、方向限额或滑点内深度低于最小张数");
-                var tier = SingleSymbolEntryRisk.tier(rest, symbol, size);
-                var mark = SingleSymbolEntryRisk.mark(rest, symbol);
+                var prices = quote.prices().apply(size);
+                if (window != null) window.requireUnexpired();
+                var tier = prices.first();
+                var mark = prices.second();
                 if (!SingleSymbolEntryRisk.liquidationSafe(plan, leverage, tier, mark)) {
                     if (leverage != leverageTiers.get(leverageTiers.size() - 1)) continue tiers;
                     throw new EntryRiskException("ENTRY_LIQUIDATION_BUFFER: 强平缓冲或档位杠杆不足，lever=" + leverage
@@ -151,15 +207,35 @@ final class SingleSymbolLiveEntry {
                         List.of("tp1R", "tp2R", "tp3R", "stage1LockR", "stage2LockR"))) {
                     riskReason = "杠杆" + leverage + "x止盈按ROE校准；" + riskReason;
                 }
-                BigDecimal makerPx = preferMaker && book.makerPrice() != null && book.makerPrice().signum() > 0
-                        ? rules.normalizePrice(book.makerPrice()) : null;
-                boolean useMaker = makerPx != null && makerPx.signum() > 0;
                 Intent intent = new Intent(id, symbol, side, leverage, size, plan.entry(), plan.firstTarget(), plan.stop(),
                         model, riskReason, signal, plan.policy().toJson(), exchangeMode,
                         book.timestamp(), mark.timestamp(), useMaker ? makerPx : null);
+                if (window != null) window.requireCurrent(reference, orderPrice);
+                try {
+                    gateway.prepareEntry(id, symbol, side.toUpperCase(java.util.Locale.ROOT), agent.getId(),
+                            com.example.quant.agent.journal.DecisionJournal.fields("signalPrice", reference,
+                                    "price", plan.entry(), "orderPrice", makerPx, "stop", plan.stop(),
+                                    "target", plan.firstTarget(), "size", size, "leverage", leverage,
+                                    "equity", equity, "lossCap", lossCap, "depthCap", book.contracts(),
+                                    "policy", plan.policy(), "agentVersion", agent.getVersionNo(),
+                                    "quoteAt", book.timestamp(), "markAt", mark.timestamp()));
+                } catch (RuntimeException ex) {
+                    throw new EntryRiskException("JOURNAL_PREPARE_FAILED", ex);
+                }
                 if (!leverageConfirmed) {
-                    try {
-                        confirmLeverage(symbol, side, mode, leverage);
+                    if (window != null) window.requireCurrent(reference, orderPrice);
+                    long revision = agent.getRevision();
+                    try (var ignored = window == null ? null : com.example.quant.okxtrade.EntryObservation
+                            .beforeFixedLeverage(symbol, () -> {
+                                window.requireCurrent(reference, orderPrice);
+                                if (agents.fixedApprovalRevision(agent.getId(),agent.getUserName(),symbol)
+                                        .filter(current -> current == revision).isEmpty()) throw new AuthorizationChanged();
+                                // Re-check after DB wait, immediately before writing to the transport.
+                                book.requireFresh();
+                                mark.requireFresh();
+                                window.requireCurrent(reference, orderPrice);
+                            })) {
+                        confirmLeverage(symbol, side, mode, leverage, id);
                         leverageConfirmed = true;
                     } catch (OkxApiRejectedException ex) {
                         if (leverage != leverageTiers.get(leverageTiers.size() - 1)
@@ -169,8 +245,11 @@ final class SingleSymbolLiveEntry {
                 }
                 book.requireFresh();
                 mark.requireFresh();
+                if (window != null) window.requireCurrent(reference, orderPrice);
+                String pendingJson;
                 try {
-                    agent.setPendingEntryJson(mapper.writeValueAsString(intent));
+                    pendingJson = mapper.writeValueAsString(intent);
+                    agent.setPendingEntryJson(pendingJson);
                 } catch (Exception ex) {
                     throw new IllegalStateException("开仓意图序列化失败", ex);
                 }
@@ -188,19 +267,36 @@ final class SingleSymbolLiveEntry {
                     // No order was sent if the market observation aged out during the intent commit.
                     book.requireFresh();
                     mark.requireFresh();
-                    JsonNode ack = requireSuccess(gateway.placeOrder(body, new TradingOperationContext(
-                            TradingOperationType.OPEN_POSITION, null, symbol, side, "REALTIME_SINGLE_SYMBOL_AGENT_" + agent.getId())));
+                    if (window != null) window.requireCurrent(reference, orderPrice);
+                    var context = TradingOperationContext.of(TradingOperationType.OPEN_POSITION,
+                            agent.getUserName(), id, "REALTIME_SINGLE_SYMBOL_AGENT_" + agent.getId()).withDirection(side);
+                    if (window != null) {
+                        long revision = agent.getRevision();
+                        context = context.withSubmissionCheck(() -> {
+                            if (agents.fixedExecutionRevision(agent.getId(), agent.getUserName())
+                                    .filter(current -> current == revision).isEmpty()) throw new AuthorizationChanged();
+                            book.requireFresh();
+                            mark.requireFresh();
+                            window.requireCurrent(reference, orderPrice);
+                        });
+                    }
+                    // Restrict only pending approval GETs. POST and subsequent reconciliation are independent.
+                    var submission = context;
+                    JsonNode ack = requireSuccess(SingleSymbolEntryRisk.preflight(window,
+                            () -> gateway.placeOrder(body, submission)));
                     JsonNode first = ack.path("data").path(0);
                     String code = first.path("sCode").asText("");
                     if (!code.isBlank() && !"0".equals(code))
                         throw OkxApiRejectedException.fromResponse(code, "sCode=" + code + " " + first.path("sMsg").asText());
                 } catch (EntryRiskException ex) {
-                    agent.setPendingEntryJson(null);
-                    persistIntent(agent);
+                    clearUnsentIntent(agent, pendingJson);
                     throw ex;
+                } catch (AuthorizationChanged revoked) {
+                    clearRevokedIntent(agent, pendingJson);
+                    throw revoked;
                 } catch (OkxApiRejectedException | OrderNotSubmittedException ex) {
-                    agent.setPendingEntryJson(null);
-                    persistIntent(agent);
+                    clearUnsentIntent(agent, pendingJson);
+                    if (ex.getCause() instanceof SingleSymbolEntryRisk.SignalChanged changed) throw changed;
                     if (attempt == 0 && ex instanceof OkxApiRejectedException && ex.getMessage().contains("51008")) {
                         previousSize = size;
                         continue;
@@ -220,15 +316,17 @@ final class SingleSymbolLiveEntry {
         throw new IllegalStateException("交易所未接受杠杆");
     }
 
-    private void confirmLeverage(String symbol, String side, OkxPositionMode mode, int leverage) {
+    private void confirmLeverage(String symbol, String side, OkxPositionMode mode, int leverage, String id) {
         Map<String, String> body = new LinkedHashMap<>(Map.of(
                 "instId", symbol, "mgnMode", "isolated", "lever", Integer.toString(leverage)));
         if (mode == OkxPositionMode.LONG_SHORT) body.put("posSide", side);
-        JsonNode rows = requireSuccess(gateway.setLeverage(body)).path("data");
+        JsonNode rows = requireSuccess(gateway.setEntryLeverage(body, id)).path("data");
         JsonNode row = rows.path(0);
         String actualSide = row.path("posSide").asText("");
         String expectedSide = mode == OkxPositionMode.NET ? "net" : side;
-        if (!rows.isArray() || rows.size() != 1 || !symbol.equals(row.path("instId").asText())
+        String itemCode = row.path("sCode").asText("");
+        if (!rows.isArray() || rows.size() != 1 || (!itemCode.isBlank() && !"0".equals(itemCode))
+                || !symbol.equals(row.path("instId").asText())
                 || !"isolated".equals(row.path("mgnMode").asText())
                 || !(expectedSide.equals(actualSide) || mode == OkxPositionMode.NET && actualSide.isEmpty())
                 || !matchesLeverage(row, leverage)) {
@@ -247,6 +345,49 @@ final class SingleSymbolLiveEntry {
     static class EntryRiskException extends IllegalStateException {
         EntryRiskException(String message) { super(message); }
         EntryRiskException(String message, Throwable cause) { super(message, cause); }
+    }
+
+    static final class BelowMinimumMargin extends EntryRiskException {
+        final BigDecimal required;
+        BelowMinimumMargin(BigDecimal required) {
+            super("ENTRY_MIN_SIZE: 按实际委托价及手续费计算，预算不足最小张数");
+            this.required = required;
+        }
+    }
+
+    static final class AuthorizationChanged extends OrderNotSubmittedException {
+        AuthorizationChanged() {
+            super("ENTRY_AUTHORIZATION_CHANGED: 代理已暂停或配置已变化，本轮开仓作废", null);
+        }
+    }
+
+    private void clearUnsentIntent(TradingAgentEntity agent, String pendingJson) {
+        if (!pendingJson.equals(agent.getPendingEntryJson())) throw new AuthorizationChanged();
+        agent.setPendingEntryJson(null);
+        try {
+            persistIntent(agent);
+        } catch (IntentPersistenceException failed) {
+            // A pause can also race an earlier rejection, before the final authorization check runs.
+            if (!(failed.getCause() instanceof org.springframework.dao.OptimisticLockingFailureException)) throw failed;
+            clearRevokedIntent(agent, pendingJson);
+            throw new AuthorizationChanged();
+        }
+    }
+
+    private void clearRevokedIntent(TradingAgentEntity original, String pendingJson) {
+        // A concurrent pause/change owns the newer revision. Clear only this unsent intent.
+        try {
+            var current = agents.findByIdAndUserName(original.getId(), original.getUserName()).orElse(null);
+            if (current != null && (current.getActivePositionSide() == null || current.getActivePositionSide().isBlank())
+                    && pendingJson.equals(current.getPendingEntryJson())) {
+                current.setPendingEntryJson(null);
+                persistIntent(current);
+            }
+        } catch (IntentPersistenceException ex) {
+            throw ex;
+        } catch (RuntimeException ex) {
+            throw new IntentPersistenceException(ex);
+        }
     }
 
     static final class IntentPersistenceException extends IllegalStateException {
@@ -284,7 +425,7 @@ final class SingleSymbolLiveEntry {
     static BigDecimal size(OkxInstrumentRules rules, BigDecimal budget, BigDecimal available, BigDecimal price,
                            int leverage, BigDecimal feeRate, BigDecimal directionalMax) {
         BigDecimal lever = BigDecimal.valueOf(leverage);
-        BigDecimal notional = budget.min(available).multiply(new BigDecimal("0.98")).multiply(lever)
+        BigDecimal notional = budget.min(available).multiply(FEE_BUFFER_FACTOR).multiply(lever)
                 .divide(BigDecimal.ONE.add(feeRate.multiply(lever)), 16, RoundingMode.DOWN);
         BigDecimal perContract = rules.contractValueInQuoteCurrencyForAudit()
                 ? rules.contractValue() : rules.contractValue().multiply(price);
@@ -292,58 +433,95 @@ final class SingleSymbolLiveEntry {
         return size.compareTo(rules.minSize()) < 0 ? BigDecimal.ZERO : rules.capToMaxMarketSize(size);
     }
 
-    /**
-     * 震荡/过渡市 POST_ONLY Maker 挂单对账：轮询等待最多 10 秒，未完全成交则撤单并回读最终成交量。
-     */
+    /** A confirmed live order keeps its durable intent. Let the scheduler wait outside the account lock. */
+    static final class MakerPending extends IllegalStateException {
+        private final Intent intent;
+        private final long nextCheckAtMillis;
+
+        private MakerPending(Intent intent, long nextCheckAtMillis) {
+            super("等待 Maker 开仓订单成交");
+            this.intent = intent;
+            this.nextCheckAtMillis = nextCheckAtMillis;
+        }
+
+        Intent intent() { return intent; }
+        long nextCheckAtMillis() { return nextCheckAtMillis; }
+    }
+
+    static long nextMakerCheckAtMillis(Intent intent) {
+        return Math.min(System.currentTimeMillis() + MAKER_POLL_MS, intent.bookTime() + MAKER_LIFETIME_MS);
+    }
+
     Fill reconcileMaker(Intent intent) {
-        if (intent.exitPolicyJson() != null)
-            FixedSymbolExchangeScope.requireMatch(intent.exitPolicyJson(), intent.exchangeMode(), rest.tradingMode());
-        Map<String, String> key = Map.of("instId", intent.symbol(), "clOrdId", intent.id());
-        for (int i = 0; i < 10; i++) {
-            JsonNode row = requireSuccess(gateway.queryOrder(key)).path("data").path(0);
-            if (!intent.id().equals(row.path("clOrdId").asText()) || !intent.symbol().equals(row.path("instId").asText())
-                    || row.path("ordId").asText("").isBlank()) {
-                sleepQuietly(1000L);
-                continue;
-            }
-            String state = row.path("state").asText();
-            boolean terminal = List.of("filled", "canceled", "mmp_canceled").contains(state);
-            BigDecimal filled = decimal(row, "accFillSz");
-            if (terminal) {
-                BigDecimal price = filled.signum() > 0 ? decimal(row, "avgPx") : BigDecimal.ZERO;
-                return new Fill(intent, row.path("ordId").asText(), filled, price, true);
-            }
-            sleepQuietly(1000L);
-        }
-        try {
-            gateway.cancelOrder(Map.of("instId", intent.symbol(), "clOrdId", intent.id()));
-        } catch (RuntimeException ignored) {
-            // Order may have just filled right before cancel; final query below confirms truth.
-        }
-        sleepQuietly(300L);
         return reconcile(intent);
     }
 
-    private static void sleepQuietly(long millis) {
-        try {
-            Thread.sleep(millis);
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-        }
+    Fill observeMaker(Intent intent) {
+        return readFill(intent);
+    }
+
+    /** A stop or a verified flat position ends the resting window, even before the maker deadline. */
+    Fill cancelMakerForExit(Intent intent, String orderId, BigDecimal alreadyFilled) {
+        var observed = observeMaker(intent);
+        if (intent.makerPrice() == null || intent.makerPrice().signum() <= 0
+                || !observed.orderId().equals(orderId) || alreadyFilled == null
+                || observed.quantity().compareTo(alreadyFilled) < 0)
+            throw new IllegalStateException("退出前开仓订单归属或累计成交不一致");
+        return observed.terminal() ? observed : cancelRemainder(observed);
     }
 
     Fill reconcile(Intent intent) {
-        if (intent.exitPolicyJson() != null)
-            FixedSymbolExchangeScope.requireMatch(intent.exitPolicyJson(), intent.exchangeMode(), rest.tradingMode());
+        var fill = readFill(intent);
+        if (!fill.terminal() && intent.makerPrice() != null && intent.makerPrice().signum() > 0) {
+            // The original persisted quote anchors expiry, including after restart.
+            if (intent.bookTime() <= System.currentTimeMillis() - MAKER_LIFETIME_MS) return cancelRemainder(fill);
+            // A partial must reach protection on this pass while its remainder stays pending.
+            if (fill.quantity().signum() == 0) throw new MakerPending(intent, nextMakerCheckAtMillis(intent));
+        }
+        return requireFillOrTerminal(fill);
+    }
+
+    private Fill cancelRemainder(Fill observed) {
+        var intent = observed.intent();
+        FixedSymbolExchangeScope.requireMode(intent.exchangeMode(), rest.tradingMode());
+        try {
+            gateway.cancelOrder(Map.of("instId", intent.symbol(), "clOrdId", intent.id()));
+        } catch (RuntimeException uncertain) {
+            // A cancellation acknowledgement (or lost reply) cannot tell us the final fill.
+        }
+        var after = readFill(intent);
+        if (!observed.orderId().equals(after.orderId()) || after.quantity().compareTo(observed.quantity()) < 0) {
+            throw new IllegalStateException("撤单后开仓回报不一致，等待原单对账");
+        }
+        return requireFillOrTerminal(after);
+    }
+
+    private static Fill requireFillOrTerminal(Fill fill) {
+        if (!fill.terminal() && fill.quantity().signum() <= 0) throw new IllegalStateException("等待开仓订单成交");
+        return fill;
+    }
+
+    private Fill readFill(Intent intent) {
+        if (intent.exitPolicyJson() != null || intent.makerPrice() != null)
+            FixedSymbolExchangeScope.requireMode(intent.exchangeMode(), rest.tradingMode());
         Map<String, String> key = Map.of("instId", intent.symbol(), "clOrdId", intent.id());
-        JsonNode row = requireSuccess(gateway.queryOrder(key)).path("data").path(0);
-        if (!intent.id().equals(row.path("clOrdId").asText()) || !intent.symbol().equals(row.path("instId").asText())
-                || row.path("ordId").asText("").isBlank()) throw new IllegalStateException("等待精确开仓订单对账");
+        var rows = requireSuccess(gateway.queryOrder(key)).path("data");
+        JsonNode row = rows.path(0);
+        String expected = "long".equals(intent.side()) ? "buy" : "sell";
+        if (rows.size() != 1 || !intent.id().equals(row.path("clOrdId").asText())
+                || !intent.symbol().equals(row.path("instId").asText()) || row.path("ordId").asText("").isBlank()
+                || !expected.equals(row.path("side").asText(expected))
+                || !List.of("net", intent.side()).contains(row.path("posSide").asText("net"))
+                || row.path("reduceOnly").asBoolean(false))
+            throw new IllegalStateException("等待精确开仓订单对账");
         String state = row.path("state").asText();
         boolean terminal = List.of("filled", "canceled", "mmp_canceled").contains(state);
+        if (!terminal && !"live".equals(state) && !"partially_filled".equals(state)) {
+            throw new IllegalStateException("开仓订单状态未知");
+        }
         BigDecimal filled = decimal(row, "accFillSz");
-        if (filled.signum() < 0 || filled.compareTo(intent.size()) > 0) throw new IllegalStateException("开仓成交张数异常");
-        if (!terminal && filled.signum() <= 0) throw new IllegalStateException("等待开仓订单成交");
+        if (filled.signum() < 0 || filled.compareTo(intent.size()) > 0 || ("filled".equals(state) && filled.signum() == 0))
+            throw new IllegalStateException("开仓成交张数异常");
         BigDecimal price = filled.signum() > 0 ? decimal(row, "avgPx") : BigDecimal.ZERO;
         if (filled.signum() > 0 && price.signum() <= 0) throw new IllegalStateException("开仓均价未确认");
         return new Fill(intent, row.path("ordId").asText(), filled, price, terminal);

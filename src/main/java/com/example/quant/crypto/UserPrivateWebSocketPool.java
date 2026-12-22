@@ -5,56 +5,69 @@ import com.example.quant.agent.platform.TradingAgentEntity;
 import com.example.quant.agent.platform.TradingAgentRepository;
 import com.example.quant.agent.platform.TradingAgentRunMode;
 import com.example.quant.agent.platform.TradingAgentStatus;
-import com.example.quant.auth.AuthUserContext;
+import com.example.quant.account.OkxAccountBoundEvent;
+import com.example.quant.account.OkxAccountUnboundEvent;
+import com.example.quant.account.ClosePositionRecordRepository;
+import com.example.quant.account.ExchangePositionRepository;
+import com.example.quant.agent.platform.TradingAgentMode;
+import com.example.quant.order.PendingOrderRepository;
+import com.example.quant.realtime.live.PrivateAccountSnapshots;
+import com.example.quant.realtime.live.PrivateSocketWorkers;
+import com.example.quant.system.SystemControlService;
 import com.example.quant.config.OkxProperties;
 import com.example.quant.config.TradingMode;
 import com.example.quant.config.TradingProperties;
 import com.example.quant.okxtrade.OkxOrderEventService;
 import com.example.quant.system.OkxRuntimeReconciliationService;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.WebSocket;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 /**
  * Multi-user dynamic private WebSocket connection pool.
- * Maintains isolated private WS sessions only for users who have active non-PAPER trading agents.
+ * Maintains isolated private WS sessions for active non-PAPER users and unresolved exchange exposure.
  * A failure or credential revocation on one user's session never impacts any other user.
  */
 @Service
 public class UserPrivateWebSocketPool {
-    private static final Logger log = LoggerFactory.getLogger(UserPrivateWebSocketPool.class);
-    private static final URI DEMO_PRIVATE_URL = URI.create("wss://wspap.okx.com:8443/ws/v5/private");
-    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(6);
-
-    private final TradingMode tradingMode;
-    private final OkxProperties properties;
-    private final OkxAccountBindingService binding;
-    private final OkxSigner signer;
-    private final ObjectMapper objectMapper;
-    private final OkxOrderEventService orderEvents;
-    private final OkxRuntimeReconciliationService reconciliation;
+    private static final List<String> PENDING = List.of("BUDGET_RESERVED","CONFIRMING","SUBMITTING",
+            "UNKNOWN_SUBMIT_STATUS","SUBMITTED","ENTRY_FILLED","PROTECTION_PENDING","PROTECTION_FAILED",
+            "PROTECTION_REPLAN_REQUIRED","PROTECTION_RULES_STALE","CLOSE_SUBMITTED","CLOSED_RECONCILING",
+            "SIDEWAYS_TIMEOUT","MAX_HOLD_TIMEOUT","EMERGENCY_ATTENTION_REQUIRED","PROTECTION_SUBMITTED",
+            "ACTIVE","ACTIVE_WITH_TP_WARNING","SIDEWAYS_TIMEOUT_TP_ADJUSTED");
+    private final OkxPrivateSession.Services services;
     private final TradingAgentRepository agentRepository;
-    private final OkxWebSocketService.Connector connector;
-    private final Clock clock;
-    private final Map<String, UserSession> sessions = new ConcurrentHashMap<>();
+    private final Map<String, OkxPrivateSession> sessions = new ConcurrentHashMap<>();
+    private PrivateSocketWorkers workers;
+    private PrivateAccountSnapshots snapshots;
+    private SystemControlService control;
+    private OkxWebSocketService primaryConnection;
+    private volatile String sharedOwner;
+    private ExchangePositionRepository positions;
+    private PendingOrderRepository pending;
+    private ClosePositionRecordRepository closes;
+
+    @Autowired
+    void configureLive(PrivateSocketWorkers workers, PrivateAccountSnapshots snapshots, SystemControlService control,
+                       ExchangePositionRepository positions, PendingOrderRepository pending, ClosePositionRecordRepository closes,
+                       OkxWebSocketService primaryConnection) {
+        this.workers = workers;
+        this.snapshots = snapshots;
+        this.control = control;
+        this.positions = positions;
+        this.pending = pending;
+        this.closes = closes;
+        this.primaryConnection = primaryConnection;
+    }
 
     @Autowired
     public UserPrivateWebSocketPool(
@@ -76,8 +89,7 @@ public class UserPrivateWebSocketPool {
                 orderEvents,
                 reconciliation,
                 agentRepository,
-                (uri, listener) -> HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).build()
-                        .newWebSocketBuilder().connectTimeout(CONNECT_TIMEOUT).buildAsync(uri, listener),
+                OkxWebSocketService::openPrivate,
                 Clock.systemUTC()
         );
     }
@@ -94,58 +106,80 @@ public class UserPrivateWebSocketPool {
             OkxWebSocketService.Connector connector,
             Clock clock
     ) {
-        this.tradingMode = tradingProperties == null ? TradingMode.DISABLED : tradingProperties.mode();
-        this.properties = properties;
-        this.binding = binding;
-        this.signer = signer;
-        this.objectMapper = objectMapper;
-        this.orderEvents = orderEvents;
-        this.reconciliation = reconciliation;
+        this.services = new OkxPrivateSession.Services(tradingProperties == null ? TradingMode.DISABLED
+                : tradingProperties.mode(), properties,binding,signer,objectMapper,orderEvents,reconciliation,connector,clock);
         this.agentRepository = agentRepository;
-        this.connector = connector;
-        this.clock = clock;
     }
 
     @Scheduled(fixedDelay = 2000L, initialDelay = 6000L)
     public void maintainPool() {
-        if (!tradingMode.writesEnabled()) {
-            disconnectAll("TRADING_MODE_DISABLED");
+        if (!services.mode().writesEnabled()) {
+            stop();
             return;
         }
-        Set<String> desiredUsers = agentRepository.findByStatusOrderByUpdatedAtAsc(TradingAgentStatus.RUNNING).stream()
+        Set<String> desired = agentRepository.findByStatusOrderByUpdatedAtAsc(TradingAgentStatus.RUNNING).stream()
                 .filter(agent -> agent.getRunMode() != TradingAgentRunMode.PAPER)
                 .map(TradingAgentEntity::getUserName)
                 .filter(u -> u != null && !u.isBlank())
                 .collect(Collectors.toSet());
-
-        // Disconnect sessions for users who no longer have active live/demo agents
-        sessions.keySet().stream()
-                .filter(user -> !desiredUsers.contains(user))
-                .toList()
-                .forEach(user -> removeSession(user, "NO_ACTIVE_NON_PAPER_AGENT"));
-
-        Instant now = clock.instant();
-        for (String username : desiredUsers) {
-            UserSession session = sessions.computeIfAbsent(username, UserSession::new);
-            try {
-                maintainUser(session, now);
-            } catch (Exception ex) {
-                log.warn("Private WS pool maintenance failed for user={}: {}", username, ex.getMessage());
-                session.onDisconnected("WS_MAINTAIN_ERROR", now, baseReconnectDelayMs());
-            }
+        for (var agent : agentRepository.findByModeAndActiveSymbolIsNotNull(TradingAgentMode.SINGLE_SYMBOL)) {
+            if (agent.getRunMode() != TradingAgentRunMode.PAPER
+                    && (agent.getActivePositionSide() != null || agent.getPendingEntryJson() != null))
+                desired.add(agent.getUserName());
+        }
+        if (positions != null) {
+            String mode = services.mode().name();
+            positions.findByOwnershipNot("CLOSED").stream()
+                    .filter(p -> mode.equals(p.getExchangeMode()) && p.getSize() != null && p.getSize().signum() != 0)
+                    .forEach(p -> desired.add(p.getUserName()));
+            pending.findByStatusIn(PENDING).stream().filter(p -> mode.equals(p.getExchangeMode()))
+                    .forEach(p -> desired.add(p.getUserName()));
+            for (String state : List.of("CLOSE_SUBMITTING","CLOSE_SUBMIT_UNKNOWN","CLOSE_SUBMITTED"))
+                closes.findByStatus(state).stream().filter(c -> mode.equals(c.getExchangeMode()))
+                        .forEach(c -> desired.add(c.getUserName()));
+        }
+        desired.removeIf(u -> u == null || u.isBlank());
+        sharedOwner = desired.stream().filter(this::primary).findFirst().orElse(null);
+        desired.removeIf(this::primary);
+        sessions.keySet().stream().filter(user -> !desired.contains(user)).toList().forEach(this::remove);
+        for (String owner : desired) {
+            sessions.computeIfAbsent(owner, name -> new OkxPrivateSession(name,services,
+                    () -> !primary(name),null,workers,snapshots)).maintain();
         }
     }
+
+    private boolean primary(String user) {
+        if (control == null) return false;
+        var primary = control.autoTradeOwnerUsername();
+        return user.equals(primary == null || primary.isBlank() ? "local-admin" : primary);
+    }
+
+    @org.springframework.context.event.EventListener
+    void rebound(OkxAccountBoundEvent event) { remove(event.username()); }
+
+    @org.springframework.context.event.EventListener
+    void unbound(OkxAccountUnboundEvent event) { remove(event.username()); }
+
+    private void remove(String user) {
+        var session = sessions.remove(user);
+        if (session != null) session.retire("PRIVATE_WS_RETIRED");
+    }
+
+    @jakarta.annotation.PreDestroy
+    void stop() { List.copyOf(sessions.keySet()).forEach(this::remove); }
 
     public UserWsStatus statusForUser(String username) {
         if (username == null || username.isBlank()) {
             return new UserWsStatus("", OkxPrivateWebSocketState.DISCONNECTED.name(), "NO_USER", null);
         }
-        UserSession session = sessions.get(username.trim());
+        OkxPrivateSession session = sessions.get(username.trim());
         if (session == null) {
+            var primary = primaryConnection == null ? null : primaryConnection.primarySession();
+            if (primary != null && primary.username().equals(username.trim())) return primary;
             return new UserWsStatus(
                     username.trim(),
                     OkxPrivateWebSocketState.DISCONNECTED.name(),
-                    tradingMode.writesEnabled() ? "IDLE_NO_ACTIVE_AGENT" : "TRADING_MODE_DISABLED",
+                    services.mode().writesEnabled() ? "IDLE_NO_ACTIVE_AGENT" : "TRADING_MODE_DISABLED",
                     null
             );
         }
@@ -153,110 +187,12 @@ public class UserPrivateWebSocketPool {
     }
 
     public List<UserWsStatus> poolSnapshot() {
-        return sessions.values().stream()
-                .map(UserSession::snapshot)
+        var shared = primaryConnection == null ? null : primaryConnection.primarySession();
+        return java.util.stream.Stream.concat(sessions.values().stream().filter(s -> !primary(s.owner))
+                        .map(OkxPrivateSession::snapshot),
+                java.util.stream.Stream.ofNullable(shared).filter(s -> s.username().equals(sharedOwner)))
                 .sorted(Comparator.comparing(UserWsStatus::username))
                 .toList();
-    }
-
-    private void maintainUser(UserSession session, Instant now) {
-        OkxPrivateWebSocketProtocol current = session.protocol;
-        if (session.socket != null && current != null) {
-            if (current.state() == OkxPrivateWebSocketState.FAILED
-                    || current.state() == OkxPrivateWebSocketState.DEGRADED) {
-                session.abortSocket();
-                session.onDisconnected(current.reason(), now, baseReconnectDelayMs());
-                return;
-            }
-            long heartbeatMs = properties == null ? 20_000L : Math.max(1_000L, properties.websocket().heartbeatIntervalMs());
-            Instant lastMessage = current.lastMessageAt();
-            if (lastMessage != null && Duration.between(lastMessage, now).toMillis() > heartbeatMs * 2) {
-                session.abortSocket();
-                session.onDisconnected("PRIVATE_WS_STALE", now, baseReconnectDelayMs());
-                return;
-            }
-            if (Duration.between(session.lastPingAt, now).toMillis() >= heartbeatMs) {
-                current.ping();
-                session.lastPingAt = now;
-            }
-            if (current.state() == OkxPrivateWebSocketState.READY
-                    && (session.reconciliationRequested || Duration.between(session.lastReconciliationAt, now).toSeconds() >= 30)) {
-                session.reconciliationRequested = false;
-                reconcileUser(session);
-            }
-            return;
-        }
-        if (now.isBefore(session.nextReconnectAt)) {
-            return;
-        }
-        connectUser(session, now);
-    }
-
-    private void connectUser(UserSession session, Instant now) {
-        if (connector == null || session.socket != null) {
-            return;
-        }
-        Optional<OkxAccountBindingService.OkxCredentials> credentials =
-                AuthUserContext.callAs(session.username, binding::credentials);
-        if (credentials.isEmpty()) {
-            session.state = OkxPrivateWebSocketState.DISCONNECTED;
-            session.reason = "OKX_ACCOUNT_UNBOUND";
-            session.nextReconnectAt = now.plusSeconds(30);
-            return;
-        }
-        boolean reconnecting = session.reconnectAttempt > 0;
-        session.state = reconnecting ? OkxPrivateWebSocketState.RECONNECTING : OkxPrivateWebSocketState.CONNECTING;
-        session.reason = reconnecting ? "RECONNECTING" : "CONNECTING";
-        OkxPrivateWebSocketProtocol nextProtocol = new OkxPrivateWebSocketProtocol(
-                objectMapper, signer, orderEvents, () -> reconcileUser(session), clock, session.username,
-                () -> session.reconciliationRequested = true
-        );
-        session.protocol = nextProtocol;
-        nextProtocol.markConnecting(reconnecting);
-        connector.connect(privateUri(), new PoolListener(session, nextProtocol, credentials.get()))
-                .whenComplete((connected, error) -> {
-                    if (error != null) {
-                        nextProtocol.fail("WS_CONNECT_FAILED");
-                        session.onDisconnected("WS_CONNECT_FAILED", clock.instant(), baseReconnectDelayMs());
-                    }
-                });
-    }
-
-    private boolean reconcileUser(UserSession session) {
-        OkxRuntimeReconciliationService.Result result = reconciliation.reconcile(session.username);
-        session.lastReconciliationAt = clock.instant();
-        if (result.ready()) {
-            session.reconnectAttempt = 0;
-            return true;
-        }
-        session.reason = result.reason();
-        return false;
-    }
-
-    private void disconnectAll(String reason) {
-        for (String user : List.copyOf(sessions.keySet())) {
-            removeSession(user, reason);
-        }
-    }
-
-    private void removeSession(String username, String reason) {
-        UserSession removed = sessions.remove(username);
-        if (removed != null) {
-            removed.abortSocket();
-            removed.state = OkxPrivateWebSocketState.DISCONNECTED;
-            removed.reason = reason;
-        }
-    }
-
-    private URI privateUri() {
-        if (tradingMode == TradingMode.DEMO) {
-            return DEMO_PRIVATE_URL;
-        }
-        return URI.create(properties.websocket().privateUrl());
-    }
-
-    private long baseReconnectDelayMs() {
-        return properties == null ? 3_000L : Math.max(1_000L, properties.websocket().reconnectDelayMs());
     }
 
     public record UserWsStatus(
@@ -267,109 +203,4 @@ public class UserPrivateWebSocketPool {
     ) {
     }
 
-    private static final class UserSession {
-        final String username;
-        volatile OkxPrivateWebSocketState state = OkxPrivateWebSocketState.DISCONNECTED;
-        volatile String reason = "NOT_CONNECTED";
-        volatile WebSocket socket;
-        volatile OkxPrivateWebSocketProtocol protocol;
-        volatile Instant nextReconnectAt = Instant.EPOCH;
-        volatile Instant lastPingAt = Instant.EPOCH;
-        volatile Instant lastReconciliationAt = Instant.EPOCH;
-        volatile boolean reconciliationRequested;
-        int reconnectAttempt;
-
-        UserSession(String username) {
-            this.username = username;
-        }
-
-        void abortSocket() {
-            WebSocket s = socket;
-            socket = null;
-            if (s != null) {
-                try {
-                    s.abort();
-                } catch (Exception ignored) {
-                    // Best effort close.
-                }
-            }
-        }
-
-        void onDisconnected(String disconnectReason, Instant now, long baseDelayMs) {
-            socket = null;
-            OkxPrivateWebSocketProtocol current = protocol;
-            if (current != null) {
-                current.disconnected(disconnectReason);
-            }
-            state = OkxPrivateWebSocketState.DEGRADED;
-            reason = disconnectReason;
-            reconnectAttempt++;
-            long delay = OkxWebSocketService.reconnectDelayMillis(reconnectAttempt, baseDelayMs);
-            nextReconnectAt = now.plusMillis(delay);
-        }
-
-        UserWsStatus snapshot() {
-            OkxPrivateWebSocketProtocol current = protocol;
-            String effectiveState = current == null ? state.name() : current.state().name();
-            String effectiveReason = current == null ? reason : current.reason();
-            return new UserWsStatus(
-                    username,
-                    effectiveState,
-                    effectiveReason,
-                    Instant.EPOCH.equals(lastReconciliationAt) ? null : lastReconciliationAt
-            );
-        }
-    }
-
-    private final class PoolListener implements WebSocket.Listener {
-        private final StringBuilder fragments = new StringBuilder();
-        private final UserSession userSession;
-        private final OkxPrivateWebSocketProtocol protocol;
-        private final OkxAccountBindingService.OkxCredentials credentials;
-
-        PoolListener(
-                UserSession userSession,
-                OkxPrivateWebSocketProtocol protocol,
-                OkxAccountBindingService.OkxCredentials credentials
-        ) {
-            this.userSession = userSession;
-            this.protocol = protocol;
-            this.credentials = credentials;
-        }
-
-        @Override
-        public void onOpen(WebSocket webSocket) {
-            userSession.socket = webSocket;
-            userSession.lastPingAt = clock.instant();
-            webSocket.request(1);
-            protocol.open(credentials, text -> webSocket.sendText(text, true).whenComplete((ignored, error) -> {
-                if (error != null) {
-                    protocol.fail("WS_SEND_FAILED");
-                }
-            }));
-        }
-
-        @Override
-        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-            fragments.append(data);
-            if (last) {
-                String payload = fragments.toString();
-                fragments.setLength(0);
-                protocol.receive(payload);
-            }
-            webSocket.request(1);
-            return CompletableFuture.completedFuture(null);
-        }
-
-        @Override
-        public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-            userSession.onDisconnected("WS_CLOSED_" + statusCode, clock.instant(), baseReconnectDelayMs());
-            return CompletableFuture.completedFuture(null);
-        }
-
-        @Override
-        public void onError(WebSocket webSocket, Throwable error) {
-            userSession.onDisconnected("WS_ERROR", clock.instant(), baseReconnectDelayMs());
-        }
-    }
 }

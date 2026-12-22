@@ -12,6 +12,12 @@ import { LandingPage } from './pages/LandingPage';
 import { LoginPage } from './pages/LoginPage';
 import { theme } from './theme';
 
+const ShadowPage = lazy(() => import('./pages/research/ShadowPage'));
+const LatencyPage = lazy(() => import('./pages/research/LatencyPage'));
+const RadarPage = lazy(() => import('./pages/research/RadarPage'));
+const DecisionsPage = lazy(() => import('./pages/research/DecisionsPage'));
+const PerformancePage = lazy(() => import('./pages/research/PerformancePage'));
+const ReplayPage = lazy(() => import('./pages/research/ReplayPage'));
 const AccountBindingPage = lazy(() => import('./pages/AccountBindingPage').then((module) => ({ default: module.AccountBindingPage })));
 const AutoTradeLifecycleList = lazy(() => import('./pages/AutoTradeLifecycleList').then((module) => ({ default: module.AutoTradeLifecycleList })));
 const AutoTradeRecordList = lazy(() => import('./pages/AutoTradeRecordList').then((module) => ({ default: module.AutoTradeRecordList })));
@@ -74,6 +80,7 @@ export default function App() {
   return (
     <Suspense fallback={<div className="grid min-h-dvh place-items-center bg-canvas"><div className="size-5 animate-spin rounded-full border-2 border-line-strong border-t-accent" /></div>}>
       <Admin
+        disableTelemetry
         title={t('量化交易终端')}
         dataProvider={quantDataProvider}
         authProvider={authProvider}
@@ -100,6 +107,12 @@ export default function App() {
         <Resource name="currentOkxOrders" list={CurrentOkxOrderList} icon={appIcons.okxOrders} options={{ label: t('当前委托/保护单') }} />
         <Resource name="closePositionRecords" list={ClosePositionRecordList} icon={appIcons.pending} options={{ label: t('平仓记录') }} />
         <CustomRoutes>
+          <Route path="/radar" element={<RadarPage />} />
+          <Route path="/decisions" element={<DecisionsPage />} />
+          <Route path="/performance" element={<PerformancePage />} />
+          <Route path="/shadow" element={<ShadowPage />} />
+          <Route path="/latency" element={<LatencyPage />} />
+          <Route path="/replay" element={<ReplayPage />} />
           <Route path="/agents" element={<AgentsPage />} />
           <Route path="/fund" element={<FundPage />} />
           <Route path="/account-binding" element={<AccountBindingPage />} />

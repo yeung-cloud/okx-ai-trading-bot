@@ -14,6 +14,8 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -22,13 +24,11 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.support.TransactionOperations;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.beans.factory.annotation.Autowired;
 
 @Service
@@ -46,6 +46,7 @@ public class OkxCurrentOrderSyncService {
 
     private static final ConcurrentHashMap<String, ReentrantLock> OWNER_LOCKS = new ConcurrentHashMap<>();
     private final TransactionOperations orderTransaction;
+    private final TransactionOperations readScope;
     @Value("${quant.okx.reconcile-missing-delay-ms:120}")
     private long reconcileMissingDelayMs;
     @Value("${trading.mode:DISABLED}")
@@ -53,7 +54,12 @@ public class OkxCurrentOrderSyncService {
 
     private final OkxCurrentOrderService currentOrderService;
     private final TradeOrderRepository tradeOrderRepository;
-    private final Set<String> reconciledTerminalFillOrderIds = ConcurrentHashMap.newKeySet();
+    private record FillKey(String owner, String mode, String symbol, String order) {
+        static FillKey of(TradeOrderEntity order) {
+            return new FillKey(order.getUserName(),order.getExchangeMode(),order.getInstId(),order.getOkxOrdId());
+        }
+    }
+    private final Set<FillKey> reconciledTerminalFillOrderIds = ConcurrentHashMap.newKeySet();
     private TradeFillLedgerService fillLedgerService;
     @Autowired
     private com.example.quant.agent.platform.SingleSymbolTradeRecordRepository singleSymbolTrades;
@@ -63,6 +69,7 @@ public class OkxCurrentOrderSyncService {
         this.currentOrderService = currentOrderService;
         this.tradeOrderRepository = tradeOrderRepository;
         this.orderTransaction = TransactionOperations.withoutTransaction();
+        this.readScope = TransactionOperations.withoutTransaction();
     }
 
     @Autowired
@@ -74,6 +81,9 @@ public class OkxCurrentOrderSyncService {
         this.currentOrderService = currentOrderService;
         this.tradeOrderRepository = tradeOrderRepository;
         this.orderTransaction = template;
+        var outside = new TransactionTemplate(transactionManager);
+        outside.setPropagationBehavior(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+        this.readScope = outside;
     }
 
     @Autowired
@@ -91,9 +101,10 @@ public class OkxCurrentOrderSyncService {
         }
     }
 
-    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public SyncResult syncOnce() {
-        return withOwnerLock(currentUsername(), this::syncCurrentOwner);
+        // Run every completion callback inside the owner lease, including synchronizations
+        // registered outside a physical transaction. Suspend a caller's transaction for IO.
+        return withOwnerLock(currentUsername(), () -> readScope.execute(tx -> syncCurrentOwner()));
     }
 
     private SyncResult syncCurrentOwner() {
@@ -127,7 +138,7 @@ public class OkxCurrentOrderSyncService {
                 addText(activeClientOrderIds, order.algoClOrdId());
             }
             Set<Long> pendingOrders = reconcileMissingActiveOrders(activeOkxOrderIds, activeClientOrderIds);
-            int incompleteTerminalFills = reconcileTerminalFills();
+            int incompleteTerminalFills = reconcilePendingFills() + reconcileTerminalFills();
             int reconciliationRequired = reconciliationRequired(pendingOrders);
             String reconciliationError = reconciliationRequired > 0
                     ? "ORDER_RECONCILIATION_REQUIRED:" + reconciliationRequired
@@ -159,6 +170,47 @@ public class OkxCurrentOrderSyncService {
                 .filter(row -> exchangeMode().equals(row.getExchangeMode())).toList());
     }
 
+    private int reconcilePendingFills() {
+        if (fillLedgerService == null) return 0;
+        int pending = 0;
+        var flagged = tradeOrderRepository.findByUserNameAndExchangeModeAndFillFactsPendingTrue(
+                currentUsername(),exchangeMode());
+        for (var order : flagged) {
+            if (!ownedByCurrentUser(order) || !exchangeMode().equals(order.getExchangeMode())) continue;
+            if (!hasText(order.getOkxOrdId()) || nonNull(order.getFilledSize()).signum() <= 0) {
+                pending++;
+                continue;
+            }
+            var identity = FillKey.of(order);
+            var facts = currentOrderService.fills(order.getInstId(),order.getOkxOrdId());
+            var summary = AlgoFillReconciliation.summarize(order.getFilledSize(),facts);
+            if (summary.completeness() != LedgerCompleteness.COMPLETE) {
+                pending++;
+                continue;
+            }
+            var evidence = facts.stream().anyMatch(f -> !matchesSide(order, f))
+                    ? currentOrderService.orderDetail(order.getInstId(),order.getOkxOrdId(),order.getClOrdId()) : null;
+            // Do not retain a DB transaction over the private request. A newer WS update
+            // invalidates the expected total and requires a new reconciliation cycle.
+            boolean verified = writeOrderWithRetry(() -> {
+                var latest = tradeOrderRepository.findById(order.getId()).orElse(null);
+                if (latest == null || !identity.equals(FillKey.of(latest)) || latest.getFilledSize() == null
+                        || summary.totalSize().compareTo(latest.getFilledSize()) != 0) return false;
+                if (provesLegacyNet(latest, evidence, facts)) latest.setPosSide("net");
+                if (facts.stream().anyMatch(f -> !matchesSide(latest, f))) return false;
+                for (var fill : facts) fillLedgerService.record(latest, fill);
+                if (!fillLedgerService.confirmed(latest, facts)) return false;
+                latest.setFillFactsPending(false);
+                if ("FILL_FACTS_INCOMPLETE".equals(latest.getErrorMessage())) latest.setErrorMessage(null);
+                tradeOrderRepository.save(latest);
+                if (isTerminalStatus(latest.getStatus())) reconciledTerminalFillOrderIds.add(identity);
+                return true;
+            });
+            if (!verified) pending++;
+        }
+        return pending;
+    }
+
     private int reconcileTerminalFills() {
         if (fillLedgerService == null) {
             return 0;
@@ -175,18 +227,15 @@ public class OkxCurrentOrderSyncService {
                         || isSingleSymbolAgentOrder(entry)
                         || !hasText(entry.getOkxOrdId()) || nonNull(entry.getFilledSize()).signum() <= 0
                         || entry.getUpdatedAt() == null || entry.getUpdatedAt().isBefore(cutoff)
-                        || reconciledTerminalFillOrderIds.contains(entry.getOkxOrdId())) {
+                        || entry.isFillFactsPending() || reconciledTerminalFillOrderIds.contains(FillKey.of(entry))) {
                     continue;
                 }
                 List<OkxCurrentOrderService.Fill> exchangeFills = currentOrderService.fills(
                         entry.getInstId(), entry.getOkxOrdId());
-                BigDecimal total = BigDecimal.ZERO;
-                for (OkxCurrentOrderService.Fill fill : exchangeFills) {
-                    fillLedgerService.record(entry, fill);
-                    total = total.add(nonNull(fill.fillSize()));
-                }
-                if (total.compareTo(nonNull(entry.getFilledSize())) >= 0) {
-                    reconciledTerminalFillOrderIds.add(entry.getOkxOrdId());
+                for (OkxCurrentOrderService.Fill fill : exchangeFills) fillLedgerService.record(entry, fill);
+                if (AlgoFillReconciliation.summarize(entry.getFilledSize(),exchangeFills).completeness()
+                        == LedgerCompleteness.COMPLETE) {
+                    reconciledTerminalFillOrderIds.add(FillKey.of(entry));
                 } else {
                     incomplete++;
                 }
@@ -263,6 +312,9 @@ public class OkxCurrentOrderSyncService {
 
     private boolean upsert(OkxCurrentOrderView order) {
         TradeOrderEntity entity = findExisting(order).orElseGet(TradeOrderEntity::new);
+        // The lifecycle owns pending send/cancel transitions. A display row must never replace
+        // the committed quantity, trigger, owner or side used for exact readback.
+        if (managedProtection(entity)) return false;
         boolean algo = hasText(order.algoId());
         String status = algo ? localAlgoStatus(order.status()) : localStatus(order.status(), order.filledSize());
         if (!canMergeFacts(entity, status, order.filledSize(), order.updatedAt())) return false;
@@ -278,6 +330,8 @@ public class OkxCurrentOrderSyncService {
         entity.setOrdType(defaultText(order.ordType(), entity.getOrdType()));
         entity.setTdMode(defaultText(entity.getTdMode(), "cross"));
         entity.setSize(nonNull(order.size()));
+        if (!algo && nonNull(order.filledSize()).compareTo(nonNull(entity.getFilledSize())) > 0)
+            entity.setFillFactsPending(true);
         entity.setFilledSize(nonNull(order.filledSize()));
         entity.setRemainingSize(remaining(order.size(), order.filledSize()));
         entity.setPrice(algo ? nonNull(order.triggerPrice()) : nonNull(order.price()));
@@ -319,8 +373,7 @@ public class OkxCurrentOrderSyncService {
                 if (queried) pauseBetweenMissingOrders();
                 queried = true;
                 try {
-                    if (writeOrderWithRetry(() -> reconcileLatest(entry.getId(), activeOkxOrderIds,
-                            activeClientOrderIds))) {
+                    if (reconcileWithRetry(entry, activeOkxOrderIds, activeClientOrderIds)) {
                         pendingOrders.add(entry.getId());
                     }
                 } catch (ObjectOptimisticLockingFailureException conflict) {
@@ -332,13 +385,77 @@ public class OkxCurrentOrderSyncService {
         return pendingOrders;
     }
 
-    private boolean reconcileLatest(Long id, Set<String> activeOkxOrderIds, Set<String> activeClientOrderIds) {
+    private boolean reconcileWithRetry(TradeOrderEntity entry, Set<String> orders, Set<String> clients) {
+        var id = entry.getId();
+        var evidence = readMissing(entry);
+        try {
+            return orderTransaction.execute(tx -> reconcileLatest(id, orders, clients, evidence));
+        } catch (ObjectOptimisticLockingFailureException conflict) {
+            // Never replay the same exchange response against a changed local revision.
+            pauseBetweenMissingOrders();
+            var current = orderTransaction.execute(tx -> tradeOrderRepository.findById(id).orElse(null));
+            if (!ownedByCurrentUser(current) || !exchangeMode().equals(current.getExchangeMode())
+                    || !ACTIVE_ENTRY_STATUSES.contains(current.getStatus()) || isSingleSymbolAgentOrder(current)
+                    || isCompleteEffectiveAlgo(current) && !hasPendingDetail(current)) return false;
+            if (listedOnExchange(current, orders, clients)) return pendingOutsideStatusCount(current);
+            var refreshed = readMissing(current);
+            return orderTransaction.execute(tx -> reconcileLatest(id, orders, clients, refreshed));
+        }
+    }
+
+    private record NormalRead(OkxCurrentOrderService.OrderDetail detail,List<OkxCurrentOrderService.Fill> fills) {}
+    private record Readback(FillKey key, String client, Long revision, NormalRead normal,
+                            OkxCurrentOrderService.AlgoOrderDetail algo, Map<String,NormalRead> children, String failure) {}
+
+    // Complete all exchange calls (including child orders) before acquiring a write transaction.
+    // A newer local revision invalidates the complete batch, including every child fill.
+    private Readback readMissing(TradeOrderEntity entry) {
+        var key = FillKey.of(entry);
+        var client = entry.getClOrdId();
+        var revision = entry.stateVersion();
+        try {
+            if (entry.isReduceOnly() && !hasText(entry.getParentAlgoId()) && !"REDUCE_ONLY".equals(entry.getOrderRole())) {
+                var detail=currentOrderService.algoOrderDetail(key.order(),client);
+                Map<String,NormalRead> children=new java.util.LinkedHashMap<>();
+                if (detail!=null && isEffective(detail.state()) && detail.childOrderIds()!=null
+                        && (!managedProtection(entry) || matchedExecution(entry,detail))
+                        && (!hasText(key.order()) || key.order().equals(detail.algoId()))) {
+                    for (String id:detail.childOrderIds()) {
+                        if (!hasText(id) || children.containsKey(id)) continue;
+                        pauseBetweenMissingOrders();
+                        var child=currentOrderService.orderDetail(key.symbol(),id,"");
+                        children.put(id,new NormalRead(child,child!=null && id.equals(child.ordId())
+                                ? currentOrderService.fills(key.symbol(),id) : List.of()));
+                    }
+                }
+                return new Readback(key,client,revision,null,detail,Map.copyOf(children),null);
+            }
+            var detail=currentOrderService.orderDetail(key.symbol(),key.order(),client);
+            boolean needed=detail!=null && fillLedgerService!=null && nonNull(detail.filledSize()).signum()>0
+                    && !isSingleSymbolAgentOrder(entry);
+            var normal=new NormalRead(detail,needed ? currentOrderService.fills(key.symbol(),key.order()) : List.of());
+            return new Readback(key,client,revision,normal,null,Map.of(),null);
+        } catch (RuntimeException incomplete) {
+            String message = java.util.Objects.toString(incomplete.getMessage(), "");
+            String failure = incomplete instanceof OkxApiRejectedException.RateLimit
+                    || message.contains("HTTP 429") || message.contains("50011")
+                    ? "OKX HTTP 429 / 50011" : "EXCHANGE_READ_FAILED";
+            return new Readback(key,client,revision,null,null,Map.of(),failure);
+        }
+    }
+
+    private boolean reconcileLatest(Long id, Set<String> activeOkxOrderIds, Set<String> activeClientOrderIds,
+                                    Readback evidence) {
         TradeOrderEntity latest = tradeOrderRepository.findById(id).orElse(null);
-        if (!ownedByCurrentUser(latest) || !ACTIVE_ENTRY_STATUSES.contains(latest.getStatus())
+        if (!ownedByCurrentUser(latest) || !exchangeMode().equals(latest.getExchangeMode())
+                || !ACTIVE_ENTRY_STATUSES.contains(latest.getStatus())
                 || (isCompleteEffectiveAlgo(latest) && !hasPendingDetail(latest))
                 || isSingleSymbolAgentOrder(latest)) return false;
         if (!listedOnExchange(latest, activeOkxOrderIds, activeClientOrderIds)) {
-            reconcileMissing(latest);
+            if (!evidence.key().equals(FillKey.of(latest)) || !Objects.equals(evidence.client(),latest.getClOrdId())
+                    || !Objects.equals(evidence.revision(),latest.stateVersion()))
+                throw new ObjectOptimisticLockingFailureException(TradeOrderEntity.class,id);
+            reconcileMissing(latest,evidence);
             latest.setUpdatedAt(Instant.now());
             tradeOrderRepository.save(latest);
         }
@@ -364,23 +481,67 @@ public class OkxCurrentOrderSyncService {
         }
     }
 
-    private void reconcileMissing(TradeOrderEntity entry) {
+    // Pre-V90 ENTRY records sometimes held the strategy's long/short direction even though
+    // the original NET request omitted posSide. A single net fill cannot prove the order mode.
+    private static boolean provesLegacyNet(TradeOrderEntity entry, OkxCurrentOrderService.OrderDetail detail,
+                                           List<OkxCurrentOrderService.Fill> facts) {
+        if (detail == null || detail.identity() == null || !"ENTRY".equals(entry.getOrderRole())
+                || entry.isReduceOnly() || !hasText(entry.getClOrdId()) || !hasText(entry.getOkxOrdId())
+                || !entry.getClOrdId().equals(detail.clOrdId()) || !entry.getOkxOrdId().equals(detail.ordId())
+                || entry.getSize() == null || detail.requestedSize() == null || detail.requestedSize().signum() <= 0
+                || entry.getSize().compareTo(detail.requestedSize()) != 0 || detail.updatedAt() == null
+                || detail.filledSize() == null || detail.filledSize().signum() <= 0
+                || detail.filledSize().compareTo(entry.getSize()) > 0
+                || !canMergeFacts(entry, localStatus(detail.state(),detail.filledSize()), detail.filledSize(), detail.updatedAt()))
+            return false;
+        var proof = detail.identity();
+        return ("buy".equals(entry.getSide()) && "long".equals(entry.getPosSide())
+                || "sell".equals(entry.getSide()) && "short".equals(entry.getPosSide()))
+                && entry.getInstId().equals(proof.symbol()) && entry.getSide().equals(proof.side())
+                && "net".equals(proof.posSide()) && "false".equals(proof.reduceOnly())
+                && AlgoFillReconciliation.summarize(detail.filledSize(),facts).completeness() == LedgerCompleteness.COMPLETE
+                && facts.stream().allMatch(f -> "net".equals(f.posSide()) && entry.getSide().equals(f.side()));
+    }
+
+    private void reconcileMissing(TradeOrderEntity entry,Readback evidence) {
+        if (evidence.failure() != null) {
+            markReconciling(entry, "ORDER_DETAILS_UNAVAILABLE: " + evidence.failure());
+            return;
+        }
         if (entry.isReduceOnly() && !hasText(entry.getParentAlgoId()) && !"REDUCE_ONLY".equals(entry.getOrderRole())) {
-            reconcileMissingAlgo(entry);
+            reconcileMissingAlgo(entry,evidence);
             return;
         }
         try {
-            OkxCurrentOrderService.OrderDetail detail = currentOrderService.orderDetail(
-                    entry.getInstId(), entry.getOkxOrdId(), entry.getClOrdId());
+            var detail = evidence.normal()==null ? null : evidence.normal().detail();
             if (detail == null) {
                 markReconciling(entry, "ORDER_DETAILS_UNAVAILABLE");
                 return;
             }
-            if (fillLedgerService != null && nonNull(detail.filledSize()).signum() > 0 && !isSingleSymbolAgentOrder(entry)) {
-                currentOrderService.fills(entry.getInstId(), entry.getOkxOrdId())
-                        .forEach(fill -> fillLedgerService.record(entry, fill));
+            boolean needsFills = fillLedgerService != null && nonNull(detail.filledSize()).signum() > 0
+                    && !isSingleSymbolAgentOrder(entry);
+            var facts = evidence.normal().fills();
+            boolean legacyNet = needsFills && provesLegacyNet(entry, detail, facts);
+            if ("ENTRY".equals(entry.getOrderRole()) && entry.getSize() != null && entry.getSize().signum() > 0
+                    && detail.requestedSize() != null && entry.getSize().compareTo(detail.requestedSize()) != 0) {
+                // Never let a conflicting response overwrite the expected size and then confirm itself on retry.
+                if (needsFills) entry.setFillFactsPending(true);
+                markReconciling(entry,"ORDER_REQUESTED_SIZE_CONFLICT");
+            } else if (!applyDetail(entry, detail)) {
+                markReconciling(entry, "ORDER_DETAILS_STALE_OR_INCONSISTENT");
+            } else if (needsFills) {
+                if (legacyNet) entry.setPosSide("net");
+                entry.setFillFactsPending(true);
+                if (facts.stream().anyMatch(f -> !matchesSide(entry, f))) return;
+                facts.forEach(fill -> fillLedgerService.record(entry, fill));
+                if (AlgoFillReconciliation.summarize(detail.filledSize(), facts).completeness() == LedgerCompleteness.COMPLETE
+                        && fillLedgerService.confirmed(entry, facts)) entry.setFillFactsPending(false);
+            } else if (entry.isFillFactsPending() && fillLedgerService != null
+                    && ("CANCELED".equals(entry.getStatus()) || "REJECTED".equals(entry.getStatus()))
+                    && detail.filledSize().signum() == 0 && detail.updatedAt() != null
+                    && fillLedgerService.noRecordedExecution(entry)) {
+                entry.setFillFactsPending(false);
             }
-            if (!applyDetail(entry, detail)) markReconciling(entry, "ORDER_DETAILS_STALE_OR_INCONSISTENT");
         } catch (ObjectOptimisticLockingFailureException conflict) {
             throw conflict;
         } catch (RuntimeException ex) {
@@ -388,10 +549,25 @@ public class OkxCurrentOrderSyncService {
         }
     }
 
-    private void reconcileMissingAlgo(TradeOrderEntity entry) {
+    private static boolean managedProtection(TradeOrderEntity entry) {
+        return entry.isReduceOnly() && hasText(entry.getPendingOrderId()) && !hasText(entry.getParentAlgoId())
+                && hasText(entry.getClOrdId()) && "conditional".equalsIgnoreCase(entry.getOrdType())
+                && entry.getProtectionTriggerPrice()!=null;
+    }
+
+    private static boolean matchedExecution(TradeOrderEntity entry, OkxCurrentOrderService.AlgoOrderDetail detail) {
+        var key=detail.identity();
+        return isEffective(detail.state()) && key!=null && hasText(detail.algoId())
+                && entry.getClOrdId().equals(key.client()) && key.symbol().equals(entry.getInstId())
+                && key.side().equalsIgnoreCase(entry.getSide()) && key.positionSide().equalsIgnoreCase(entry.getPosSide())
+                && entry.getSize()!=null && detail.requestedSize()!=null && entry.getSize().compareTo(detail.requestedSize())==0
+                && detail.actualSize()!=null && detail.actualSize().signum()>0
+                && detail.actualSize().compareTo(entry.getSize())<=0;
+    }
+
+    private void reconcileMissingAlgo(TradeOrderEntity entry,Readback evidence) {
         try {
-            OkxCurrentOrderService.AlgoOrderDetail detail = currentOrderService.algoOrderDetail(
-                    entry.getOkxOrdId(), entry.getClOrdId());
+            var detail = evidence.algo();
             if (detail == null) {
                 markReconciling(entry, "ALGO_ORDER_DETAILS_UNAVAILABLE");
                 return;
@@ -401,7 +577,17 @@ public class OkxCurrentOrderSyncService {
                 markReconciling(entry, "ALGO_ID_MISMATCH");
                 return;
             }
-            BigDecimal requested = nonNull(detail.requestedSize());
+            if (managedProtection(entry) && !matchedExecution(entry,detail)) {
+                markReconciling(entry,"PROTECTION_DETAIL_REQUIRES_LIFECYCLE");
+                return;
+            }
+            if (detail.actualSize()==null || detail.actualSize().signum()<0 || detail.requestedSize()==null
+                    || detail.requestedSize().signum()<=0 || detail.actualSize().compareTo(detail.requestedSize())>0) {
+                markReconciling(entry,"ALGO_QUANTITY_INVALID");
+                return;
+            }
+            if (!hasText(entry.getOkxOrdId()) && hasText(detail.algoId())) entry.setOkxOrdId(detail.algoId());
+            BigDecimal requested = detail.requestedSize();
             BigDecimal actual = nonNull(detail.actualSize());
             String status = localAlgoStatus(detail.state());
             if (isCompleteEffectiveAlgo(entry) && "ALGO_EFFECTIVE".equals(status)
@@ -435,7 +621,7 @@ public class OkxCurrentOrderSyncService {
                 entry.setErrorMessage(null);
                 return;
             }
-            reconcileAlgoChildren(entry, detail);
+            reconcileAlgoChildren(entry, detail, evidence.children());
         } catch (ObjectOptimisticLockingFailureException conflict) {
             throw conflict;
         } catch (RuntimeException ex) {
@@ -443,7 +629,8 @@ public class OkxCurrentOrderSyncService {
         }
     }
 
-    private void reconcileAlgoChildren(TradeOrderEntity parent, OkxCurrentOrderService.AlgoOrderDetail algo) {
+    private void reconcileAlgoChildren(TradeOrderEntity parent, OkxCurrentOrderService.AlgoOrderDetail algo,
+                                       Map<String,NormalRead> children) {
         if (algo.childOrderIds() == null || algo.childOrderIds().isEmpty()) {
             parent.setPnlCompleteness(LedgerCompleteness.PARTIAL.name());
             parent.setErrorMessage("ALGO_CHILD_ORDER_PENDING");
@@ -452,49 +639,54 @@ public class OkxCurrentOrderSyncService {
         BigDecimal totalChildFilled = BigDecimal.ZERO;
         BigDecimal totalLedgerFilled = BigDecimal.ZERO;
         boolean allChildrenComplete = true;
-        for (String childOrderId : algo.childOrderIds()) {
-            ChildReconciliation child = reconcileAlgoChild(parent, childOrderId);
+        for (String childOrderId : new java.util.LinkedHashSet<>(algo.childOrderIds())) {
+            ChildReconciliation child = reconcileAlgoChild(parent, childOrderId,children.get(childOrderId));
             totalChildFilled = totalChildFilled.add(child.orderFilledSize());
             totalLedgerFilled = totalLedgerFilled.add(child.ledgerFilledSize());
             allChildrenComplete &= child.complete();
         }
         BigDecimal expected = nonNull(algo.actualSize()).abs();
         boolean complete = expected.signum() > 0
-                && totalChildFilled.compareTo(expected) >= 0
-                && totalLedgerFilled.compareTo(expected) >= 0
+                && totalChildFilled.compareTo(expected) == 0
+                && totalLedgerFilled.compareTo(expected) == 0
                 && allChildrenComplete;
         parent.setPnlCompleteness(complete
                 ? LedgerCompleteness.COMPLETE.name() : LedgerCompleteness.PARTIAL.name());
         parent.setErrorMessage(complete ? null : "ALGO_CHILD_FILL_RECONCILIATION_PENDING");
     }
 
-    private ChildReconciliation reconcileAlgoChild(TradeOrderEntity parent, String childOrderId) {
-        if (!hasText(childOrderId)) {
+    private ChildReconciliation reconcileAlgoChild(TradeOrderEntity parent, String childOrderId,NormalRead evidence) {
+        if (!hasText(childOrderId) || evidence==null) {
             return ChildReconciliation.incomplete();
         }
-        pauseBetweenMissingOrders();
-        OkxCurrentOrderService.OrderDetail detail = currentOrderService.orderDetail(
-                parent.getInstId(), childOrderId, "");
-        TradeOrderEntity child = tradeOrderRepository.findFirstByUserNameAndOkxOrdIdAndExchangeMode(
-                        parent.getUserName(), childOrderId, exchangeMode())
-                .orElseGet(TradeOrderEntity::new);
-        copyChildIdentity(parent, child, childOrderId);
+        var detail=evidence.detail();
+        var existing = tradeOrderRepository.findFirstByUserNameAndOkxOrdIdAndExchangeMode(
+                parent.getUserName(), childOrderId, exchangeMode());
+        if (existing.isPresent() && !canBindChild(parent, existing.get(), childOrderId))
+            return ChildReconciliation.incomplete();
+        TradeOrderEntity child = existing.orElseGet(TradeOrderEntity::new);
         if (detail == null || !hasText(detail.ordId()) || !childOrderId.equals(detail.ordId())) {
+            if (existing.isPresent()) return ChildReconciliation.incomplete();
+            copyChildIdentity(parent, child, childOrderId);
             markReconciling(child, "ALGO_CHILD_ORDER_DETAILS_UNAVAILABLE");
             child.setUpdatedAt(Instant.now());
             tradeOrderRepository.save(child);
             return ChildReconciliation.incomplete();
         }
+        var fills=evidence.fills();
+        if (fills.stream().anyMatch(f -> !matchesSide(parent, f))) return ChildReconciliation.incomplete();
+        copyChildIdentity(parent, child, childOrderId);
         if (!applyDetail(child, detail)) {
             markReconciling(child, "CHILD_ORDER_DETAILS_STALE_OR_INCONSISTENT");
             tradeOrderRepository.save(child);
             return ChildReconciliation.incomplete();
         }
-        List<OkxCurrentOrderService.Fill> fills = currentOrderService.fills(parent.getInstId(), childOrderId);
         if (fillLedgerService != null) {
             fills.forEach(fill -> fillLedgerService.record(child, fill));
         }
         AlgoFillReconciliation summary = AlgoFillReconciliation.summarize(detail.filledSize(), fills);
+        if (nonNull(detail.filledSize()).signum() > 0 && summary.completeness() != LedgerCompleteness.COMPLETE)
+            child.setFillFactsPending(true);
         boolean terminal = isTerminalNormalOrder(detail.state());
         boolean complete = fillLedgerService != null && terminal
                 && summary.completeness() == LedgerCompleteness.COMPLETE;
@@ -504,6 +696,22 @@ public class OkxCurrentOrderSyncService {
         child.setUpdatedAt(Instant.now());
         tradeOrderRepository.save(child);
         return new ChildReconciliation(nonNull(detail.filledSize()), summary.totalSize(), complete);
+    }
+
+    private static boolean canBindChild(TradeOrderEntity parent, TradeOrderEntity child, String ordId) {
+        return child.isReduceOnly() && parent.getUserName().equals(child.getUserName())
+                && parent.getExchangeMode().equals(child.getExchangeMode()) && ordId.equals(child.getOkxOrdId())
+                && parent.getInstId().equals(child.getInstId()) && parent.getSide().equals(child.getSide())
+                && (!hasText(child.getPosSide()) || child.getPosSide().equalsIgnoreCase(parent.getPosSide()))
+                && (!hasText(child.getParentAlgoId()) || child.getParentAlgoId().equals(parent.getOkxOrdId()))
+                && (!hasText(child.getPendingOrderId()) || child.getPendingOrderId().equals(parent.getPendingOrderId()))
+                && (!hasText(child.getTradePlanId()) || child.getTradePlanId().equals(parent.getTradePlanId()));
+    }
+
+    private static boolean matchesSide(TradeOrderEntity order, OkxCurrentOrderService.Fill fill) {
+        return hasText(order.getSide()) && order.getSide().equalsIgnoreCase(fill.side())
+                && (!hasText(order.getPosSide()) || !hasText(fill.posSide())
+                    || order.getPosSide().equalsIgnoreCase(fill.posSide()));
     }
 
     private static void copyChildIdentity(TradeOrderEntity parent, TradeOrderEntity child, String childOrderId) {
@@ -519,9 +727,10 @@ public class OkxCurrentOrderSyncService {
         child.setOrdType("market");
         child.setTdMode(parent.getTdMode());
         child.setReduceOnly(true);
-        child.setClOrdId(null);
         child.setOkxOrdId(childOrderId);
         child.setParentAlgoId(parent.getOkxOrdId());
+        if (parent.getPrice() != null && parent.getPrice().signum() > 0 && child.getProtectionTriggerPrice() == null)
+            child.setProtectionTriggerPrice(parent.getPrice());
         if (child.getCreatedAt() == null) {
             child.setCreatedAt(now);
         }
@@ -538,9 +747,22 @@ public class OkxCurrentOrderSyncService {
                 || "mmp_canceled".equalsIgnoreCase(state);
     }
 
+    /** The caller has verified side, type, price and size against the original request. */
+    public static void applyRecoveredEntry(TradeOrderEntity entry, OkxCurrentOrderService.OrderDetail detail) {
+        if (!"ENTRY".equals(entry.getOrderRole()) || entry.isReduceOnly()
+                || !detail.ordId().equals(entry.getOkxOrdId()) || !detail.clOrdId().equals(entry.getClOrdId())
+                || detail.requestedSize().compareTo(entry.getSize()) != 0 || !applyDetail(entry, detail))
+            throw new IllegalStateException("RECOVERED_ORDER_FACTS_CONFLICT");
+        if (nonNull(detail.filledSize()).signum() > 0) entry.setFillFactsPending(true);
+        if (detail.averageFillPrice() == null || detail.averageFillPrice().signum() <= 0)
+            entry.setAverageFillPrice(null);
+    }
+
     private static boolean applyDetail(TradeOrderEntity entry, OkxCurrentOrderService.OrderDetail detail) {
-        BigDecimal requested = nonNull(detail.requestedSize());
-        BigDecimal filled = nonNull(detail.filledSize());
+        BigDecimal requested = detail.requestedSize();
+        BigDecimal filled = detail.filledSize();
+        if (requested == null || requested.signum() <= 0 || filled == null
+                || filled.signum() < 0 || filled.compareTo(requested) > 0) return false;
         String status = localStatus(detail.state(), filled);
         if (!canMergeFacts(entry, status, filled, detail.updatedAt())) return false;
         entry.setSize(requested);

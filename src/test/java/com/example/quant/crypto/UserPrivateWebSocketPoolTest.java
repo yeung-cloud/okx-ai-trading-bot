@@ -69,6 +69,8 @@ class UserPrivateWebSocketPoolTest {
         assertThat(pool.poolSnapshot()).hasSize(1);
         assertThat(pool.statusForUser("alice").state()).isEqualTo("CONNECTING");
         assertThat(pool.statusForUser("bob").state()).isEqualTo("DISCONNECTED");
+        pool.maintainPool();
+        assertThat(connectCalls.get()).as("an outstanding handshake must not create a second private socket").isOne();
 
         // When alice pauses her agent, her WS session is cleaned up
         when(agentRepo.findByStatusOrderByUpdatedAtAsc(TradingAgentStatus.RUNNING)).thenReturn(List.of(bobPaper));

@@ -16,6 +16,16 @@ public class ClosePositionRecordEntity extends com.example.quant.common.Exchange
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @Column(name = "journal_exit_mode", length = 12)
+    private String journalExitMode;
+    @Column(name = "journal_exit", columnDefinition = "TEXT")
+    private String journalExit;
+
+    public void queueExitReceipt(String mode, String body) {
+        journalExitMode = body == null ? null : mode;
+        journalExit = body;
+    }
+
     @Column(name = "fixed_symbol_exchange_mode", length = 16)
     private String fixedSymbolExchangeMode;
 

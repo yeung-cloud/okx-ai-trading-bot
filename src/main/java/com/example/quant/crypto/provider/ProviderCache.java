@@ -103,6 +103,21 @@ public class ProviderCache<K, T> {
         return Optional.of(existing);
     }
 
+    /**
+     * Optional refresh. Never claim the on-demand loader's inflight token or replace a
+     * concurrent result. The provider runs outside the map and returns an immutable fact.
+     */
+    public boolean prepare(K key, Function<K, ProviderResult<T>> loader) {
+        var observed = cache.get(key);
+        if (inflight.containsKey(key) || peek(key).isPresent()) return false;
+        var fetched = loader.apply(key);
+        if (fetched != null && fetched.data() != null && fetched.isUsable() && fetched.fetchedAt() != null
+                && !fetched.fetchedAt().isAfter(Instant.now())) {
+            cache.compute(key, (k,current) -> current == observed && !negativeCache.containsKey(k) ? fetched : current);
+        }
+        return true;
+    }
+
     public void seed(K key, ProviderResult<T> result) {
         if (result != null && result.data() != null) {
             cache.put(key, result);

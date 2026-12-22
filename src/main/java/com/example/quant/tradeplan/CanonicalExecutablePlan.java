@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 
 /**
  * Immutable, exchange-executable snapshot. Every downstream lifecycle
@@ -87,8 +88,15 @@ public record CanonicalExecutablePlan(
             BigDecimal estimatedEntryPrice,
             BigDecimal estimatedNetStopLossAmount,
             BigDecimal estimatedNetRiskRewardRatio,
-            Instant quoteTime
+            Instant quoteTime,
+            @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal requiredAvailableUsdt
     ) {
+        public Risk(BigDecimal riskBudget, BigDecimal executableStopLossAmount, BigDecimal estimatedEntryPrice,
+                    BigDecimal estimatedNetStopLossAmount, BigDecimal estimatedNetRiskRewardRatio, Instant quoteTime) {
+            this(riskBudget, executableStopLossAmount, estimatedEntryPrice, estimatedNetStopLossAmount,
+                    estimatedNetRiskRewardRatio, quoteTime, null);
+        }
+
         public Risk(BigDecimal riskBudget, BigDecimal executableStopLossAmount) {
             this(riskBudget, executableStopLossAmount, null, null, null, null);
         }

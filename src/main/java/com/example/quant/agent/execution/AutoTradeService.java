@@ -1,4 +1,8 @@
 package com.example.quant.agent.execution;
+import com.example.quant.agent.journal.DecisionTrace;
+import com.example.quant.market.DirectionBias;
+import com.example.quant.agent.journal.DecisionJournal;
+
 
 import com.example.quant.account.AccountSnapshotService;
 import com.example.quant.account.dto.AccountSummary;
@@ -13,8 +17,6 @@ import com.example.quant.agent.event.TradeEventPayload;
 import com.example.quant.agent.event.TradeEventService;
 import com.example.quant.agent.event.TradeEventType;
 import com.example.quant.agent.gate.ContractTradeGate;
-import com.example.quant.agent.selection.AiContractSelectionService;
-import com.example.quant.agent.selection.ContractSelectionDecision;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.config.AgentProperties;
 import com.example.quant.crypto.dto.ContractCandidate;
@@ -52,6 +54,9 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class AutoTradeService {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.quant.latency.ExecutionPulse pulse;
+    @Autowired private DecisionJournal journal;
     private static final Logger log = LoggerFactory.getLogger(AutoTradeService.class);
 
     private final AgentProperties agentProperties;
@@ -66,7 +71,6 @@ public class AutoTradeService {
     private final AutoTradeBudgetService budgetService;
     private final OkxCurrentOrderSyncService currentOrderSyncService;
     private final TradeEventService tradeEventService;
-    private AiContractSelectionService aiContractSelectionService;
     private LiveMarketRefreshService liveMarketRefreshService;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Map<String, Instant> inFlightUntilByInstId = new ConcurrentHashMap<>();
@@ -151,11 +155,6 @@ public class AutoTradeService {
         this.tradeEventService = tradeEventService;
     }
 
-    @Autowired(required = false)
-    public void configureAiContractSelection(AiContractSelectionService aiContractSelectionService) {
-        this.aiContractSelectionService = aiContractSelectionService;
-    }
-
     @Autowired
     public void configureLiveMarketRefresh(LiveMarketRefreshService liveMarketRefreshService) {
         this.liveMarketRefreshService = liveMarketRefreshService;
@@ -176,12 +175,12 @@ public class AutoTradeService {
     public AutoTradeResult evaluateAndExecute(List<ContractCandidate> candidates,
                                               Map<String, String> decisionClientOrderIds,
                                               Map<String, V2SelectionScoreResult> v2ScoreSnapshot) {
-        String ownerUsername = systemControlService.autoTradeOwnerUsername();
-        if (ownerUsername != null && !ownerUsername.isBlank()) {
-            return AuthUserContext.callAs(ownerUsername,
+        var permit = systemControlService.autoEntryPermit();
+        try (var ignored = permit.activate()) {
+            if (!permit.unchanged()) return AutoTradeResult.skipped("AUTO_TRADE_AUTHORIZATION_CHANGED");
+            return AuthUserContext.callAs(permit.owner(),
                     () -> evaluateAndExecuteInternal(candidates, decisionClientOrderIds, v2ScoreSnapshot));
         }
-        return evaluateAndExecuteInternal(candidates, decisionClientOrderIds, v2ScoreSnapshot);
     }
 
     private AutoTradeResult evaluateAndExecuteInternal(List<ContractCandidate> candidates,
@@ -213,7 +212,9 @@ public class AutoTradeService {
         String scanId = (mdcScanId != null && !mdcScanId.isBlank())
                 ? mdcScanId
                 : UUID.randomUUID().toString();
-        try {
+        try (var timing = com.example.quant.latency.ExecutionSpan.enter(pulse,
+                AuthUserContext.currentUsername().orElse(null), null, null, "AUTO_SCAN");
+             var scope = DecisionTrace.begin(scanId, null)) {
             AutoTradeRiskMode riskMode = systemControlService.autoTradeRiskMode();
             boolean noRiskMode = riskMode != null && riskMode.noRisk();
             int noRiskMinScore = noRiskMinScore();
@@ -330,7 +331,7 @@ public class AutoTradeService {
             }
             BigDecimal accountSingleMarginCap = effectiveEquity(accountAtRoundStart.orElseThrow())
                     .multiply(percentRate(agentProperties.risk().maxSingleMarginPercent()));
-            // 规则回退路径的尝试名单。分数职责：
+            // 程序交易的尝试名单。分数职责：
             //   - 上游 Scanner 同一扫描的 V2 score snapshot 负责入围及组内机会排序；
             //   - readiness 只划分当前可尝试资格，组内仍沿用 V2 顺序；V1 仅在兼容调用缺少 V2 snapshot 时兜底；
             //   - 所有硬门控（news / 仓位质量 / 敞口 / autoGate / refresh / 最终风险检查）在逐个候选上原位生效。
@@ -343,21 +344,6 @@ public class AutoTradeService {
                                     left, right, safeV2Scores)))
                     .limit(Math.max(1, agentProperties.ranking().maxAutoTradeFallbackRank()))
                     .toList();
-            List<ContractCandidate> aiPool = aiEligibleCandidates(safeCandidates, safeV2Scores);
-            ContractSelectionDecision selection = aiContractSelectionService == null
-                    ? null
-                    : safeV2Scores.isEmpty()
-                    ? aiContractSelectionService.select(aiPool)
-                    : aiContractSelectionService.select(aiPool, safeV2Scores);
-            if (selection != null && selection.source() == ContractSelectionDecision.DecisionSource.AI_WAIT) {
-                ContractCandidate selected = safeCandidates.stream()
-                        .filter(candidate -> candidate.instId().equals(selection.selectedInstId()))
-                        .findFirst().orElseGet(() -> topCandidate(safeCandidates, safeV2Scores).orElse(null));
-                return recordAndReturn(AutoTradeResult.skipped("AI_WAIT_SKIPPED"), candidateCount, selected, selection);
-            }
-            if (selection != null && selection.source() == ContractSelectionDecision.DecisionSource.AI_PRIMARY) {
-                orderedCandidates = aiOrderedCandidates(safeCandidates, selection);
-            }
             List<AutoTradeResult> executedResults = new ArrayList<>();
             Set<String> attemptedSymbols = new LinkedHashSet<>();
             Map<String, String> skipReasonsBySymbol = new LinkedHashMap<>();
@@ -365,6 +351,7 @@ public class AutoTradeService {
                 if (executedResults.size() >= targetExecutions) {
                     break;
                 }
+                DecisionTrace.candidate(candidate);
                 if (!attemptedSymbols.add(candidate.instId())) {
                     log.warn("AutoTrade candidate skipped scanId={} symbol={} reason=DUPLICATE_ROUND_CANDIDATE classification={} fallback=true",
                             scanId, candidate.instId(), FailureClassification.NEXT_CANDIDATE_ALLOWED);
@@ -388,9 +375,6 @@ public class AutoTradeService {
                             FailureClassification.NEXT_CANDIDATE_ALLOWED);
                     continue;
                 }
-                boolean aiPrimaryCandidate = selection != null
-                        && selection.source() == ContractSelectionDecision.DecisionSource.AI_PRIMARY
-                        && selection.rankedCandidates().stream().anyMatch(item -> item.instId().equals(candidate.instId()));
                 String hardNewsBlockReason = hardNewsBlockReason(candidate);
                 if (hardNewsBlockReason != null) {
                     skipReasonsBySymbol.put(candidate.instId(), hardNewsBlockReason);
@@ -404,7 +388,7 @@ public class AutoTradeService {
                         Math.max(0, openOrPendingInstIds.size() - positions.size()),
                         candidate
                 );
-                if (!qualityDecision.allowed() && !aiPrimaryCandidate) {
+                if (!qualityDecision.allowed()) {
                     skipReasonsBySymbol.put(candidate.instId(), qualityDecision.reason());
                     recordCandidateSkipped(candidate, qualityDecision.reason());
                     log.warn("AutoTrade attempt skipped scanId={} symbol={} stage=POSITION_QUALITY reason={} classification={} fallback=true",
@@ -412,7 +396,7 @@ public class AutoTradeService {
                     continue;
                 }
                 CorrelationExposureGuard.ExposureDecision exposureDecision = exposureGuard.evaluate(
-                        positions, candidate, aiPrimaryCandidate ? selectionFor(candidate, selection).direction() : candidate.trendDirection());
+                        positions, candidate, candidate.trendDirection());
                 if (!exposureDecision.allowed()) {
                     skipReasonsBySymbol.put(candidate.instId(), exposureDecision.reason());
                     recordCandidateSkipped(candidate, exposureDecision.reason());
@@ -420,7 +404,7 @@ public class AutoTradeService {
                             scanId, candidate.instId(), exposureDecision.reason(), FailureClassification.NEXT_CANDIDATE_ALLOWED);
                     continue;
                 }
-                List<String> autoGateReasons = aiPrimaryCandidate ? aiHardGate(candidate) : autoGate(candidate);
+                List<String> autoGateReasons = autoGate(candidate);
                 if (!autoGateReasons.isEmpty()) {
                     String reason = String.join(",", autoGateReasons);
                     skipReasonsBySymbol.put(candidate.instId(), reason);
@@ -436,9 +420,9 @@ public class AutoTradeService {
                 try {
                     ContractCandidate planningCandidate = candidate;
                     if (liveMarketRefreshService != null) {
-                        Instant jevDecisionTimestamp = Instant.now();
+                        Instant decisionTimestamp = Instant.now();
                         LiveMarketRefreshResult liveRefresh = liveMarketRefreshService.refresh(candidate,
-                                jevDecisionTimestamp);
+                                decisionTimestamp);
                         if (!liveRefresh.passed()) {
                             String reason = String.join(",", liveRefresh.reasons());
                             skipReasonsBySymbol.put(candidate.instId(), reason);
@@ -450,13 +434,11 @@ public class AutoTradeService {
                         }
                         planningCandidate = liveRefresh.candidate();
                     }
-                    plan = aiPrimaryCandidate
-                            ? tradePlanService.createSelectedContractPlan(planningCandidate, selectionFor(candidate, selection))
-                            : selection != null
-                                    && selection.source() == ContractSelectionDecision.DecisionSource.RULE_FALLBACK
-                                    ? tradePlanService.createRuleFallbackPlan(planningCandidate)
-                                    : tradePlanService.createContractPlan(planningCandidate);
-                    String planRejection = plan.rejectionReason();
+                    plan = tradePlanService.createContractPlan(planningCandidate);
+                    String planRejection = plan == null ? "PROGRAM_PLAN_MISSING" : plan.rejectionReason();
+                    if (planRejection == null && !ContractTradeGate.matchesProgramPlan(candidate, plan, Instant.now())) {
+                        planRejection = "PROGRAM_PLAN_MISMATCH";
+                    }
                     recordEvent(candidate, null, plan, TradeEventType.PLAN_CREATED, null, null,
                             planRejection == null ? "PLAN_CREATED" : "PLAN_NOT_EXECUTABLE",
                             planRejection == null ? "自动交易计划已生成" : planRejection, null);
@@ -565,6 +547,7 @@ public class AutoTradeService {
                             orderMarginUsdt, reservation.reservationId(), allocation,
                             stableDecisionIds.getOrDefault(candidate.instId(),
                                     clientOrderId(agentProperties.idempotency().clientOrderIdPrefix(), plan.id(), pendingOrderId)));
+                    DecisionTrace.linkPending(order.clientOrderId(), order.id().toString());
                     recordEvent(candidate, order, plan, TradeEventType.BUDGET_RESERVED, null,
                             "BUDGET_RESERVED", "BUDGET_RESERVED", "自动交易预算已预留", null);
                     result = orderConfirmService.confirmAuto(order.id(), orderMarginUsdt);
@@ -588,17 +571,15 @@ public class AutoTradeService {
                             ex.getMessage(),
                             Instant.now()
                     );
-                    recordExecution(unknown, candidateCount, candidate, selection);
+                    recordExecution(unknown, candidateCount, candidate);
                     return unknown;
                 } catch (org.springframework.dao.OptimisticLockingFailureException stale) {
                     return recordAndReturn(AutoTradeResult.failed("ORDER_STATE_CHANGED_RECONCILIATION_REQUIRED"),
-                            candidateCount, candidate, selection);
+                            candidateCount, candidate);
                 } catch (RuntimeException ex) {
                     inFlightUntilByInstId.remove(candidate.instId());
                     if (reservation != null && order == null) {
-                        budgetService.release(reservation.reservationId(), "PLAN_OR_CONFIRM_FAILED");
-                        recordEvent(candidate, order, plan, TradeEventType.BUDGET_RELEASED,
-                                "RESERVED", "RELEASED", "PLAN_OR_CONFIRM_FAILED", ex.getMessage(), null);
+                        releaseFailedBudget(candidate, null, plan, reservation, "PLAN_OR_CONFIRM_FAILED", ex.getMessage());
                     }
                     FailureClassification classification = failureReasonClassifier.classify("PLAN_OR_CONFIRM", ex.getMessage());
                     log.warn("AutoTrade attempt failed scanId={} symbol={} stage=PLAN_OR_CONFIRM reason={} classification={} fallback={}",
@@ -606,9 +587,10 @@ public class AutoTradeService {
                             classification == FailureClassification.NEXT_CANDIDATE_ALLOWED);
                     if (classification == FailureClassification.NEXT_CANDIDATE_ALLOWED) {
                         skipReasonsBySymbol.put(candidate.instId(), ex.getMessage());
+                        recordCandidateSkipped(candidate, ex.getClass().getSimpleName());
                         continue;
                     }
-                    return recordAndReturn(AutoTradeResult.failed(ex.getMessage()), candidateCount, candidate, selection);
+                    return recordAndReturn(AutoTradeResult.failed(ex.getMessage()), candidateCount, candidate);
                 }
                 if (result.submitted()) {
                     if (reservation != null && result.filled()) {
@@ -623,7 +605,7 @@ public class AutoTradeService {
                     AutoTradeResult executed = new AutoTradeResult(submittedStatus, plan.instId(), plan.id().toString(),
                             order.id().toString(), result.externalOrderId(), plan.action().name(), order.posSide(),
                             order.leverage(), order.marginAmount(), plan.entryPrice(), result.message(), Instant.now());
-                    recordExecution(executed, candidateCount, candidate, selection);
+                    recordExecution(executed, candidateCount, candidate);
                     executedResults.add(executed);
                     heldInstIds.add(candidate.instId());
                     openOrPendingInstIds.add(candidate.instId());
@@ -635,54 +617,46 @@ public class AutoTradeService {
                 inFlightUntilByInstId.remove(candidate.instId());
                 if (reservation != null && !result.unknown() && (order.status() == OrderStatus.REJECTED
                         || order.status() == OrderStatus.EXPIRED || order.status() == OrderStatus.CANCELLED)) {
-                    budgetService.release(reservation.reservationId(), "CONFIRM_REJECTED");
-                    recordEvent(candidate, order, plan, TradeEventType.BUDGET_RELEASED,
-                            "RESERVED", "RELEASED", "CONFIRM_REJECTED", result.message(), null);
+                    releaseFailedBudget(candidate, order, plan, reservation, "CONFIRM_REJECTED", result.message());
                 }
                 FailureClassification classification = failureReasonClassifier.classify("CONFIRM", result.message());
                 log.warn("AutoTrade attempt failed scanId={} symbol={} stage=CONFIRM reason={} classification={} fallback={}",
                         scanId, candidate.instId(), result.message(), classification,
                         classification == FailureClassification.NEXT_CANDIDATE_ALLOWED);
+                AutoTradeResult rejected = new AutoTradeResult("REJECTED", plan.instId(), plan.id().toString(),
+                        order.id().toString(), null, plan.action().name(), order.posSide(), order.leverage(),
+                        orderMarginUsdt, plan.entryPrice(), result.message(), Instant.now());
+                if (classification == FailureClassification.NEXT_CANDIDATE_ALLOWED || !executedResults.isEmpty()) {
+                    recordObservation(rejected, candidateCount, candidate);
+                }
                 if (classification == FailureClassification.NEXT_CANDIDATE_ALLOWED) {
                     skipReasonsBySymbol.put(candidate.instId(), result.message());
                     continue;
                 }
-                AutoTradeResult rejected = new AutoTradeResult("REJECTED", plan.instId(), plan.id().toString(),
-                        order.id().toString(), null, plan.action().name(), order.posSide(), order.leverage(),
-                        orderMarginUsdt, plan.entryPrice(), result.message(), Instant.now());
                 if (executedResults.isEmpty()) {
-                    return recordAndReturn(rejected, candidateCount, candidate, selection);
+                    return recordAndReturn(rejected, candidateCount, candidate);
                 }
                 return aggregateExecutedResults(executedResults,
                         "auto_refill_submitted=" + executedResults.size() + ", stopped_by_rejection=" + result.message());
             }
             if (executedResults.isEmpty()) {
-                ContractCandidate top = topCandidate(safeCandidates, safeV2Scores).orElse(null);
-                boolean aiPrimary = selection != null
-                        && selection.source() == ContractSelectionDecision.DecisionSource.AI_PRIMARY;
-                ContractCandidate recordedCandidate = aiPrimary
-                        ? safeCandidates.stream()
-                                .filter(candidate -> selection.selectedInstId().equals(candidate.instId()))
-                                .findFirst().orElse(top)
-                        : top;
-                String message = aiPrimary ? "no_order_submitted" : "no_candidate_passed_auto_gate";
+                ContractCandidate recordedCandidate = topCandidate(safeCandidates, safeV2Scores).orElse(null);
+                String message = "no_candidate_passed_auto_gate";
                 if (recordedCandidate != null) {
                     Set<String> reasons = new LinkedHashSet<>();
                     String attemptReason = skipReasonsBySymbol.get(recordedCandidate.instId());
                     if (attemptReason != null && !attemptReason.isBlank()) {
                         reasons.add(attemptReason);
                     }
-                    if (!aiPrimary) {
-                        List<String> gateReasons = autoGate(recordedCandidate);
-                        if (!gateReasons.isEmpty()) {
-                            reasons.add(String.join(",", gateReasons));
-                        }
+                    List<String> gateReasons = autoGate(recordedCandidate);
+                    if (!gateReasons.isEmpty()) {
+                        reasons.add(String.join(",", gateReasons));
                     }
                     if (!reasons.isEmpty()) {
                         message = message + ": " + String.join(": ", reasons);
                     }
                 }
-                return recordAndReturn(AutoTradeResult.skipped(message), candidateCount, recordedCandidate, selection);
+                return recordAndReturn(AutoTradeResult.skipped(message), candidateCount, recordedCandidate);
             }
             if (executedResults.size() == 1) {
                 return executedResults.get(0);
@@ -700,12 +674,6 @@ public class AutoTradeService {
 
     private AutoTradeResult recordAndReturn(AutoTradeResult result, int candidateCount, ContractCandidate candidate) {
         recordExecution(result, candidateCount, candidate);
-        return result;
-    }
-
-    private AutoTradeResult recordAndReturn(AutoTradeResult result, int candidateCount, ContractCandidate candidate,
-                                            ContractSelectionDecision selection) {
-        recordExecution(result, candidateCount, candidate, selection);
         return result;
     }
 
@@ -741,21 +709,68 @@ public class AutoTradeService {
     }
 
     private void recordExecution(AutoTradeResult result, int candidateCount, ContractCandidate candidate) {
+        recordObservation(result, candidateCount, candidate);
         autoTradeRecordService.record(result, candidateCount, candidate);
     }
 
-    private void recordExecution(AutoTradeResult result, int candidateCount, ContractCandidate candidate,
-                                 ContractSelectionDecision selection) {
-        if (selection == null) {
-            autoTradeRecordService.record(result, candidateCount, candidate);
-            return;
+    private static String confirmReason(AutoTradeResult result) {
+        if (!"REJECTED".equals(result.status()) || result.message() == null) return result.status();
+        // Do not expose account error bodies in the journal.
+        String reason = result.message().toLowerCase(java.util.Locale.ROOT);
+        if (reason.contains("流动性") || reason.contains("spread") || reason.contains("slippage")) return "CONFIRM_LIQUIDITY_REJECTED";
+        if (reason.contains("止损") || reason.contains("stop_loss")) return "CONFIRM_STOP_REJECTED";
+        if (reason.contains("盈亏比") || reason.contains("risk_reward")) return "CONFIRM_RISK_REWARD_REJECTED";
+        if (reason.contains("margin") || reason.contains("保证金")) return "CONFIRM_MARGIN_REJECTED";
+        if (reason.contains("pre_confirm_refresh")) return "CONFIRM_QUOTE_REJECTED";
+        return reason.matches("[a-z0-9_]{1,110}") ? reason.toUpperCase(java.util.Locale.ROOT) : "CONFIRM_REJECTED";
+    }
+
+    private void recordObservation(AutoTradeResult result, int candidateCount, ContractCandidate candidate) {
+        if (journal != null) {
+            var scope = DecisionTrace.current();
+            String stage = switch (result.status()) {
+                case "ENTRY_SUBMITTED", "EXECUTED" -> "PASSED";
+                case "UNKNOWN_SUBMIT_STATUS" -> "UNKNOWN";
+                case "SHADOW_ONLY" -> "PAPER";
+                default -> "REJECTED";
+            };
+            journal.observe(AuthUserContext.currentUsername().orElse(null),
+                    scope == null || result.pendingOrderId() == null ? null : scope.id(),
+                    scope == null ? null : scope.scan(), null, result.instId() == null && candidate != null
+                            ? candidate.instId() : result.instId(), result.posSide() == null ? null
+                            : result.posSide().toUpperCase(java.util.Locale.ROOT), stage, confirmReason(result), result.entryPrice(),
+                    DecisionJournal.fields("planId", result.tradePlanId(), "pendingId", result.pendingOrderId(),
+                            "exchangeOrderId", result.okxOrderId(), "candidateCount", candidateCount,
+                            "leverage", result.leverage(), "margin", result.marginAmount(),
+                            "signal", scope == null || result.pendingOrderId() == null ? Map.of() : scope.signal()));
         }
-        autoTradeRecordService.record(result, candidateCount, candidate, selection);
     }
 
     private void recordCandidateSkipped(ContractCandidate candidate, String reason) {
+        if (journal != null && candidate != null) {
+            var scope = DecisionTrace.current();
+            String code = reason != null && reason.matches("[a-zA-Z_0-9.,:% -]{1,120}") ? reason : "AUTO_GATE_DENIED";
+            journal.observe(AuthUserContext.currentUsername().orElse(null), null, scope == null ? null : scope.scan(),
+                    null, candidate.instId(), candidate.trendDirection() == DirectionBias.BULLISH ? "LONG"
+                            : candidate.trendDirection() == DirectionBias.BEARISH ? "SHORT" : null,
+                    "REJECTED", code, candidate.lastPrice(), DecisionJournal.fields("score", candidate.score(),
+                            "stop", candidate.stopLossPrice(), "rank", candidate.finalRankScore(),
+                            "signal", DecisionTrace.facts(candidate)));
+        }
         recordEvent(candidate, null, null, TradeEventType.AUTO_CANDIDATE_SKIPPED, null, null,
                 "AUTO_CANDIDATE_SKIPPED", reason, null);
+    }
+
+    private void releaseFailedBudget(ContractCandidate candidate, PendingOrder order, TradePlan plan,
+                                     BudgetReservation reservation, String reason, String message) {
+        UUID pendingId = order == null ? reservation.pendingOrderId() : order.id();
+        if (budgetService.releaseForOrder(reservation.reservationId(), pendingId, reason)) {
+            recordEvent(candidate, order, plan, TradeEventType.BUDGET_RELEASED,
+                    "RESERVED", "RELEASED", reason, message, null);
+        } else {
+            recordEvent(candidate, order, plan, TradeEventType.RECOVERY_FAILED,
+                    "RESERVED", "RESERVED", "BUDGET_RELEASE_UNCONFIRMED", "订单未提交，预算释放待核账", null);
+        }
     }
 
     private void recordEvent(ContractCandidate candidate, PendingOrder order, TradePlan plan, TradeEventType type,
@@ -876,23 +891,15 @@ public class AutoTradeService {
     }
 
     private List<String> autoGate(ContractCandidate candidate) {
-        return ContractTradeGate.autoDenyReasons(candidate, agentProperties);
+        List<String> reasons = ContractTradeGate.autoDenyReasons(candidate, agentProperties);
+        reasons.addAll(ContractTradeGate.hardDenyReasons(candidate, agentProperties));
+        if (!ContractTradeGate.consistentSideAndPrices(candidate)) reasons.add("entry_or_side_geometry_invalid");
+        String timing = candidate.klineAnalysis() == null ? null : candidate.klineAnalysis().entryTiming5m();
+        if (timing != null && timing.startsWith("WAIT_")) reasons.add("entry_timing_" + timing);
+        return reasons.stream().distinct().toList();
     }
 
-    /**
-     * 仅用于回退尝试顺序的优先级判断，不用于放行：真正的门控仍然在循环内逐个候选执行。
-     *
-     * <p>判据只包含<b>规则回退循环确实会 {@code continue} 掉、且仅凭候选本身就能判定</b>的门控：
-     * 新闻硬风险（{@code hardNewsBlockReason}）和动作门控（{@code autoGate}）。
-     * 原先只看 {@code autoGate}，新闻已判定必拒的候选照样占用尝试名额。
-     *
-     * <p>这里<b>刻意不含</b> {@code planDenyReasons}：该路径下它由
-     * {@code ContractTradePlanBuilder} 当作 gateWarnings 处理，并不必然阻断下单，
-     * 把它算作"已知必拒"会误伤真正可成交的候选。仓位质量与敞口门控依赖账户状态，
-     * 仍留在循环内逐个候选判断。
-     *
-     * <p>任何字段缺失导致的异常一律按"未就绪"处理（fail-closed）。
-     */
+    // 这里只排尝试顺序。仓位、敞口、实时刷新和计划硬风控仍须按执行时的状态逐项检查。
     private boolean autoTradeReady(ContractCandidate candidate) {
         try {
             return hardNewsBlockReason(candidate) == null && autoGate(candidate).isEmpty();
@@ -901,57 +908,8 @@ public class AutoTradeService {
         }
     }
 
-    private List<ContractCandidate> aiEligibleCandidates(
-            List<ContractCandidate> candidates,
-            Map<String, V2SelectionScoreResult> v2ScoreSnapshot
-    ) {
-        return candidates.stream()
-                .filter(candidate -> {
-                    List<String> denials = aiHardGate(candidate);
-                    if (!denials.isEmpty() && aiContractSelectionService != null) {
-                        aiContractSelectionService.observeHardDeny(candidate, denials);
-                    }
-                    return denials.isEmpty();
-                })
-                .filter(candidate -> !"RULE_FIRST_AI_RANK".equals(agentProperties.aiSelection().policy())
-                        || ContractTradeGate.planDenyReasons(candidate, agentProperties).isEmpty())
-                .sorted((left, right) -> V2SelectionScoreCalculator.compareForRanking(
-                        left, right, v2ScoreSnapshot))
-                .toList();
-    }
-
-    private List<String> aiHardGate(ContractCandidate candidate) {
-        return ContractTradeGate.aiHardDenyReasons(candidate, agentProperties);
-    }
-
-    private static List<ContractCandidate> aiOrderedCandidates(
-            List<ContractCandidate> candidates,
-            ContractSelectionDecision selection
-    ) {
-        return selection.rankedCandidates().stream()
-                .map(ranked -> candidates.stream()
-                        .filter(candidate -> ranked.instId().equals(candidate.instId()))
-                        .findFirst()
-                        .orElse(null))
-                .filter(java.util.Objects::nonNull)
-                .toList();
-    }
-
-    private static ContractSelectionDecision selectionFor(
-            ContractCandidate candidate,
-            ContractSelectionDecision selection
-    ) {
-        ContractSelectionDecision.RankedCandidate ranked = selection.rankedCandidates().stream()
-                .filter(item -> item.instId().equals(candidate.instId()))
-                .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("candidate missing from AI ranking: " + candidate.instId()));
-        return new ContractSelectionDecision(
-                selection.source(), selection.decision(), candidate.instId(), ranked.direction(), ranked.entryMode(),
-                ranked.confidence(), List.of(ranked), ranked.reasonList(), ranked.riskList(), selection.fallbackReason());
-    }
-
     private String currentOwner() {
-        String owner = systemControlService.autoTradeOwnerUsername();
+        String owner = systemControlService.autoEntryPermit().owner();
         return owner == null || owner.isBlank() ? "local-admin" : owner;
     }
 

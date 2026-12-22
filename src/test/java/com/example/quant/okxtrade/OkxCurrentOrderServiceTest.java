@@ -14,6 +14,21 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 class OkxCurrentOrderServiceTest {
 
+    @Test void finalMultiSymbolCapacityChecksTheFullListAndRejectsRepeatingPages() {
+        var mapper=new ObjectMapper();
+        var gateway = org.mockito.Mockito.mock(OkxOrderGateway.class);
+        var large = mapper.createObjectNode().put("code","0");
+        var page=large.putArray("data");
+        for(int i=0;i<100;i++) page.addObject().put("instId","ETH-USDT-SWAP").put("ordId",i);
+        var last=mapper.createObjectNode().put("code","0");
+        last.putArray("data").addObject().put("instId","BTC-USDT-SWAP").put("ordId",101);
+        var service=new OkxCurrentOrderService(gateway);
+        org.mockito.Mockito.when(gateway.currentOrders(org.mockito.ArgumentMatchers.anyMap()))
+                .thenReturn(large,last,large,large);
+        assertThat(service.verifiedOpenSymbols()).containsExactlyInAnyOrder("ETH-USDT-SWAP","BTC-USDT-SWAP");
+        org.assertj.core.api.Assertions.assertThatThrownBy(service::verifiedOpenSymbols).hasMessage("ENTRY_ORDER_PAGE_INVALID");
+    }
+
     @Test
     void deletionReadbackChecksLaterPagesAndRejectsUnverifiedAlgoResponse() {
         var mapper = new ObjectMapper();
@@ -151,7 +166,7 @@ class OkxCurrentOrderServiceTest {
     private static final class TriggeredAlgoGateway extends CurrentOrderGateway {
         @Override
         public JsonNode queryAlgoOrder(Map<String, String> payload) {
-            ObjectNode root = new ObjectMapper().createObjectNode();
+            ObjectNode root = new ObjectMapper().createObjectNode().put("code","0");
             ObjectNode item = root.putArray("data").addObject();
             item.put("algoId", "algo-parent");
             item.put("algoClOrdId", "SLstable");

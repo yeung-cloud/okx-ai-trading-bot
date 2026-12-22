@@ -6,6 +6,17 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ShortTermOpenInterestTest {
+    @Test void supplementalScanReadsPastInterestWithoutChangingTheScheduledSeries() {
+        var series = new ShortTermOpenInterest();
+        long start = 1_000_000;
+        long close = start + 300_000;
+        series.previous("ETH", start, BigDecimal.TEN, start);
+        assertThat(series.atClose("ETH", close, BigDecimal.ONE, close)).isEqualTo(BigDecimal.TEN);
+        // If the supplemental observation were inserted this would return ONE.
+        assertThat(series.previous("ETH", close + 300_000, BigDecimal.ONE, close + 300_000)).isNull();
+        assertThat(series.atClose("ETH", close + 299_999, BigDecimal.ONE, close + 300_000)).isNull();
+    }
+
     @Test
     void risingInterestConfirmsBothDirectionsOnlyWhenShortTermPriceAgrees() {
         var up = BigDecimal.ONE;

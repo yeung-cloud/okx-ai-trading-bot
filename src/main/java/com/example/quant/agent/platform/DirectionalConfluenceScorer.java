@@ -18,6 +18,13 @@ public class DirectionalConfluenceScorer {
     private final DirectionalFlowAndAnchorAnalyzer flows;
     private final NewsDirectionGuard news;
     private final SingleSymbolTradeRecordRepository trades;
+    private String exchangeMode = "DISABLED";
+
+    @Autowired
+    void configureTradingMode(com.example.quant.config.TradingProperties trading) {
+        this.exchangeMode = trading.mode().name();
+    }
+
     private final boolean strictGate;
     private final boolean skipChop;
 
@@ -90,7 +97,8 @@ public class DirectionalConfluenceScorer {
         }
 
         public String summary() {
-            return comparison() + " 模式=" + (structure.flatRangeRegime() ? "区间震荡" : "趋势跟随")
+            boolean range = structure.flatRangeRegime() || structure.bias() == MacroBias.RANGE_BIAS;
+            return comparison() + " 模式=" + (range ? "区间震荡" : structure.bias() == MacroBias.UNKNOWN ? "未确认" : "趋势跟随")
                     + " 4H/1H=" + structure.bias() + " 剧本=" + structure.setupType() + "/" + structure.direction()
                     + "（以下均为 LONG/SHORT） 新闻=" + longSide.news().state() + "/" + shortSide.news().state()
                     + "(" + longSide.news().score() + "/" + shortSide.news().score() + ")"
@@ -107,8 +115,8 @@ public class DirectionalConfluenceScorer {
         var structure = structures.analyze(symbol, price.doubleValue(), now);
         var flow = flows.analyzeBoth(symbol, view, now);
         var headlines = news.compare(symbol, now, flow.longSide().btc5mRange(), flow.longSide().btc1mRange());
-        boolean longLosses = consecutiveLosses(agent.getId(), "LONG", now);
-        boolean shortLosses = consecutiveLosses(agent.getId(), "SHORT", now);
+        boolean longLosses = consecutiveLosses(agent, "LONG", now);
+        boolean shortLosses = consecutiveLosses(agent, "SHORT", now);
         var longSide = score("LONG", structure, flow.longSide(), headlines.longSide(), longLosses);
         var shortSide = score("SHORT", structure, flow.shortSide(), headlines.shortSide(), shortLosses);
         String candidate = switch (agent.getDirectionPreference()) {
@@ -141,9 +149,11 @@ public class DirectionalConfluenceScorer {
         return gap < 60.0 ? "SKIP_WEAK_GAP" : null;
     }
 
-    private boolean consecutiveLosses(Long agentId, String candidate, Instant now) {
-        if (agentId == null) return false;
-        var recent = trades.visibleSettlements(agentId, candidate, now.minus(Duration.ofHours(2)), now,
+    private boolean consecutiveLosses(TradingAgentEntity agent, String candidate, Instant now) {
+        if (agent.getId() == null) return false;
+        String venue = agent.getRunMode() == TradingAgentRunMode.PAPER ? "PAPER" : exchangeMode;
+        var recent = trades.strategySettlements(agent.getId(), agent.getUserName(), venue, candidate,
+                now.minus(Duration.ofHours(2)), now,
                 org.springframework.data.domain.PageRequest.of(0, 2));
         return recent.size() == 2 && recent.stream().allMatch(t ->
                 t.getRealizedPnlUsdt() != null && t.getRealizedPnlUsdt().signum() < 0);

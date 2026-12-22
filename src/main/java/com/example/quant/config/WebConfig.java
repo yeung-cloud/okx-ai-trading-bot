@@ -10,7 +10,10 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 public class WebConfig implements WebMvcConfigurer {
     private final AuthInterceptor authInterceptor;
 
-    public WebConfig(AuthInterceptor authInterceptor) {
+    private final TerminalEnvironment environment;
+
+    public WebConfig(AuthInterceptor authInterceptor, TerminalEnvironment environment) {
+        this.environment = environment;
         this.authInterceptor = authInterceptor;
     }
 
@@ -25,11 +28,13 @@ public class WebConfig implements WebMvcConfigurer {
                         "http://172.*:[*]"
                 )
                 .allowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS")
+                .exposedHeaders(TerminalEnvironment.HEADER)
                 .allowedHeaders("*");
     }
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
+        registry.addInterceptor(environment).addPathPatterns("/api/quant/**", "/api/trading-agents/**");
         registry.addInterceptor(authInterceptor).addPathPatterns("/api/quant/**", "/api/trading-agents/**");
     }
 }

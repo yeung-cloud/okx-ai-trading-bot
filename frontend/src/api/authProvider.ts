@@ -1,5 +1,7 @@
 import type { AuthProvider } from 'react-admin';
 import { clearAuthSession, getAuthRole, getAuthToken, getAuthUser, setAuthSession, type AuthSession } from './auth';
+import { assertSession } from './terminalSession';
+import { expectedHeaders, logoutOther, rememberEnvironment } from './terminal';
 import { apiBaseUrl } from './http';
 import { t } from '../i18n';
 
@@ -7,14 +9,17 @@ async function authFetch(path: string, options: RequestInit = {}) {
   const token = getAuthToken();
   const response = await fetch(`${apiBaseUrl}${path}`, {
     ...options,
+    redirect: 'error',
     headers: {
       Accept: 'application/json',
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...options.headers,
+      ...expectedHeaders(),
     },
   });
 
+  assertSession(token);
   if (!response.ok) {
     const text = await response.text();
     let message = text || `HTTP ${response.status}`;
@@ -28,7 +33,10 @@ async function authFetch(path: string, options: RequestInit = {}) {
     }
     throw Object.assign(new Error(message), { status: response.status });
   }
-  return (await response.json()) as AuthSession;
+  rememberEnvironment(response);
+  const result = (await response.json()) as AuthSession;
+  assertSession(token);
+  return result;
 }
 
 export type RegistrationConfig = {
@@ -62,6 +70,7 @@ export type SendEmailCodeResponse = {
 async function publicAuthPost<T>(path: string, body: Record<string, unknown>): Promise<T> {
   const response = await fetch(`${apiBaseUrl}${path}`, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
@@ -183,17 +192,23 @@ export const authProvider: AuthProvider = {
     setAuthSession(session);
   },
 
-  async logout() {
+  async logout(params) {
     const token = getAuthToken();
     validatedSession = undefined;
+    // react-admin calls logout({}) after a failed checkAuth, even on a temporary
+    // connection error. Only explicit account actions revoke both sessions.
+    if (params?.explicit !== true) {
+      clearAuthSession();
+      return;
+    }
     try {
       if (token) {
-        await authFetch('/auth/logout', { method: 'POST' });
+        await Promise.allSettled([authFetch('/auth/logout', { method: 'POST', signal: AbortSignal.timeout(5000) }), logoutOther(getAuthUser())]);
       }
     } catch {
       // Logout must clear local state even when the backend is unavailable or the session already expired.
     } finally {
-      if (getAuthToken() === token) clearAuthSession();
+      if (getAuthToken() === token) clearAuthSession('logout');
     }
   },
 

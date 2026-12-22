@@ -2,7 +2,6 @@ package com.example.quant.agent.entry;
 
 import com.example.quant.agent.selection.ContractSelectionDecision;
 import com.example.quant.crypto.dto.ContractCandidate;
-import com.example.quant.crypto.scan.ActiveEntryIntentInstIds;
 import com.example.quant.market.DirectionBias;
 import com.example.quant.risk.RiskLevel;
 import java.math.BigDecimal;
@@ -23,7 +22,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
-public class WaitingEntryIntentService implements ActiveEntryIntentInstIds {
+public class WaitingEntryIntentService {
     private static final Logger log = LoggerFactory.getLogger(WaitingEntryIntentService.class);
     private static final Duration MAX_WAIT = Duration.ofMinutes(30);
     private static final Duration RELAXED_TIMING_AFTER = Duration.ofMinutes(10);
@@ -38,15 +37,8 @@ public class WaitingEntryIntentService implements ActiveEntryIntentInstIds {
     }
 
     /**
-     * 所有未终结的等待意图对应的合约，跨 owner 汇总。
-     *
-     * <p>{@link #evaluate} 对不在交付列表里的合约直接跳过，所以"记录还在"并不等于
-     * "还在被评估"。扫描层用这个集合为它们固定深度分析与交付名额，
-     * 让触发判断和失效判断每轮都拿得到新数据。
-     *
-     * <p>这里只回答"谁需要新数据"，不授予任何交易权限。
+     * 仅查询历史等待意图。创建入口只接受 AI_WAIT，这些意图不能作为程序扫描器的置顶来源。
      */
-    @Override
     @Transactional(readOnly = true)
     public Set<String> currentInstIds() {
         return repository.findByStatusIn(ACTIVE_STATUSES).stream()

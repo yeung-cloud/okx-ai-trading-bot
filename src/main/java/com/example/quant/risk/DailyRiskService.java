@@ -10,7 +10,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 public class DailyRiskService {
@@ -29,6 +34,14 @@ public class DailyRiskService {
     private final DailyRiskEntryClaimRepository claims;
     private final LedgerPnlService pnl;
     private final TradingDayResolver tradingDayResolver;
+    private TransactionOperations claimScope = TransactionOperations.withoutTransaction();
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureClaims(PlatformTransactionManager manager) {
+        var tx = new TransactionTemplate(manager);
+        tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        claimScope = tx;
+    }
 
     public DailyRiskService(AgentProperties properties, DailyRiskStateRepository states,
                             DailyRiskEntryClaimRepository claims, LedgerPnlService pnl) {
@@ -45,24 +58,24 @@ public class DailyRiskService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.example.quant.ledger.AccountBillLedgerService billLedger;
 
-    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public Decision checkRound(String owner, BigDecimal equity, Instant now) {
         return checkOrClaim(owner, null, equity, now, BigDecimal.ZERO, null);
     }
 
-    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public Decision claimEntry(String owner, String entryKey, BigDecimal accountEquity, Instant now) {
         if (entryKey == null) return Decision.blocked("DAILY_RISK_IDENTITY_MISSING");
         return checkOrClaim(owner, entryKey, accountEquity, now, BigDecimal.ZERO, null);
     }
 
-    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public Decision claimAutomaticEntry(String owner, String entryKey, BigDecimal equity, Instant now,
                                         BigDecimal projectedLoss) {
         return claimAutomaticEntry(owner, entryKey, equity, now, projectedLoss, null, null);
     }
 
-    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public Decision claimAutomaticEntry(String owner, String entryKey, BigDecimal equity, Instant now,
                                         BigDecimal projectedLoss, BigDecimal maxSingleLossPctOverride,
                                         BigDecimal maxDailyLossPctOverride) {
@@ -87,13 +100,20 @@ public class DailyRiskService {
             return Decision.blocked("ACCOUNT_EQUITY_UNAVAILABLE");
         }
         Instant effectiveNow = now == null ? Instant.now() : now;
+        // Never wait for the exchange while holding a transaction, a day lock or a stale persistence context.
+        // Always read the ledger and reservations again inside the transaction that writes the claim.
+        org.springframework.transaction.support.TransactionCallback<Decision> claim = status ->
+                checkVerified(owner, entryKey, accountEquity, effectiveNow, projectedLoss, maxDailyLossPctOverride);
+        Decision first = claimScope.execute(claim);
+        if (billLedger == null || !"DAILY_LEDGER_SYNC_REQUIRED".equals(first.reason())) return first;
+        billLedger.syncRecent();
+        return claimScope.execute(claim);
+    }
+
+    private Decision checkVerified(String owner, String entryKey, BigDecimal accountEquity, Instant effectiveNow,
+                                    BigDecimal projectedLoss, BigDecimal maxDailyLossPctOverride) {
         LocalDate day = tradingDayResolver.tradingDate(effectiveNow);
         LedgerPnlService.Summary summary = pnl == null ? null : pnl.summary(owner);
-        if ((summary == null || summary.todayNetRealizedPnl() == null
-                || !"EXCHANGE_RECENT_LEDGER".equals(summary.dataQuality())) && billLedger != null) {
-            billLedger.syncRecent();
-            summary = pnl == null ? null : pnl.summary(owner);
-        }
         if (summary == null || summary.todayNetRealizedPnl() == null
                 || !"EXCHANGE_RECENT_LEDGER".equals(summary.dataQuality())) {
             return Decision.blocked("DAILY_LEDGER_SYNC_REQUIRED");

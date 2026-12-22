@@ -310,7 +310,7 @@ class SingleSymbolDirectionEngineIntegrationTest {
     }
 
     @ParameterizedTest @ValueSource(booleans = {true, false})
-    void paperEngineSizesTheMidrangeShortByConfidenceAndLossStreak(boolean consecutiveLosses) {
+    void paperEngineSizesTheMidrangeShortByScoreAndLossStreakWithoutModels(boolean consecutiveLosses) {
         agent.setMode(TradingAgentMode.SINGLE_SYMBOL);
         agent.setActiveSymbol(symbol);
         agent.setStatus(TradingAgentStatus.RUNNING);
@@ -334,18 +334,33 @@ class SingleSymbolDirectionEngineIntegrationTest {
         loss.setRealizedPnlUsdt(BigDecimal.ONE.negate());
         var win = new SingleSymbolTradeRecordEntity();
         win.setRealizedPnlUsdt(BigDecimal.ONE);
-        when(trades.findTop6ByAgentIdAndStatusOrderByClosedAtDesc(2L, "CLOSED"))
+        when(trades.strategySettlements(eq(2L), eq("alice"), eq("PAPER"), org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.isNull(), any(Instant.class), eq(org.springframework.data.domain.PageRequest.of(0, 3))))
                 .thenReturn(List.of(loss, consecutiveLosses ? loss : win, loss));
-        engine.configureAiAndLedger(advisor, trades);
+        agent.setEntryDirection(AgentEntryDirection.REVERSE);
+        engine.configureLedger(trades);
+        engine.configureProgram(new SingleSymbolProgramDecision(
+                new DirectionalConfluenceScorer(structures, flows, news, trades, false), audit,
+                true, false, false, true));
         assertThat(engine.processAgent(2L, false).getDecision()).isEqualTo("OPEN_SHORT");
         assertThat(agent.getActivePositionSide()).isEqualTo("short");
         assertThat(event().finalDirection()).isEqualTo("SHORT");
         var trade = ArgumentCaptor.forClass(SingleSymbolTradeRecordEntity.class);
         verify(trades).save(trade.capture());
         assertThat(trade.getValue().getDirection()).isEqualTo("SHORT");
-        assertThat(trade.getValue().getMarginUsdt()).isEqualByComparingTo(consecutiveLosses ? "7.5" : "15");
+        // 预算与实际保证金分开验证。1% 风险额度按方向分差和连亏缩放，止损含手续费和滑点。
+        assertThat(agent.getLastSummary()).contains("预算上限=" + (consecutiveLosses ? "7.50" : "15.00") + " U");
+        assertThat(trade.getValue().getContractSize()).isEqualByComparingTo(consecutiveLosses ? "0.04" : "0.08");
+        assertThat(trade.getValue().getMarginUsdt()).isEqualByComparingTo(consecutiveLosses ? "0.8" : "1.6");
+        assertThat(agent.getActiveMarginUsdt()).isEqualByComparingTo(trade.getValue().getMarginUsdt());
+        assertThat(trade.getValue().getInitialStopPrice()).isEqualByComparingTo("101.5");
         assertThat(trade.getValue().getAnalysisReason()).contains("LONG=27.5 vs SHORT=42.5");
-        verifyNoInteractions(gateway);
+        assertThat(trade.getValue().getAiRawDirection()).isNull();
+        assertThat(trade.getValue().getAiDirectionMode()).isNull();
+        assertThat(trade.getValue().getAiModel()).isNull();
+        assertThat(trade.getValue().getSignalSource()).isEqualTo("RULE");
+        assertThat(agent.getEntryDirection()).isEqualTo(AgentEntryDirection.REVERSE);
+        verifyNoInteractions(gateway, profiles, model);
     }
 
     @Test void disabledEngineKeepsLegacyModelResponseCompatible() {

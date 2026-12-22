@@ -49,6 +49,19 @@ public class MarketCandle1mEntity {
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
+    @Column(name = "value_available_at")
+    private Instant valueAvailableAt;
+
+    public boolean validOhlcv() {
+        return openTime != null && openTime.isAfter(Instant.EPOCH)
+                && openPrice != null && closePrice != null && lowPrice != null && highPrice != null
+                && lowPrice.signum() > 0 && lowPrice.compareTo(openPrice.min(closePrice)) <= 0
+                && highPrice.compareTo(openPrice.max(closePrice)) >= 0 && volume != null && volume.signum() >= 0;
+    }
+
+    public Instant getValueAvailableAt() { return valueAvailableAt; }
+    public void setValueAvailableAt(Instant value) { valueAvailableAt = value; }
+
     public Long getId() { return id; }
     public String getSymbol() { return symbol; }
     public void setSymbol(String symbol) { this.symbol = symbol; }

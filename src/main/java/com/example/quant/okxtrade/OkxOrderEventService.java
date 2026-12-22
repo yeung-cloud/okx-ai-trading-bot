@@ -39,11 +39,19 @@ public class OkxOrderEventService {
             return false;
         }
         TradeOrderEntity order = existing.get();
+        String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
+        if (!owner.equals(order.getUserName()) || !exchangeMode.equals(order.getExchangeMode())
+                || conflict(order.getInstId(), text(event, "instId"))
+                || conflict(order.getOkxOrdId(), text(event, "ordId"))
+                || conflict(order.getClOrdId(), text(event, "clOrdId"))
+                || conflict(order.getSide(), text(event, "side"))
+                || conflict(order.getPosSide(), text(event, "posSide"))) return false;
         Instant eventTime = time(text(event, "uTime"));
         if (eventTime == null) {
             return false;
         }
-        BigDecimal filled = decimal(event, "accFillSz");
+        BigDecimal filled = number(event, "accFillSz");
+        if (filled == null || filled.signum() < 0) return false;
         String state = text(event, "state");
         String exchangeStatus = OkxCurrentOrderSyncService.localStatus(state, filled);
         if (OkxCurrentOrderSyncService.isTerminalStatus(order.getStatus())
@@ -52,11 +60,19 @@ public class OkxOrderEventService {
                 && filled.compareTo(nonNull(order.getFilledSize())) == 0)) {
             return false;
         }
+        BigDecimal requested = number(event, "sz");
+        if (requested == null || requested.signum() <= 0 || requested.compareTo(filled) < 0) return false;
         BigDecimal lastFillSize = decimal(event, "fillSz");
         boolean terminalFillsIncomplete = "FILLED".equals(exchangeStatus)
                 && lastFillSize.compareTo(filled) < 0;
+        var fill = lastFill(event);
+        BigDecimal delta = filled.subtract(nonNull(order.getFilledSize()));
+        boolean unverified = delta.signum() > 0 && (!fill.complete() || delta.compareTo(lastFillSize) != 0);
+        if (terminalFillsIncomplete || unverified) order.setFillFactsPending(true);
+        // Preserve the monotonic exchange order state. A separate durable marker tracks missing
+        // economic facts even on a terminal order, independently of whether detail polling resumes.
         String nextStatus = terminalFillsIncomplete ? "RECONCILING" : exchangeStatus;
-        BigDecimal requested = decimal(event, "sz");
+        if (order.getOkxOrdId() == null && !text(event,"ordId").isBlank()) order.setOkxOrdId(text(event,"ordId"));
         order.setSize(requested);
         order.setFilledSize(filled);
         order.setRemainingSize(OkxCurrentOrderSyncService.remaining(requested, filled));
@@ -65,10 +81,11 @@ public class OkxOrderEventService {
         order.setOkxState(state);
         order.setStatus(nextStatus);
         order.setErrorMessage(terminalFillsIncomplete ? "TERMINAL_FILLS_INCOMPLETE"
+                : unverified ? "FILL_FACTS_INCOMPLETE"
                 : "RECONCILING".equals(nextStatus) ? "UNRECOGNIZED_WS_ORDER_STATE" : null);
         order.setUpdatedAt(Instant.now());
         repository.save(order);
-        recordFill(order, event);
+        if (fill.complete() && lastFillSize.compareTo(filled) <= 0) fillLedger.record(order, fill);
         return true;
     }
 
@@ -85,36 +102,30 @@ public class OkxOrderEventService {
         return clOrdId.isBlank() ? Optional.empty() : repository.findFirstByUserNameAndClOrdIdAndExchangeMode(owner, clOrdId, exchangeMode);
     }
 
-    private void recordFill(TradeOrderEntity order, JsonNode event) {
-        String tradeId = text(event, "tradeId");
-        BigDecimal fillSize = decimal(event, "fillSz");
-        if (tradeId.isBlank() || fillSize.signum() <= 0) {
-            return;
-        }
-        fillLedger.record(order, new OkxCurrentOrderService.Fill(
-                tradeId,
-                text(event, "side"),
-                text(event, "posSide"),
-                decimal(event, "fillPx"),
-                fillSize,
-                decimal(event, "fillFee"),
-                text(event, "fillFeeCcy"),
-                decimal(event, "fillPnl"),
-                time(text(event, "fillTime"))
-        ));
+    private static boolean conflict(String expected, String actual) {
+        return expected != null && !expected.isBlank() && !actual.isBlank() && !actual.equals(expected);
+    }
+
+    private static OkxCurrentOrderService.Fill lastFill(JsonNode event) {
+        return new OkxCurrentOrderService.Fill(text(event,"tradeId"),text(event,"side"),text(event,"posSide"),
+                number(event,"fillPx"),number(event,"fillSz"),number(event,"fillFee"),
+                text(event,"fillFeeCcy"), number(event,"fillPnl"),time(text(event,"fillTime")));
     }
 
     private static String text(JsonNode node, String field) {
         return node.path(field).asText("").trim();
     }
 
-    private static BigDecimal decimal(JsonNode node, String field) {
+    private static BigDecimal number(JsonNode node, String field) {
         try {
-            String value = text(node, field);
-            return value.isBlank() ? BigDecimal.ZERO : new BigDecimal(value);
+            return new BigDecimal(text(node, field));
         } catch (NumberFormatException ex) {
-            return BigDecimal.ZERO;
+            return null;
         }
+    }
+
+    private static BigDecimal decimal(JsonNode node, String field) {
+        return nonNull(number(node,field));
     }
 
     private static Instant time(String epochMillis) {
