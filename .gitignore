@@ -56,3 +56,5 @@ backups/
 *.mv.db
 /.miren/*
 !/.miren/app.toml
+
+*.deb
