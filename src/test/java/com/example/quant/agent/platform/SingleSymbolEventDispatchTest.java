@@ -107,6 +107,217 @@ class SingleSymbolEventDispatchTest {
         return new MarketEvent.TickEvent(SYMBOL,PRICE,PRICE,PRICE,BigDecimal.ONE,at,at);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans={false,true})
+    void overflowPreservesMarkAndExecutionExtremesSeparately(boolean markWider) throws Exception {
+        var running = new CountDownLatch(1);
+        var blocked = new CountDownLatch(1);
+        var processed = new LinkedBlockingQueue<String>();
+        try (var dispatch = new SingleSymbolEventDispatch(pulse, bindings, work -> {
+            var event = work.trigger().event();
+            if (event == null) {
+                running.countDown();
+                await(blocked);
+            } else {
+                processed.add(work.trigger().cause() + "/" + SingleSymbolEventDispatch.price(event));
+            }
+        })) {
+            dispatch.refresh(List.of(agent), now);
+            assertThat(running.await(2, TimeUnit.SECONDS)).isTrue();
+            pulse.market(tick(now));
+            int mark = markWider ? 10 : 2;
+            int trade = markWider ? 2 : 10;
+            for (int sign : new int[] {-1, 1}) {
+                var at = now.plusMillis(3 + sign);
+                pulse.market(new MarketEvent.MarkEvent(SYMBOL, BigDecimal.valueOf(100 + sign * mark), at, at));
+                at = at.plusMillis(1);
+                pulse.market(new MarketEvent.TradeEvent(SYMBOL, "id" + sign, "buy",
+                        BigDecimal.valueOf(100 + sign * trade), BigDecimal.ONE, at, at));
+            }
+            for (int i = 10; i < 100; i++) pulse.market(tick(now.plusMillis(i)));
+            blocked.countDown();
+            var seen = new ArrayList<String>();
+            for (int i = 0; i < 32; i++) seen.add(processed.poll(2, TimeUnit.SECONDS));
+            assertThat(seen).doesNotContainNull().contains("MARK/" + (100 - mark), "MARK/" + (100 + mark),
+                    "TRADE/" + (100 - trade), "TRADE/" + (100 + trade));
+        } finally {
+            blocked.countDown();
+        }
+    }
+
+    private static SingleSymbolProgramDecision.Decision directionResult(String skip) {
+        return new SingleSymbolProgramDecision.Decision(skip == null ? "LONG" : null, skip, "rule", false, false, false, 1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"SKIP_OVEREXTENDED", "SKIP_CHOP_REGIME", "SKIP_WEAK_GAP", "SKIP_COUNTER_4H",
+            "SKIP_NO_SETUP", "SKIP_BTC_ANCHOR", "SKIP_COUNTER_TREND", "SKIP_MID_RANGE",
+            "SKIP_FLOW_DIVERGENCE", "SKIP_LOW_CONFLUENCE"})
+    void unqualifiedMarketObservationCannotConsumeTheNextOriginalTimerOpportunity(String reason) throws Exception {
+        var due = now.plusMillis(45);
+        agent.setNextTradeAt(due);
+        register();
+        var journal = SingleSymbolBenchmarkFixture.benchmarkJournal(TradingMode.DEMO);
+        org.springframework.test.util.ReflectionTestUtils.setField(engine,"journal",journal);
+        when(agents.displayMarketScreen(eq(1L),eq("alpha"),eq(SYMBOL),eq(0L),eq(reason),anyString()))
+                .thenReturn(1);
+        doReturn(directionResult(reason), directionResult(null)).when(program)
+                .evaluate(any(), any(), any(), any(), any(), any(), any());
+        clock.set(now.plusMillis(51));
+        var first = tick(clock.get());
+        store.accept(first);
+        pulse.market(first);
+        assertThat(completed()).isEqualTo("TICK-entry");
+        assertThat(agent.getLastDecision()).isEqualTo(reason);
+        assertThat(agent.getNextTradeAt()).isEqualTo(due);
+        assertThat(agent.getLastRunAt()).isNull();
+        assertThat(agent.getActivePositionSide()).isNull();
+        var history = AuthUserContext.callAs("alpha",() -> journal.timeline(null, 20));
+        assertThat(history).anyMatch(r -> reason.equals(r.reason()) && "REJECTED".equals(r.stage())
+                && "MARKET_SCREEN".equals(r.facts().at("/steps/0/stage").asText()));
+        clock.set(now.plusSeconds(2));
+        store.accept(tick(clock.get()));
+        engine.tick();
+        assertThat(completed()).isEqualTo("TIMER-entry");
+        assertThat(agent.getLastDecision()).isEqualTo("OPEN_LONG");
+        verify(program,times(2)).evaluate(any(), any(), any(), any(), any(), any(), any());
+        verifyNoInteractions(gateway);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"TIMER", "MANUAL", "SKIP_DIRECTION_AUDIT_UNAVAILABLE", "SKIP_NEWS_VETO",
+            "SKIP_EXIT_PLAN", "SKIP_ENTRY_RISK", "SKIP_UNKNOWN"})
+    void regularDecisionsAndNonMarketFailuresStillSetTheWholeMinute(String cause) throws Exception {
+        boolean manual = "MANUAL".equals(cause), timer = "TIMER".equals(cause);
+        agent.setNextTradeAt(now.plusMillis(40));
+        register();
+        String reason = manual || timer ? "SKIP_OVEREXTENDED" : cause;
+        doReturn(directionResult(reason), directionResult(null)).when(program)
+                .evaluate(any(), any(), any(), any(), any(), any(), any());
+        var at = now.plusSeconds(2);
+        clock.set(at);
+        var first = tick(at);
+        store.accept(first);
+        if (manual) {
+            assertThat(engine.processAgent(agent.getId(), true).getDecision()).isEqualTo(reason);
+            assertThat(completed()).isEqualTo("MANUAL-entry");
+        } else {
+            if (timer) engine.tick(); else pulse.market(first);
+            assertThat(completed()).isEqualTo(timer ? "TIMER-entry" : "TICK-entry");
+        }
+        assertThat(agent.getNextTradeAt()).isEqualTo(at.plusSeconds(60));
+        assertThat(agent.getLastRunAt()).isEqualTo(at);
+        clock.set(at.plusMillis(999));
+        var second = tick(clock.get());
+        store.accept(second);
+        pulse.market(second);
+        assertThat(completed()).isEqualTo("TICK-entry");
+        assertThat(agent.getLastDecision()).isEqualTo(reason);
+        verify(program).evaluate(any(), any(), any(), any(), any(), any(), any());
+        verifyNoInteractions(gateway);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"event","timer","paused","hotUpdate","restarted","rebound"})
+    void previewCannotInvalidateQueuedEvaluationOrReviveRevokedAuthority(String change) throws Exception {
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        boolean revoked = !"event".equals(change) && !"timer".equals(change);
+        agent.setNextTradeAt(now.plusMillis(45));
+        if ("rebound".equals(change)) agent.setRunMode(TradingAgentRunMode.AUTO);
+        when(agents.save(agent)).thenAnswer(i -> {
+            agent.setRevision(agent.getRevision()+1);
+            return agent;
+        });
+        doAnswer(i -> {
+            if (calls.incrementAndGet() == 1) {
+                started.countDown();
+                await(release);
+                return directionResult("SKIP_OVEREXTENDED");
+            }
+            return directionResult(null);
+        }).when(program).evaluate(any(), any(), any(), any(), any(), any(), any());
+        register();
+        clock.set(now.plusMillis(51));
+        var early = tick(clock.get());
+        store.accept(early);
+        pulse.market(early);
+        try {
+            assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
+            clock.set(now.plusMillis("timer".equals(change) ? 2000 : 91));
+            var ready = tick(clock.get());
+            store.accept(ready);
+            if ("timer".equals(change)) engine.tick(); else pulse.market(ready);
+            switch (change) {
+                case "hotUpdate" -> agent.setVersionNo(2);
+                case "paused" -> agent.setStatus(TradingAgentStatus.PAUSED);
+                case "restarted" -> agent.setRevision(2);
+                case "rebound" -> when(bindings.activeBindingIds("alpha")).thenReturn(List.of(8L));
+            }
+        } finally {
+            release.countDown();
+        }
+        assertThat(completed()).isEqualTo("TICK-entry");
+        assertThat(completed()).isEqualTo("timer".equals(change) ? "TIMER-entry" : "TICK-entry");
+        assertThat(calls).hasValue(revoked ? 1 : 2);
+        if (revoked) assertThat(agent.getActivePositionSide()).isNull();
+        else assertThat(agent.getLastDecision()).isEqualTo("OPEN_LONG");
+        verifyNoInteractions(gateway);
+    }
+
+    @Test void asynchronousPreviewHasItsOwnOutcomeAndKeepsTheRejectionReason() throws Exception {
+        agent.setNextTradeAt(now.plusMillis(35));
+        register();
+        var settings=new TradingProperties(TradingMode.DEMO,true,60,false);
+        try (var telemetry=new ExecutionTelemetry(pulse,settings,mock(TimingStore.class))) {
+            doReturn(directionResult("SKIP_OVEREXTENDED")).when(program)
+                    .evaluate(any(),any(),any(),any(),any(),any(),any());
+            clock.set(now.plusMillis(55));
+            var early=tick(clock.get());
+            store.accept(early);
+            pulse.market(early);
+            long limit=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
+            var report=telemetry.snapshot("alpha",null);
+            while (report.traces().isEmpty() && System.nanoTime()<limit) {
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+                report=telemetry.snapshot("alpha",null);
+            }
+            assertThat(report.traces()).singleElement().satisfies(trace -> {
+                assertThat(trace.status()).isEqualTo("SCREENED");
+                assertThat(trace.reason()).isEqualTo("SKIP_OVEREXTENDED");
+                assertThat(trace.source()).isEqualTo("SIMULATED");
+                assertThat(trace.timestamps()).containsKeys("decisionCompletedAt")
+                        .doesNotContainKeys("riskStartedAt","orderSubmittedAt","riskApprovedAt");
+            });
+            assertThat(report.counters()).containsEntry("single_market_screen",1L)
+                    .containsEntry("risk_rejected",0L).containsEntry("missed",0L);
+            verifyNoInteractions(gateway);
+        }
+    }
+
+    @Test void projectionConflictCannotOverwriteNewerDisplayEvenInTheLocalSnapshot() throws Exception {
+        agent.setLastDecision("PRIOR");
+        agent.setLastSummary("unchanged");
+        agent.setNextTradeAt(now.plusMillis(10));
+        register();
+        doReturn(directionResult("SKIP_OVEREXTENDED")).when(program)
+                .evaluate(any(), any(), any(), any(), any(), any(), any());
+        when(agents.displayMarketScreen(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyString()))
+                .thenReturn(0);
+        clock.set(now.plusMillis(15));
+        var early = tick(clock.get());
+        store.accept(early);
+        pulse.market(early);
+        assertThat(completed()).isEqualTo("TICK-entry");
+        verify(agents).displayMarketScreen(eq(1L),eq("alpha"),eq(SYMBOL),eq(0L),eq("SKIP_OVEREXTENDED"),anyString());
+        assertThat(agent.getLastDecision()).isEqualTo("PRIOR");
+        assertThat(agent.getLastSummary()).isEqualTo("unchanged");
+        assertThat(agent.getNextTradeAt()).isEqualTo(now.plusMillis(10));
+        verify(agents,never()).save(agent);
+        verifyNoInteractions(gateway);
+    }
+
     @Test void makerDeadlineAndReportsProceedWhileBothOrdinaryProtectionWorkersAreBusy() throws Exception {
         var occupied = new CountDownLatch(2);
         var release = new CountDownLatch(1);
@@ -736,6 +947,7 @@ class SingleSymbolEventDispatchTest {
             var trace = snapshot.traces().get(0);
             if ("expired".equals(mode)) {
                 assertThat(trace.reason()).isEqualTo("EVENT_EXPIRED");
+                assertThat(trace.source()).isEqualTo("SIMULATED");
                 assertThat(trace.timestamps()).doesNotContainKeys("signalDetectedAt", "signalEvaluatedAt");
                 assertThat(snapshot.counters().get("single_event_expired")).isEqualTo(1L);
                 assertThat(snapshot.counters().get("missed")).isZero();

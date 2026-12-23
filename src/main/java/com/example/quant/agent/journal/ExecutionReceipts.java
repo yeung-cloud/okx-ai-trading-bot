@@ -11,6 +11,10 @@ import java.util.*;
 public final class ExecutionReceipts {
     private ExecutionReceipts() {}
 
+    private static boolean observed(Trace t) {
+        return ("DEMO".equals(t.venue()) || "LIVE".equals(t.venue())) && t.venue().equals(t.source());
+    }
+
     // Repeated notifications and separate exit legs do not establish multiple entries.
     // Absence of receipt evidence stays unknown, even when the local intent was authorized.
     public static OptionalLong duplicateOrders(List<Trace> traces, List<Event> entries) {
@@ -18,7 +22,7 @@ public final class ExecutionReceipts {
         var sent = new HashSet<List<String>>();
         for (var t : traces) {
             if (t.symbol() != null && t.decisionId() != null && t.timestamps().containsKey("orderSubmittedAt")
-                    && !"SIMULATED".equals(t.source())) sent.add(List.of(t.decisionId(), t.symbol()));
+                    && observed(t)) sent.add(List.of(t.decisionId(), t.symbol()));
         }
         for (var e : entries) {
             if (e.symbol() == null || e.decisionId() == null || !sent.contains(List.of(e.decisionId(), e.symbol()))) continue;
@@ -38,7 +42,7 @@ public final class ExecutionReceipts {
 
     public static Trace attach(Trace t, List<Event> entries) {
         if (entries == null || entries.isEmpty() || !t.timestamps().containsKey("orderSubmittedAt")
-                || "SIMULATED".equals(t.source())) return t;
+                || !observed(t)) return t;
         var events = entries.stream().filter(e -> t.decisionId().equals(e.decisionId())
                 && e.symbol() != null && e.symbol().equals(t.symbol()) && e.facts() != null).toList();
         var withdrawn = new HashSet<String>();

@@ -55,4 +55,3 @@ test('a rejected candidate does not produce an order price or fill', () => {
   assert.equal(reviewed.markers.length,0);
   assert.deepEqual(chartData(proposal,true).lines,[]);
 });
-

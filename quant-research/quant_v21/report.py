@@ -217,4 +217,3 @@ def verify_report(name):
     print("OFFLINE_VERIFIED", path, report["parity"]["risk"]["records"], "fixed",
           report["parity"]["protection"]["records"], "protected",
           report["parity"]["history"]["records"],"historical")
-

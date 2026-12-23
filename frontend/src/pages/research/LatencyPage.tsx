@@ -208,6 +208,14 @@ const counts: Record<string, string> = {
   market_repair_failed: '行情修复失败',
   market_repair_rejected: '行情修复队列拒绝',
   market_persist_rejected: '行情持久化队列拒绝',
+  single_market_screen: '行情预筛未通过',
+  strategy_skipped: '策略未通过',
+  execution_blocked: '执行中断',
+  exchange_rejected: '交易所拒单',
+  signal_drift: '报价偏离超限',
+  single_screen_projection_stale: '预筛摘要写入冲突',
+  single_paper_quote_unknown: '模拟保护报价不可核实',
+  single_paper_quote_overflow: '模拟保护报价溢出',
   single_entry_obsolete: '旧开仓任务失效',
   single_event_expired: '单仓事件过期',
   single_entry_became_protection: '开仓转持仓保护',
@@ -267,6 +275,7 @@ const queueNames: Record<string, string> = {
   market_repair: '行情修复',
 };
 const activityCounts = new Set([
+  'single_market_screen', 'strategy_skipped',
   'direction_hit', 'direction_fetch', 'direction_prepared', 'direction_busy',
   'scan_archive_recovered', 'scan_archive_duplicate', 'scan_candles_hit', 'scan_candles_fetch',
   'close_scan_completed', 'close_scan_duplicate', 'delisting_refreshed',
@@ -275,13 +284,14 @@ const activityCounts = new Set([
   'single_maker_throttled', 'single_protection_coalesced', 'single_entry_coalesced',
   'recovery_event_coalesced', 'recovery_timer_coalesced',
 ]);
-function Diagnostics({data}: {data: LatencyReport}) {
-  const {slippage, counters, queues} = data;
+function Diagnostics({data, counters}: {data: LatencyReport; counters: LatencyReport['counters']}) {
+  const {slippage, queues} = data;
   const keys = [...new Set([...Object.keys(baseCounts), ...Object.keys(counters)])];
   return <>
     <div className="grid min-w-0 gap-4 xl:grid-cols-2">
       <section className={panel}>
         <h2 className={heading}>{t('信号与订单异常')}</h2>
+        <p className={cn(hint,'mt-2')}>{t('行情预筛和策略未通过单独计数。相同方向的多次观察可能属于同一个机会。')}</p>
         <p className={cn(hint,'mt-2')}>{t('延迟错失仅统计风控已通过、授权已落库，最终因信号过期未发出的记录。缺少调度或订单证据时显示横线。')}</p>
         <dl className="mt-3 grid gap-x-6 sm:grid-cols-2">
           {keys.map(key => <div key={key} className="flex min-w-0 items-baseline justify-between gap-2 border-t border-line py-2 text-[13px]">
@@ -317,6 +327,23 @@ function Diagnostics({data}: {data: LatencyReport}) {
   </>;
 }
 
+function ExecutionSources({data}: {data: LatencyReport}) {
+  const [paper, setPaper] = useState(false);
+  const measurements = paper && data.simulation ? data.simulation : data;
+  const drill = measurements !== data;
+  return <>
+    {data.simulation && <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+      <div className="inline-flex flex-wrap rounded-2xl bg-sunken p-1" role="group" aria-label={t('执行样本来源')}>
+        <Button aria-pressed={!drill} variant={drill ? 'quiet' : 'primary'} onClick={() => setPaper(false)}>{t('盘面执行')}</Button>
+        <Button aria-pressed={drill} variant={drill ? 'primary' : 'quiet'} onClick={() => setPaper(true)}>{t('PAPER 演练')}</Button>
+      </div>
+      <p className={cn(hint, 'min-w-0 flex-1 basis-72')}>{t('只切换执行耗时与异常计数。队列和健康状态属于当前盘面，滑点仅取已核实的交易所成交。')}</p>
+    </div>}
+    <StageReport key={drill ? 'paper' : data.source} phases={measurements.phases}/>
+    <Diagnostics data={data} counters={measurements.counters}/>
+  </>;
+}
+
 export default function LatencyPage() {
   const [auto, setAuto] = useState(true);
   const {data, loading, error, refresh} = useLatency('latency');
@@ -336,8 +363,7 @@ export default function LatencyPage() {
       {error}
       {data ? <>
         <HealthSummary data={data}/>
-        <StageReport phases={data.phases}/>
-        <Diagnostics data={data}/>
+        <ExecutionSources key={data.venue} data={data}/>
         <section className={panel}>
           <h2 className={heading}>{t('最近交易与信号')}</h2>
           <TraceList data={data}/>

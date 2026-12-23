@@ -7,6 +7,7 @@ import { Input } from '../../components/ui/field';
 import { Table, TableBody, TableCell, TableHead, TableRow } from '../../components/ui/table';
 import { getLanguage, t, useLanguage } from '../../i18n';
 import { cn } from '../../lib/cn';
+import { skipLabels } from '../../lib/agentDecisionLabels';
 import { asContract, type Execution } from '../../lib/research';
 
 export const panel = 'min-w-0 rounded-[20px] border border-line bg-raised p-4 sm:rounded-[24px] sm:p-5';
@@ -16,6 +17,11 @@ export const link = 'font-medium text-accent-ink underline decoration-accent/30 
 export const control = 'h-10 w-auto max-w-full text-[14px] sm:h-10 sm:text-[14px]';
 
 const names: Record<string,string> = {
+  ...skipLabels,
+  SCREENED:'行情预筛', MARKET_SCREEN:'行情预筛', ENTRY_ACCOUNT_CHANGED:'复核期间账户状态已变化',
+  ENTRY_BOOK_DEPTH_CHANGED:'滑点限制内的最新深度不足', ENTRY_BOOK_UNCONFIRMED:'无法确认最新盘口深度',
+  MARKET_UNTRUSTED:'行情连接或数据已失效',
+  ENTRY_SIGNAL_STALE:'开仓信号已失效', ENTRY_SIGNAL_DRIFT:'报价偏离信号价格', ENTRY_AUTHORIZATION_CHANGED:'开仓授权已变化',
   PREPARED:'下单意图', AUTHORIZED:'风控放行', ACK:'交易所受理', UNKNOWN:'未知', UNKNOWN_ORDER:'待对账',
   EXCHANGE_REJECTED:'交易所拒绝', REJECTED:'已拒绝', PAPER_ENTRY:'本地开仓', PAPER_EXIT:'本地平仓',
   EXIT:'平仓结算', POSITION_OPEN:'确认持仓', FILL:'成交回报', HOLD_REVIEW:'持仓复判', PAPER:'本地模拟',

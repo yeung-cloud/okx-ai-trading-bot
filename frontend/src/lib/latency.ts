@@ -16,6 +16,7 @@ export type LatencyReport = {
   engine: string; market: string; protection: string; research: string;
   marketAt: string | null; marketDelayMs: Metric; clockOffsetMs: Metric; clockUncertaintyMs: Metric;
   blockedMarkets: number; phases: Record<string, Phase>; counters: Record<string, number>;
+  simulation?: {phases: Record<string, Phase>; counters: Record<string, number>} | null;
   queues: {name: string; active: number; size: number; capacity: number}[];
   slippage: {pairs: number; expectedBps: Metric; actualBps: Metric; gapBps: Metric};
   traces: LatencyTrace[];

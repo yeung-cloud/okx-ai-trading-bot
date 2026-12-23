@@ -198,6 +198,9 @@ final class SingleSymbolLiveEntry {
                             + " size=" + size + " mmr=" + tier.mmr() + " entry=" + plan.entry() + " stop=" + plan.stop()
                             + " mark=" + mark.price() + " bufferPct=" + policy.liquidationBufferPct());
                 }
+                var depth = new SingleSymbolBookConfirmation(window,rules,"long".equals(side),useMaker,
+                        reference,size,policy.slipPct(),book);
+                depth.verify(rest);
                 String id = "SS" + UUID.randomUUID().toString().replace("-", "").substring(0, 28);
                 String riskReason = String.format("建议R=%s%%，成本底线=%s%%，生效R=%s%%；%s",
                         plan.suggestedPct().setScale(5, RoundingMode.HALF_UP),
@@ -224,16 +227,18 @@ final class SingleSymbolLiveEntry {
                 }
                 if (!leverageConfirmed) {
                     if (window != null) window.requireCurrent(reference, orderPrice);
+                    depth.verify(rest);
                     long revision = agent.getRevision();
                     try (var ignored = window == null ? null : com.example.quant.okxtrade.EntryObservation
                             .beforeFixedLeverage(symbol, () -> {
-                                window.requireCurrent(reference, orderPrice);
+                                window.requireSubmission(reference, orderPrice);
                                 if (agents.fixedApprovalRevision(agent.getId(),agent.getUserName(),symbol)
                                         .filter(current -> current == revision).isEmpty()) throw new AuthorizationChanged();
                                 // Re-check after DB wait, immediately before writing to the transport.
                                 book.requireFresh();
                                 mark.requireFresh();
-                                window.requireCurrent(reference, orderPrice);
+                                window.requireSubmission(reference, orderPrice);
+                                depth.beforeSend();
                             })) {
                         confirmLeverage(symbol, side, mode, leverage, id);
                         leverageConfirmed = true;
@@ -246,6 +251,7 @@ final class SingleSymbolLiveEntry {
                 book.requireFresh();
                 mark.requireFresh();
                 if (window != null) window.requireCurrent(reference, orderPrice);
+                depth.verify(rest);
                 String pendingJson;
                 try {
                     pendingJson = mapper.writeValueAsString(intent);
@@ -268,6 +274,7 @@ final class SingleSymbolLiveEntry {
                     book.requireFresh();
                     mark.requireFresh();
                     if (window != null) window.requireCurrent(reference, orderPrice);
+                    depth.verify(rest);
                     var context = TradingOperationContext.of(TradingOperationType.OPEN_POSITION,
                             agent.getUserName(), id, "REALTIME_SINGLE_SYMBOL_AGENT_" + agent.getId()).withDirection(side);
                     if (window != null) {
@@ -277,7 +284,8 @@ final class SingleSymbolLiveEntry {
                                     .filter(current -> current == revision).isEmpty()) throw new AuthorizationChanged();
                             book.requireFresh();
                             mark.requireFresh();
-                            window.requireCurrent(reference, orderPrice);
+                            window.requireSubmission(reference, orderPrice);
+                            depth.beforeSend();
                         });
                     }
                     // Restrict only pending approval GETs. POST and subsequent reconciliation are independent.

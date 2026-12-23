@@ -21,6 +21,52 @@ class TradingAgentRevisionTest {
     @Autowired TradingAgentRepository agents;
     @Autowired PlatformTransactionManager transactions;
 
+    @Test void screeningCanOnlyUpdateTheDisplayOfTheSameIdleRevision() {
+        var row = new TradingAgentEntity();
+        row.setUserName("market-preview");
+        row.setName("market-preview");
+        row.setActiveSymbol("ETH-USDT-SWAP");
+        var last = Instant.parse("2026-06-24T00:00:00Z");
+        row.setCreatedAt(last);
+        row.setUpdatedAt(last);
+        row.setLastRunAt(last);
+        row.setNextTradeAt(last.plusSeconds(60));
+        row.setRunMode(TradingAgentRunMode.AUTO);
+        row.setMode(TradingAgentMode.SINGLE_SYMBOL);
+        row.setStatus(TradingAgentStatus.RUNNING);
+        var id = agents.saveAndFlush(row).getId();
+        var before = agents.findById(id).orElseThrow();
+        long revision = before.getRevision();
+        try {
+            String owner = row.getUserName();
+            String symbol = row.getActiveSymbol();
+            assertThat(agents.displayMarketScreen(id, "other", symbol, revision, "SKIP_NO_SETUP", "wrong")).isZero();
+            assertThat(agents.displayMarketScreen(id, owner, "BTC-USDT-SWAP", revision, "SKIP_NO_SETUP", "wrong")).isZero();
+            assertThat(agents.displayMarketScreen(id, owner, symbol, revision, "SKIP_OVEREXTENDED", "preview")).isOne();
+            var screen = agents.findById(id).orElseThrow();
+            assertThat(screen.getLastDecision()).isEqualTo("SKIP_OVEREXTENDED");
+            assertThat(screen.getLastSummary()).isEqualTo("preview");
+            assertThat(screen.getRevision()).isEqualTo(revision);
+            assertThat(screen.getLastRunAt()).isEqualTo(last);
+            assertThat(screen.getUpdatedAt()).isEqualTo(last);
+            assertThat(screen.getNextTradeAt()).isEqualTo(last.plusSeconds(60));
+            assertThat(agents.fixedApprovalRevision(id, owner, symbol)).contains(revision);
+            screen.setPendingEntryJson("{\"id\":\"recorded\"}");
+            var pending = agents.saveAndFlush(screen);
+            assertThat(pending.getRevision()).isGreaterThan(revision);
+            assertThat(agents.displayMarketScreen(id, owner, symbol, pending.getRevision(), "SKIP_NO_SETUP", "held")).isZero();
+            pending.setPendingEntryJson(null);
+            var flat = agents.saveAndFlush(pending);
+            assertThat(agents.displayMarketScreen(id, owner, symbol, revision, "SKIP_NO_SETUP", "stale")).isZero();
+            flat.setStatus(TradingAgentStatus.PAUSED);
+            var paused = agents.saveAndFlush(flat);
+            assertThat(agents.displayMarketScreen(id, owner, symbol, paused.getRevision(), "SKIP_NO_SETUP", "paused")).isZero();
+            assertThat(agents.findById(id).orElseThrow().getLastSummary()).isEqualTo("preview");
+        } finally {
+            agents.deleteById(id);
+        }
+    }
+
     @Test void queuedDispatchChecksCommittedOwnerModeStatusAndRevisionAgain() {
         var row = new TradingAgentEntity();
         row.setName("guard-probe");

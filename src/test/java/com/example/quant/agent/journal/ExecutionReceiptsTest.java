@@ -31,6 +31,16 @@ class ExecutionReceiptsTest {
     private final Event part = event("FILL",150,"1","100.04","p");
     private final Event remainder = event("FILL",270,"2","100.01","q");
 
+    @Test void unverifiableOrSimulatedSourcesCannotBorrowExchangeReceipts() {
+        var observed = trace(50L);
+        for (var source : java.util.Arrays.asList(null, "DISABLED","UNKNOWN","LIVE","SIMULATED")) {
+            var other = new Trace(observed.signalId(), observed.decisionId(), 1L, observed.symbol(), "DEMO",
+                    "TRADE", "ACK", null, source, observed.stages(), observed.timestamps(), 1.5,null,50L,3L);
+            var receipts = List.of(approval,part,remainder);
+            assertThat(ExecutionReceipts.attach(other,receipts)).isSameAs(other);
+            assertThat(ExecutionReceipts.duplicateOrders(List.of(other),receipts)).isEmpty();
+        }
+    }
     @Test void aWithdrawnPreSendApprovalIsNotAnotherFillAndConflictingOrderIdsInvalidateSlippage() {
         var mapper = new ObjectMapper();
         var rejected = event("REJECTED",1,"3","100","r");

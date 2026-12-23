@@ -5,6 +5,7 @@ import com.example.quant.latency.ExecutionPulse;
 import com.example.quant.latency.ExecutionPulse.Trigger;
 import com.example.quant.latency.ExecutionSpan;
 import com.example.quant.realtime.event.MarketEvent;
+import com.example.quant.realtime.state.InMemoryMarketStateStore.PriceObservation;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -29,6 +30,8 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
     private static final int CAPACITY = 512;
     private static final int ENTRY_WORKERS = 4;
     private static final int PROTECTION_WORKERS = 2;
+    private static final int MAX_PAPER_QUOTES = 2048;
+    private static final int OVERFLOW_EXTREMES = 128;
 
     record Route(Long id, String owner, String symbol, TradingAgentRunMode mode, long revision,
                  int version, int ttl, boolean protection, Long binding) {
@@ -47,7 +50,38 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
     enum MakerCheck { DUE, WAIT, OBSERVE }
     private record MakerWindow(String id, long due) {}
 
+    record PaperQuote(Instant receivedAt, PriceObservation observation) {}
+
+    // Preserve the exact sequence through normal bursts. When full, reserve a bounded
+    // tail for the first receipt and successively wider extremes: for fixed TP/SL a price
+    // inside an already tested interval cannot be the first touch. Signal any overload.
+    private static final class PaperTape {
+        final ArrayDeque<PaperQuote> receipts = new ArrayDeque<>();
+        private BigDecimal low;
+        private BigDecimal high;
+
+        void add(PaperQuote quote) {
+            if (receipts.size() >= MAX_PAPER_QUOTES) {
+                var value = quote.observation().price();
+                boolean rising = high == null || value.compareTo(high) > 0;
+                if (low == null || value.compareTo(low) < 0) low = value;
+                else if (!rising) return;
+                if (rising) high = value;
+                if (receipts.size() >= MAX_PAPER_QUOTES + OVERFLOW_EXTREMES) {
+                    // Even a sustained rise cannot use up the space for an opposing stop.
+                    // Keep both tail extremes in receipt order when individual steps no longer fit.
+                    var last = receipts.removeLast();
+                    var previous = receipts.removeLast();
+                    int direction = last.observation().price().compareTo(previous.observation().price());
+                    receipts.addLast((rising ? direction < 0 : direction > 0) ? last : previous);
+                }
+            }
+            receipts.addLast(quote);
+        }
+    }
+
     private static final class Handoff {
+        PaperTape paperQuotes;
         Function<TradingAgentEntity, AgentRunEntity> confirm;
         String scan;
         Runnable restore;
@@ -71,6 +105,10 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
             if (protection || handoff.confirm != null) throw new IllegalStateException("INVALID_ENTRY_HANDOFF");
             handoff.scan = scan;
             handoff.confirm = confirm;
+        }
+
+        Iterable<PaperQuote> paperQuotes() {
+            return handoff.paperQuotes == null ? List.of() : handoff.paperQuotes.receipts;
         }
 
         boolean confirming() { return handoff.restore != null; }
@@ -127,6 +165,7 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
     private final ExecutionPulse pulse;
     private final JpaOkxCredentialRepository bindings;
     private final Consumer<Work> process;
+    private final Function<MarketEvent, PaperQuote> observePaper;
     private final AutoCloseable subscription;
     private volatile Directory directory = new Directory(Map.of(), Map.of());
     private final Queue entries = new Queue("single_entry");
@@ -144,6 +183,12 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
     boolean accepting() { return !closed; }
 
     SingleSymbolEventDispatch(ExecutionPulse pulse, JpaOkxCredentialRepository bindings, Consumer<Work> process) {
+        this(pulse, bindings, process, event -> null);
+    }
+
+    SingleSymbolEventDispatch(ExecutionPulse pulse, JpaOkxCredentialRepository bindings, Consumer<Work> process,
+                              Function<MarketEvent, PaperQuote> observePaper) {
+        this.observePaper = observePaper;
         this.pulse = pulse;
         this.bindings = bindings;
         this.process = process;
@@ -186,7 +231,7 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
             if (held(a)) {
                 Route route = Route.of(a, null);
                 register(route, symbols, owners);
-                submit(new Work(route, timer, true, 0));
+                submit(new Work(route, timer, true, pulse.marketVersion(route.symbol())));
             } else if (!a.isExitOnly() && a.getRunMode() != TradingAgentRunMode.MANUAL_CONFIRM) {
                 Route route = Route.of(a, null);
                 ordinary.add(new Work(route, timer, false, pulse.marketVersion(route.symbol())));
@@ -249,10 +294,23 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
         if (targets == null) return;
         // A trust gap followed by a new snapshot cannot revive pre-gap signals.
         long version = account ? 0 : pulse.marketVersion(symbol);
+        PaperQuote quote = null;
+        boolean observed = false;
         for (Route route : targets) {
             if (!symbol.isEmpty() && !route.symbol().equals(symbol)) continue;
             Route target = account || route.protection() ? route : forNewEvent(route, trigger);
-            submit(new Work(target, trigger, account || target.protection(), version));
+            // Check the as-of observation once per event, outside the scheduler monitor. The
+            // protective worker may wake after the short price history has rolled past this tick.
+            if (!observed && !account && route.mode() == TradingAgentRunMode.PAPER
+                    && (trigger.event() instanceof MarketEvent.TickEvent || trigger.event() instanceof MarketEvent.TradeEvent)
+                    && pulse.trusted(symbol) && (route.protection() || recentlyHeld(route.id()))) {
+                try { quote = observePaper.apply(trigger.event()); }
+                catch (RuntimeException unavailable) { pulse.count("single_paper_quote_unknown"); }
+                observed = true;
+            }
+            long epoch = account && target.mode() == TradingAgentRunMode.PAPER
+                    ? pulse.marketVersion(target.symbol()) : version;
+            submit(new Work(target, trigger, account || target.protection(), epoch), quote);
         }
     }
 
@@ -352,12 +410,36 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
         pulse.queue("single_timer", 0, timers.size(), CAPACITY);
     }
 
-    private synchronized void submit(Work work) {
+    // A timer (or account wake-up) may still be reading the position when two opposite
+    // boundaries cross. Detach the receipts under the monitor, evaluate outside it.
+    synchronized Iterable<PaperQuote> pendingPaperQuotes(Work current) {
+        if (!current.protection() || current.route().mode() != TradingAgentRunMode.PAPER) return List.of();
+        var pending = protections.waiting.get(current.route().owner());
+        if (pending != null) {
+            for (Work next : pending) {
+                if (next.handoff.paperQuotes != null && next.marketVersion() == current.marketVersion()
+                        && next.route().equals(current.route())) {
+                    var receipts = next.handoff.paperQuotes.receipts;
+                    next.handoff.paperQuotes = null;
+                    return receipts;
+                }
+            }
+        }
+        return List.of();
+    }
+
+    private synchronized boolean recentlyHeld(Long id) { return newlyHeld.containsKey(id); }
+
+    private void submit(Work work) { submit(work, null); }
+
+    private synchronized void submit(Work work, PaperQuote quote) {
         if (closed) return;
         if (!work.protection() && newlyHeld.containsKey(work.route().id())) {
             work = work.forProtection();
         }
         var q = work.protection() ? protections : entries;
+        if (quote != null && work.protection() && work.route().mode() == TradingAgentRunMode.PAPER)
+            q.remember(work, quote);
         q.offer(work);
         notifyAll();
     }
@@ -404,6 +486,8 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
                 handoff.restore.run();
                 handoff.retryAt = 0;
             }
+            // A queued PAPER event may expire before reaching the engine's normal mode check.
+            if (route.mode() == TradingAgentRunMode.PAPER) ExecutionSpan.paper();
             long wait = System.nanoTime() - (resumed ? handoff.queuedAt : work.enqueuedAt());
             pulse.measure(resumed ? "single_confirmation_wait" : queue.name + "_wait", wait);
             ExecutionSpan.stage("queue_wait", wait);
@@ -593,6 +677,27 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
             report();
         }
 
+        // A burst has many observations but only one current position. Attach its receipt
+        // sequence to the first pending market task for this route. No global tape or I/O.
+        // Once polled, the worker owns this bounded sequence and later events start a new one.
+        private void remember(Work incoming, PaperQuote quote) {
+            Work carrier = incoming;
+            var pending = waiting.get(incoming.route().owner());
+            if (pending != null) {
+                for (Work prior : pending) {
+                    if (prior.trigger().event() != null && prior.marketVersion() == incoming.marketVersion()
+                            && prior.route().equals(incoming.route())) {
+                        carrier = prior;
+                        break;
+                    }
+                }
+            }
+            var handoff = carrier.handoff;
+            if (handoff.paperQuotes == null) handoff.paperQuotes = new PaperTape();
+            if (handoff.paperQuotes.receipts.size() >= MAX_PAPER_QUOTES) pulse.count("single_paper_quote_overflow");
+            handoff.paperQuotes.add(quote);
+        }
+
         private void offer(Work work) {
             String owner = work.route().owner();
             var pending = waiting.get(owner);
@@ -601,7 +706,8 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
             boolean wake = work.protection() && work.trigger().event() == null;
             if (work.protection() && pending != null && equivalentHoldingQuote(pending.peekLast(), work)) {
                 // Retain every actual price/depth transition. One read suffices for identical consecutive quotes.
-                pending.removeLast();
+                var prior = pending.removeLast();
+                work.handoff.paperQuotes = prior.handoff.paperQuotes;
                 pending.addLast(work);
                 pulse.count(name + "_duplicate_quote");
                 return;
@@ -649,20 +755,36 @@ final class SingleSymbolEventDispatch implements AutoCloseable {
                 && java.util.Objects.equals(a.price(), b.price());
     }
 
-    // Overflow may replace an interior observation, never the first, price extremes or a private wake-up.
+    private static final class Range {
+        private Work low;
+        private Work high;
+
+        void observe(Work work, BigDecimal value) {
+            if (low == null || value.compareTo(price(low.trigger().event())) < 0) low = work;
+            if (high == null || value.compareTo(price(high.trigger().event())) > 0) high = work;
+        }
+
+        boolean contains(Work work) { return work == low || work == high; }
+    }
+
+    // A mark, a traded price and a candle close do not trigger the same checks. Keep their
+    // extremes separately, plus the first observation, closed bars and private wake-ups.
     private static Work redundant(ArrayDeque<Work> pending, Work incoming) {
-        Work first = null, low = null, high = null;
-        BigDecimal min = null, max = null;
+        Work first = null;
+        Range trades = new Range(), marks = new Range(), candles = new Range();
         for (Work w : pending) {
-            if (!w.route().id().equals(incoming.route().id()) || w.trigger().event() == null) continue;
+            var event = w.trigger().event();
+            if (event == null || !w.route().id().equals(incoming.route().id())) continue;
             if (first == null) first = w;
-            BigDecimal value = price(w.trigger().event());
+            var value = price(event);
             if (value == null) continue;
-            if (min == null || min.compareTo(value) > 0) { min = value; low = w; }
-            if (max == null || max.compareTo(value) < 0) { max = value; high = w; }
+            if (event instanceof MarketEvent.MarkEvent) marks.observe(w, value);
+            else if (event instanceof MarketEvent.CandleEvent) candles.observe(w, value);
+            else trades.observe(w, value);
         }
         for (Work w : pending) {
-            if (w != first && w != low && w != high && w.trigger().event() != null
+            if (w != first && !trades.contains(w) && !marks.contains(w) && !candles.contains(w)
+                    && w.handoff.paperQuotes == null && w.trigger().event() != null
                     && w.route().id().equals(incoming.route().id())
                     && !(w.trigger().event() instanceof MarketEvent.CandleEvent c && c.confirmed())) return w;
         }

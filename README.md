@@ -290,12 +290,17 @@ The sections below summarize core execution guarantees and preserve exact formul
 | `#/performance` and `#/replay` | Compare expected and observed costs. Separate simulated fills from observations. Link a decision ID to the timeline and inspect data available at decision time. |
 | `#/latency` | [Telemetry](src/main/java/com/example/quant/latency) covers connections, queues, protection, research, timeouts and rejections for this venue. Each phase retains up to 1,024 recent samples. Percentiles are not additive. Acknowledgment RTT includes network time. Uncalibrated fills use a separate clock. Unknowns stay blank and only evidenced misses count. |
 
-Fixed-symbol Agents retain the two-second fallback timer. When enabled, WebSocket events can wake the strategy earlier. Close confirmation, warm-up, cooldown, original signal deadlines, price tolerance and rate limits still apply. Revalidate after gaps or untrusted state. Scans run separately with dedicated protection and receipt handling. Final quote, account and order checks can require exchange reads. If submission is uncertain, reconcile by the original client order ID before any further action.
+The [base configuration](src/main/resources/application.yml) defaults both fixed-symbol evaluation (`QUANT_SINGLE_SYMBOL_ENABLED`) and realtime subscriptions (`QUANT_REALTIME_WS_ENABLED`) to off. Check the effective settings on each service. An enabled fixed-symbol Agent retains its two-second fallback. Subscribed events can wake it earlier. Neither flag grants permission to trade. Scans run separately with dedicated protection and receipt handling.
 
+- The [fixed-symbol dispatcher](src/main/java/com/example/quant/agent/platform/SingleSymbolEventDispatch.java) has separate entry and protection queues. Each holds up to 512 tasks, with at most 32 per account per queue. Close confirmation, warm-up, cooldown, signal deadlines, price tolerance and rate limits still apply. Revalidate after gaps or untrusted state.
+- The additional [market screen](src/main/java/com/example/quant/agent/platform/SingleSymbolProgramDecision.java) runs only when the previous cooldown has elapsed. An overextended price or another recognized absence of a setup records a `MARKET_SCREEN` step and leaves the next scheduled evaluation intact. The Agent run and journal retain the reason. Direction auditing still runs when enabled. Regular strategy skips still carry the original 60-second cooldown. Audit failures and risk restrictions remain binding.
+- [Entry checks](src/main/java/com/example/quant/agent/platform/SingleSymbolEntryRisk.java) watch the same account revision from initial wallet sizing through submission. A private update or disconnect that invalidates the revision cancels that approval. A read-only check waits for a new observation. Gateway order errors keep the original ten-second cooldown. Final quote, account and order checks can require exchange reads. If submission is uncertain, reconcile by the original client order ID before any further action.
+- Before a new fixed-symbol order leaves the gateway, [check the latest visible book](src/main/java/com/example/quant/agent/platform/SingleSymbolBookConfirmation.java). Both scheduled and event checks apply the original price limit to newer ticks and trades. The executable side for a market order or the rounded passive quote for a post-only order must still be within that limit. A new five-level book can invalidate the original size. If changed levels leave coverage uncertain, allow at most one additional 50-level REST read per attempt before transport. Never perform another network read in the final send callback. If depth is insufficient or cannot be confirmed, discard the old attempt without repricing, resizing or extending its lifetime.
 - When the existing direction engine is enabled, a [background worker](src/main/java/com/example/quant/agent/platform/DirectionPreparation.java) rotates public data for fixed symbols and BTC by account, venue and binding revision. It attempts up to four reads per pass when rate limits allow. Only complete, contiguous, closed bars available at decision time and within their original lifetime can be used. A miss follows the original read path. Protection never waits for this worker. The dashboard separates prepared series, first use, direct reads and failed validation.
-- With `QUANT_REALTIME_WS_ENABLED=true`, the [scan prefilter](src/main/java/com/example/quant/crypto/filter/OrderBookPrefilter.java) can use two additional public `books` streams, each serving up to 20 ranked candidates. This limit only controls prefetch. The subscription plan expires after 10 minutes without a refresh. Missing the initial snapshot for 10 seconds, silence for 75 seconds or a sequence gap invalidates that stream. Both the exchange and receive timestamps must be within 250 ms. If local depth cannot prove coverage, use the existing REST check. These [books](src/main/java/com/example/quant/realtime/ws/ScanOrderBook.java) never trigger orders or replace final verification.
-- In local `PAPER` mode, a fresh tick or trade can cross a frozen exit boundary and reverse while protection is queued. The simulator checks the quote visible on arrival for that position and settles a qualifying touch at the observed price. Cooldown starts at processing time. This does not establish an exchange fill.
-- The timeline separates scan start, signal detection, evaluation start and order intent creation. A manual intent can predate the current evaluation. Protection without an observed signal contributes no signal-to-submit sample. Check source and clock status before interpreting acknowledgments and fills.
+- With `QUANT_REALTIME_WS_ENABLED=true`, the [scan prefilter](src/main/java/com/example/quant/crypto/filter/OrderBookPrefilter.java) can use two additional public `books` streams, each serving up to 20 ranked candidates. This limit only controls prefetch. The subscription plan expires after 10 minutes without a refresh. Missing the initial snapshot for 10 seconds, silence for 75 seconds or a sequence gap invalidates that stream. Both the exchange and receive timestamps must be within 250 ms. If local depth cannot prove coverage, use the existing REST check. While four REST reads are busy, pending candidates can still use fresh local books. A reader waiting for quota checks for local updates again before requesting a permit. Results retain the original candidate order. These [books](src/main/java/com/example/quant/realtime/ws/ScanOrderBook.java) never trigger orders or replace final verification.
+- Local `PAPER` exits use the first verifiable tick or trade that touched a frozen boundary for the current position and was still fresh at processing time. Marks and candle extremes cannot establish a fill. Each pending batch retains the first 2,048 observations and reserves 128 slots for subsequent extremes. Overflows are counted. Sustained overload can lose parts of the path. Cooldown starts at processing time. Paper settlement does not establish an exchange fill.
+- Local `PAPER` measurements are labeled `SIMULATED`. If the account also has exchange observations, use the source selector to see the two distributions separately. DEMO and LIVE each have their own backend. A local run cannot acknowledge a venue order, supply its fill or change its slippage.
+- The [latency dashboard](frontend/src/pages/research/LatencyPage.tsx) separates market screens, strategy skips, price drift, blocked execution, risk rejections and exchange rejections. A delay loss requires a passed risk check, a committed authorization and expiry before submission. The timeline separates scan start, signal detection, evaluation start and order intent creation. A manual intent can predate the current evaluation. Protection without an observed signal contributes no signal-to-submit sample. Check source and clock status before interpreting acknowledgments and fills.
 - `quant.research.scout-enabled`, `quant.research.enabled` and `quant.research.shadow-enabled` default to true. Shadow flow also requires an exchange environment and realtime WebSocket support. BTC and ETH take priority. Other slots rotate each minute, with at most 24 contracts in total. Five-second windows update OFI, normalized and multi-level OFI, CVD and Z-scores. Candles cannot reconstruct missing tick-level depth.
 - `quant.research.evidence-file` can reference an authorized, read-only JSON file for this venue. See the `mappings`, `chain` and `news` records in [ResearchInputs](src/main/java/com/example/quant/research/ResearchInputs.java). The limit is 512 KiB. Both `quant.research.blockscout-enabled` and `quant.research.ai-enabled` default to false. AI requires a matching `owner`, `venue`, `profileId` and `model` in `quant.research.ai-grants` and an active, authorized profile. Missing research is reported. Existing delisting checks still apply.
 - Charts use Lightweight Charts and ECharts. Offline import accepts local Binance UM archives, CCXT public exports and OpenBB macro series. Preserve source and receipt time. Other venues cannot stand in for OKX execution data. Run `PYTHONPATH=quant-research python3 -B -m quant_lab ingest --help` for input constraints.
@@ -304,7 +309,13 @@ Fixed-symbol Agents retain the two-second fallback timer. When enabled, WebSocke
 
 ## Isolated replay and verification
 
-Use a disposable working copy without trading credentials. Run from the repository root with cached Maven artifacts, Python research dependencies, frontend dependencies, Node 22 and Playwright Chromium available. Set `CHROME_PATH` to use an installed Chrome. The backend tests use in-memory H2 in a temporary directory. Browser tests intercept requests against local build assets. No application server is needed.
+Use a disposable working copy without trading credentials. Run from the repository root with cached Maven artifacts, Python research dependencies, frontend dependencies, Node 22 with `--experimental-strip-types` support (tested on 22.23.1) and Playwright Chromium available. Set `CHROME_PATH` to use an installed Chrome. The backend tests use in-memory H2 in a temporary directory. Browser tests intercept requests against local build assets. No application server is needed.
+
+During fixed-symbol entry, account capacity, available funds and the final risk check retain independent observations. After checking all pending algorithmic orders, positions and ordinary orders, the bound account path reads the book, risk tiers and mark price concurrently. It selects a tier using the rounded quantity and rechecks the signal before submission. Entry reads use the remaining signal lifetime. A timeout cannot cancel post-submission reconciliation. The parallel group appears once on the timeline.
+
+Set `export OKX_PUBLIC_QUOTE_PROFILE=1` before the isolated build below to run [PublicQuoteProfile](src/test/java/com/example/quant/agent/platform/PublicQuoteProfile.java). This optional command contacts the public OKX API using BTC and ETH without credentials. The default tests never invoke it. Ignore warm-up round `-1`. Each `PUBLIC_ONLY` row reports round, instrument, request grouping, total nanoseconds, book, mark and tier nanoseconds, then the mark timestamp minus the book timestamp in milliseconds. It does not measure a trade.
+
+Optionally set `export OKX_PUBLIC_FEED_PROFILE=--public-only` before the build to [observe public streams](scripts/research/PublicFeedProfile.java) for BTC and ETH over about 185 seconds. The log separates raw timestamp differences, clock probes and local timings. Use `--public-scan` for a 125-second sample of 40 high-turnover instruments followed by an [offline prefilter comparison](scripts/research/PrefilterArrivalProfile.java). Each sweep becomes visible after its last check. Replay uses fixed synthetic quotes and a simulated 180 ms wait per REST fallback. The selection is a load sample. Both network options are off by default and use anonymous public data only.
 
 For two additional local profiles, set `export OKX_LOCAL_PROFILES=1` first. The first runs two JVMs competing for one-time authorizations on disposable H2 bound to loopback. The second compares screening results and timings for 40 synthetic books. Both run offline. Production MySQL locks and exchange latency require separate evidence.
 
@@ -312,6 +323,7 @@ For two additional local profiles, set `export OKX_LOCAL_PROFILES=1` first. The 
 PYTHONPATH=quant-research python3 -B -m unittest discover -s quant-research -v
 (
   set -eu -o pipefail
+  repo="$PWD"
   work=$(mktemp -d)
   tar --exclude='.env*' --exclude='*.pem' --exclude='*.key' -cf - pom.xml src | tar -xf - -C "$work"
   cd "$work"
@@ -320,7 +332,7 @@ PYTHONPATH=quant-research python3 -B -m unittest discover -s quant-research -v
     SPRING_DATASOURCE_URL="$db" MYSQL_URL="$db" SPRING_DATASOURCE_DRIVER_CLASS_NAME=org.h2.Driver \
     JAVA_TOOL_OPTIONS='-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1 -Dhttp.nonProxyHosts=localhost|127.*|[::1]' \
     mvn -B -ntp -o package
-  if [[ "${OKX_LOCAL_PROFILES:-0}" == 1 ]]; then
+  if [[ "${OKX_LOCAL_PROFILES:-0}" == 1 || "${OKX_PUBLIC_QUOTE_PROFILE:-0}" == 1 || -n "${OKX_PUBLIC_FEED_PROFILE:-}" ]]; then
     classpath=$(python3 -B - <<'PY'
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -329,9 +341,23 @@ print(xml.find(".//property[@name='java.class.path']").get("value"))
 PY
 )
     local_java=(env -i HOME="$work" PATH="$PATH" LANG=C.UTF-8 java -Xmx512m
-      -Djava.io.tmpdir="$work" -Duser.home="$work" -cp "$classpath")
-    "${local_java[@]}" -Dh2.bindAddress=127.0.0.1 com.example.quant.agent.journal.JournalProcessProfile
-    "${local_java[@]}" -Djdk.attach.allowAttachSelf=true com.example.quant.realtime.ws.ScanDepthIntegrationTest
+      -Djava.io.tmpdir="$work" -Duser.home="$work" -cp "$work:$classpath")
+    if [[ "${OKX_LOCAL_PROFILES:-0}" == 1 ]]; then
+      "${local_java[@]}" -Dh2.bindAddress=127.0.0.1 com.example.quant.agent.journal.JournalProcessProfile
+      "${local_java[@]}" -Djdk.attach.allowAttachSelf=true com.example.quant.realtime.ws.ScanDepthIntegrationTest
+    fi
+    if [[ "${OKX_PUBLIC_QUOTE_PROFILE:-0}" == 1 ]]; then
+      "${local_java[@]}" com.example.quant.agent.platform.PublicQuoteProfile --public-only
+    fi
+    if [[ -n "${OKX_PUBLIC_FEED_PROFILE:-}" ]]; then
+      env -i HOME="$work" PATH="$PATH" LANG=C.UTF-8 javac -proc:none -cp "$classpath" -d "$work" \
+        "$repo"/scripts/research/{PublicFeedProfile,PrefilterArrivalProfile}.java
+      echo "$work/feed.log"
+      "${local_java[@]}" com.example.quant.realtime.ws.PublicFeedProfile "$OKX_PUBLIC_FEED_PROFILE" > feed.log
+      if [[ "$OKX_PUBLIC_FEED_PROFILE" == --public-scan ]]; then
+        "${local_java[@]}" com.example.quant.agent.market.PrefilterArrivalProfile feed.log
+      fi
+    fi
   fi
 )
 (cd frontend && npm test && npm run build && npm run test:browser)
@@ -359,6 +385,20 @@ python3 -B -m quant_v21 compare before after paired-report
 python3 -B -m quant_v21 verify paired-report
 ```
 
+**Can an order reach the gateway in time?** The [window experiment](scripts/research/measure_entry_windows.py) runs the [same fixed-symbol scenario](scripts/research/TimedEntryWindow.java) against frozen V1 and the current sources in separate JVMs. It needs the V1 Java manifest and archive, the test fixtures in this repository and cached offline build dependencies. Choose a new output directory name for each run. Verification checks the sources, test harness, raw samples and report.
+
+```bash
+export PYTHONPATH=quant-research
+python3 -B -m unittest discover -s scripts/research -p test_measure_entry_windows.py -v
+python3 -B scripts/research/measure_entry_windows.py run timed-windows
+python3 -B scripts/research/measure_entry_windows.py verify timed-windows
+```
+
+The simulated ETH swap opportunity lasts 100, 250, 500, 1,000, 2,000 or 5,000 ms. Each duration is tested with five timer offsets and 10, 25, 50 or 100 ms of waiting per call. Each trial verifies the strategy decision and allows one attempt. The book moves outside the original price limit at the end of the window without starting a second attempt. See `.data/quant-lab/timed-windows/` for the records.
+
+- Compare `evaluatedInTime` with `IN_TIME`. Starting an evaluation, obtaining risk approval and submitting within the window are separate outcomes. A submission after the withdrawal is classified as `AFTER_WITHDRAWAL`. A single such submission by the current engine fails verification.
+- In this local run, on-time simulated submissions rose from 38 to 70 in 120 trials per engine. Even at 10 ms per call, no submission met the 100 ms window. The 18 waits on the normal fixed-symbol path overlapped in 11 rounds. At 50 ms per round the waits alone exceed 500 ms. Live network timing, venue acceptance, queue position and fills were outside this experiment.
+
 The [shadow comparison](quant-research/quant_v2/compare.py) compiles the frozen and current portfolio calculations separately. Both must reproduce every prediction and the full report byte for byte. Only this offline check reads the [frozen source](quant-research/quant_v2/reference/ShadowPortfolio.java.txt). The current engine counts non-overlapping 30-minute BTC/ETH pairs. When no pairs are observed, correlation is unknown. See `isolatedResearchRun` and `javaSourceComparison.currentResearchRun` in `compare.json` for the two source inventories.
 
 To replay [OKX public archives](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-historical-market-data), place the 15 daily BTC/ETH swap files listed in [the input manifest](quant-research/quant_v21/archive_depth.py) in `.data/quant-lab/20261222-public-depth/`. Use the original compressed files. The extractor verifies their hashes and normalizes the different day boundaries for 400-level books (UTC) and trades (UTC+8). The following commands also require the frozen Java baseline and January 2026 minute-candle archives above.
@@ -371,6 +411,26 @@ python3 -B -m quant_v21.depth verify depth-input depth-replay
 ```
 
 The [depth replay](quant-research/quant_v21/depth.py) rebuilds 11 historical intervals in file order. It checks rolling features, compares fixed decision points and groups consecutive same-side approvals in five-second bursts. The two-second grid is an ideal timer. Each observation starts with fresh simulated account state. Multiple eligible frames do not imply multiple orders. The archive lacks a live receipt clock and sequence numbers. Last trades stand in for marks. Queue position, acceptance, fills and realized slippage remain unverified.
+
+The optional [sampling study](quant-research/quant_v21/survey.py) covers all eleven 15-minute intervals. It takes the first real book in each nonempty 100 ms bin and adds ideal two-second timer points. Every evaluation resets the simulated clock and account and uses only books, trades and closed candles visible by that point. Missing initial books, missing prints and stale prints are counted separately. Consecutive approvals describe sampled observations. They cannot establish what happened between samples, sub-100 ms misses or actual fills.
+
+```bash
+export PYTHONPATH=quant-research
+python3 -B -m quant_v21.survey prepare depth-input depth-calendar
+python3 -B -m quant_v21.survey verify-input depth-input depth-calendar
+python3 -B -m quant_v21.survey run depth-calendar depth-survey
+python3 -B -m quant_v21.survey verify depth-calendar depth-survey
+python3 -B -m quant_v21.focus run depth-input depth-calendar depth-survey depth-focus
+python3 -B -m quant_v21.focus verify depth-input depth-calendar depth-survey depth-focus
+```
+
+The [full-frame check](quant-research/quant_v21/focus.py) revisits both surrounding timer ticks and all intervening archived book updates for every event-only period. The `depth-focus/report.json` file contains three separate views.
+
+1. `localMs` starts flat at each point to compare direction, risk, sizing, exits and local processing time on the same inputs.
+2. `continuous` carries one Agent through the period on a deterministic clock. The prior cooldown ends at the left timer, halfway to the first qualifying event, at that event or at the right timer. The check detects an early observation that blocks an existing timer opportunity.
+3. `paced` feeds data at the archived intervals. A monotonic clock measures receipt, simulated submission and initial protection. Both versions complete five protection checks before comparing staged exits.
+
+The last two trials stop evaluating new entries after the first simulated order or the right timer. The four starting states are separate scenarios. The periods were selected retrospectively. The trials exclude trade-only triggers, real network waits and maker queue execution. They cannot establish a market-wide capture rate.
 
 The [comparison utility](quant-research/quant_v21) stores samples, summaries and checksums under `.data/quant-lab/`. Both runs use the same harness. The soak workload lasts 1,805 seconds. Fixed-time parity is separate from additional short-lived opportunities. In `paired-report/report.json`, V1 denotes the frozen engine and V2 the current engine. Historical minute candles with simulated depth cannot verify tick-level order flow, exchange latency, actual fills or cross-instance MySQL locks. Simulation results confer no permission to trade.
 

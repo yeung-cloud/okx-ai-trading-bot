@@ -38,7 +38,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 /** Real Flyway, JPA, transaction manager, journal, report reader and MVC on isolated in-memory H2. */
-@DataJpaTest
+// Commit/restart fixtures use fixed agent IDs. Keep them out of the rollback-only JPA slices.
+@DataJpaTest(properties = "spring.datasource.url=jdbc:h2:mem:journal_research;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1")
 @ActiveProfiles("test")
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)

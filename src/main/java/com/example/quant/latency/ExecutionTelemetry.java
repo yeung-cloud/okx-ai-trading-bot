@@ -20,10 +20,11 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
                         long timeouts, int[] distribution) {}
     public record QueueDepth(String name,int active,int size,int capacity) {}
     public record Slippage(int pairs,Double expectedBps,Double actualBps,Double gapBps) {}
+    public record Simulation(Map<String,Phase> phases,Map<String,Long> counters) {}
     public record Dashboard(String venue,Instant asOf,String source,int windowSize,String engine,String market,
                             String protection,String research,Instant marketAt,Double marketDelayMs,Long clockOffsetMs,
                             Long clockUncertaintyMs,int blockedMarkets,Map<String,Phase> phases,Map<String,Long> counters,
-                            List<QueueDepth> queues,Slippage slippage,List<Trace> traces) {}
+                            List<QueueDepth> queues,Slippage slippage,List<Trace> traces,Simulation simulation) {}
 
     private static final int SAMPLES = 1024;
     private static final int[] CEILINGS = {1,5,10,20,50,100,250,500,1000};
@@ -59,7 +60,7 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
     private static final class Samples {
         final Map<String,Window> phases = new ConcurrentHashMap<>();
         final Map<String,LongAdder> counts = new ConcurrentHashMap<>();
-        final Deque<Trace> recent = new ArrayDeque<>();
+        volatile boolean measured;
         void mark(String phase,long nanos) {
             if (nanos>=0) phases.computeIfAbsent(phase,k->new Window(SAMPLES)).add(nanos);
         }
@@ -73,11 +74,25 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
         }
     }
 
+    /** Independent windows, one bounded per-owner eviction policy and one ordered trace list. */
+    private static final class History {
+        final Samples services = new Samples();
+        final Samples exchange = new Samples();
+        final Samples paper = new Samples();
+        final Deque<Trace> recent = new ArrayDeque<>();
+
+        Samples execution(String source) {
+            Samples s = "SIMULATED".equals(source) ? paper : exchange;
+            if (!s.measured) s.measured = true;
+            return s;
+        }
+    }
+
     private final String venue;
     private final TimingStore store;
     private final ExecutionPulse pulse;
     private final Samples shared = new Samples();
-    private final Map<String,Samples> users = new LinkedHashMap<>(64,0.75f,true);
+    private final Map<String,History> users = new LinkedHashMap<>(64,0.75f,true);
     private final Map<String,QueueDepth> depths = new ConcurrentHashMap<>();
     record ClockEstimate(long offset, long uncertainty, Instant at) {}
     private volatile ClockEstimate estimate;
@@ -101,9 +116,8 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
     }
     String venue() { return venue; }
 
-    private synchronized Samples user(String owner) {
-        if (owner == null || owner.isBlank()) return shared;
-        Samples values = users.computeIfAbsent(owner,k->new Samples());
+    private synchronized History history(String owner) {
+        History values = users.computeIfAbsent(owner,k->new History());
         if (users.size()>256) users.remove(users.keySet().iterator().next());
         return values;
     }
@@ -114,10 +128,22 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
         return new ExecutionSpan(this,owner,agent,symbol,protection,event);
     }
 
-    void sample(String owner,Map<String,Long> times) { times.forEach(user(owner)::mark); }
+    private Samples user(String owner) {
+        if (owner == null || owner.isBlank()) return shared;
+        History h = history(owner);
+        if (!owner.equals(ExecutionSpan.measuredOwner())) return h.services;
+        return ExecutionSpan.paperFor(owner) ? h.paper : h.exchange;
+    }
+
+    void sample(String owner,String source,Map<String,Long> times) {
+        times.forEach(history(owner).execution(source)::mark);
+    }
 
     @Override public void measure(String phase,long nanos) {
-        if ("api_request".equals(phase)) {
+        String active = ExecutionSpan.measuredOwner();
+        if (ExecutionSpan.paperFor(active)) {
+            history(active).paper.mark(phase,nanos);
+        } else if ("api_request".equals(phase)) {
             var owner = com.example.quant.auth.AuthUserContext.currentUsername().orElse(null);
             if (owner != null) user(owner).mark(phase, nanos);
             else shared.mark("public_api_request", nanos);
@@ -175,25 +201,48 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
         }
     }
 
+    // Keep operational failures, strategy decisions and actual risk checks separate.
+    // The original reason is retained on the trace for both the journal and the UI.
+    private static String rejection(Trace trace, String reason) {
+        if (reason.startsWith("JOURNAL_") || reason.startsWith("AGENT_")
+                || reason.equals("SKIP_DIRECTION_AUDIT_UNAVAILABLE") || reason.equals("ENTRY_ACCOUNT_CHANGED")
+                || reason.equals("ENTRY_AUTHORIZATION_CHANGED") || reason.equals("ENTRY_OWNER_CHANGED")
+                || reason.equals("ENTRY_COOLDOWN") || reason.equals("ENTRY_NOT_READY")
+                || reason.equals("TRADING_MODE_DISABLED") || reason.equals("ENTRY_OWNER_MISSING")
+                || reason.equals("DISPATCH_STOPPED") || reason.equals("CONFIRMATION_OVERFLOW"))
+            return "execution_blocked";
+        if (reason.equals("SKIP_ENTRY_RISK") || reason.equals("SKIP_EXIT_PLAN")
+                || reason.startsWith("SKIP_RISK_") || reason.startsWith("PAUSED_")) return "risk_rejected";
+        if (reason.startsWith("SKIP_")) return "strategy_skipped";
+        if (reason.startsWith("ENTRY_") || reason.startsWith("RISK_")
+                || (trace.timestamps().containsKey("riskStartedAt") && !trace.timestamps().containsKey("riskApprovedAt")))
+            return "risk_rejected";
+        return "execution_blocked";
+    }
+
     void completed(String owner,Trace trace) {
-        var sample = user(owner);
+        var current = history(owner);
+        var sample = current.execution(trace.source());
         trace.stages().forEach((k,v)->sample.mark(k,Math.round(v*1_000_000)));
         String reason = Objects.toString(trace.reason(),"");
         if ("UNKNOWN".equals(trace.status())) sample.count("unknown_order");
         boolean expired = reason.contains("SIGNAL_STALE") || reason.contains("SIGNAL_EXPIRED")
                 || reason.equals("ENTRY_ORDER_EXPIRED");
-        if (reason.equals("EVENT_EXPIRED")) sample.count("event_expired");
+        if ("SCREENED".equals(trace.status())) sample.count("single_market_screen");
+        else if ("EXCHANGE_REJECTED".equals(trace.status())) sample.count("exchange_rejected");
+        else if (reason.equals("EVENT_EXPIRED")) sample.count("event_expired");
         else if (expired) sample.count("expired");
+        else if (reason.equals("ENTRY_SIGNAL_DRIFT")) sample.count("signal_drift");
         else if (reason.contains("STALE") || reason.contains("MARKET_UNTRUSTED")) sample.count("stale");
-        else if ("REJECTED".equals(trace.status())) sample.count("risk_rejected");
+        else if ("REJECTED".equals(trace.status())) sample.count(rejection(trace,reason));
         if (reason.contains("DUPLICATE") || reason.contains("DUPLICATED")) sample.count("duplicate_signals");
         // Only count a known delay loss after the original strategy and hard checks have passed.
         if (expired && trace.timestamps().containsKey("riskApprovedAt") && trace.timestamps().containsKey("riskCompletedAt")
                 && trace.timestamps().containsKey("journalCommittedAt") && !trace.timestamps().containsKey("orderSubmittedAt"))
             sample.count("missed");
-        synchronized (sample.recent) {
-            sample.recent.addFirst(trace);
-            if (sample.recent.size()>100) sample.recent.removeLast();
+        synchronized (current.recent) {
+            current.recent.addFirst(trace);
+            if (current.recent.size()>100) current.recent.removeLast();
         }
         try { writer.execute(()->persist(owner,trace)); }
         catch (RejectedExecutionException full) { count("timing_unpersisted"); }
@@ -212,7 +261,7 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
     public Dashboard snapshot(String owner,String decision) {
         if (owner == null || owner.isBlank()) throw new IllegalArgumentException("TIMING_OWNER");
         Instant now = Instant.now();
-        var current = user(owner);
+        var current = history(owner);
         var traces = new LinkedHashMap<String,Trace>();
         synchronized (current.recent) {
             for (Trace t : current.recent) if (decision == null || decision.equals(t.decisionId())) traces.put(t.signalId(),t);
@@ -223,10 +272,23 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
         var phases = new TreeMap<String,Phase>();
         var counts = new TreeMap<String,Long>();
         shared.collect(phases,counts);
+        current.services.collect(phases,counts);
         counts.merge("telemetry_failure", pulse.diagnosticFailures(), Long::sum);
-        current.collect(phases,counts);
-        for (String counter:List.of("expired","event_expired","missed","duplicate_signals","risk_rejected",
-                "stale","timeout","overload","unknown_order")) counts.putIfAbsent(counter,0L);
+        // System-wide feed and queue observations describe the terminal. Never blend a PAPER
+        // execution's durations, rejection counts or fill evidence into exchange decisions.
+        boolean paperOnly = current.paper.measured && !current.exchange.measured
+                && list.stream().noneMatch(t -> venue.equals(t.source()));
+        var main = paperOnly ? current.paper : current.exchange;
+        main.collect(phases,counts);
+        defaultCounts(counts);
+        Simulation simulation = null;
+        if (!paperOnly && current.paper.measured) {
+            var local = new TreeMap<String,Phase>();
+            var totals = new TreeMap<String,Long>();
+            current.paper.collect(local,totals);
+            defaultCounts(totals);
+            simulation = new Simulation(Map.copyOf(local),Map.copyOf(totals));
+        }
         pulse.sampleQueues();
         queue("timing",writer.getActiveCount(),writer.getQueue().size(),1024);
         var clock = clockAt(now);
@@ -235,12 +297,22 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
         var last = observation.at();
         String market = blocked>0 ? "DEGRADED" : last==null ? "UNKNOWN"
                 : last.isBefore(now.minusSeconds(5)) ? "STALE" : "HEALTHY";
-        return new Dashboard(venue,now,venue,SAMPLES,"UNKNOWN",market,
+        return new Dashboard(venue,now,paperOnly ? "SIMULATED" : venue,SAMPLES,"UNKNOWN",market,
                 "UNKNOWN",research,last,
                 clock == null || clock != observation.clock() || !"HEALTHY".equals(market) ? null : observation.delay(),
                 clock == null ? null : clock.offset(), clock == null ? null : clock.uncertainty(), blocked,
                 Map.copyOf(phases),Map.copyOf(counts),depths.values().stream()
-                        .sorted(Comparator.comparing(QueueDepth::name)).toList(),new Slippage(0,null,null,null),list);
+                        .sorted(Comparator.comparing(QueueDepth::name)).toList(),new Slippage(0,null,null,null),list,simulation);
+    }
+
+    private static void defaultCounts(Map<String,Long> counts) {
+        for (String counter:List.of("expired","event_expired","missed","duplicate_signals","risk_rejected",
+                "stale","timeout","overload","unknown_order")) counts.putIfAbsent(counter,0L);
+    }
+
+    private static boolean venueObservation(Dashboard view,Trace trace) {
+        return view.venue().equals(view.source()) && view.venue().equals(trace.venue())
+                && view.venue().equals(trace.source());
     }
 
     public Dashboard report(Dashboard base, String engine, String protection, List<Trace> enriched) {
@@ -250,11 +322,12 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
     public Dashboard report(Dashboard base, String engine, String protection, List<Trace> enriched,
                             OptionalLong duplicateOrders) {
         var counts = new TreeMap<>(base.counters());
-        duplicateOrders.ifPresent(count -> counts.put("duplicate_orders", count));
+        if (base.venue().equals(base.source())) duplicateOrders.ifPresent(count -> counts.put("duplicate_orders", count));
         var phases = new TreeMap<>(base.phases());
         for (String name : List.of("first_fill","final_fill")) {
             Window fill = new Window(SAMPLES);
             for (Trace trace : enriched) {
+                if (!venueObservation(base,trace)) continue;
                 Double elapsed = trace.stages().get(name);
                 if (elapsed != null) fill.add(Math.round(elapsed * 1_000_000));
             }
@@ -265,7 +338,7 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
         double expected = 0, actual = 0;
         Set<String> counted = new HashSet<>();
         for (var t : enriched) {
-            if (t.actualBps() == null || t.expectedBps() == null || !counted.add(t.decisionId())) continue;
+            if (!venueObservation(base,t) || t.actualBps() == null || t.expectedBps() == null || !counted.add(t.decisionId())) continue;
             pairs++;
             expected += t.expectedBps();
             actual += t.actualBps();
@@ -275,7 +348,7 @@ public class ExecutionTelemetry implements ExecutionPulse.Observer, AutoCloseabl
         return new Dashboard(base.venue(),base.asOf(),base.source(),base.windowSize(),engine,base.market(),
                 protection,base.research(),base.marketAt(),base.marketDelayMs(),base.clockOffsetMs(),
                 base.clockUncertaintyMs(),base.blockedMarkets(),Map.copyOf(phases),Map.copyOf(counts),base.queues(),
-                difference,List.copyOf(enriched));
+                difference,List.copyOf(enriched),base.simulation());
     }
 
     @PreDestroy @Override public void close() { writer.shutdown(); }

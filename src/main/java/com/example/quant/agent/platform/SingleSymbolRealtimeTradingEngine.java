@@ -5,6 +5,7 @@ import com.example.quant.agent.journal.DecisionJournal;
 
 import com.example.quant.account.AccountSnapshotService;
 import com.example.quant.account.JpaOkxCredentialRepository;
+import com.example.quant.agent.platform.SingleSymbolEntryRisk.MarketCheck;
 import com.example.quant.agent.platform.SingleSymbolEventDispatch.Work;
 import com.example.quant.latency.ExecutionPulse;
 import com.example.quant.latency.ExecutionSpan;
@@ -131,7 +132,7 @@ public class SingleSymbolRealtimeTradingEngine {
     void configureDispatch(ExecutionPulse pulse, JpaOkxCredentialRepository bindings) {
         this.pulse = pulse;
         this.dispatch = new SingleSymbolEventDispatch(pulse, bindings,
-                task -> processAgent(task.route().id(), false, task));
+                task -> processAgent(task.route().id(), false, task), this::observePaperQuote);
     }
 
     @jakarta.annotation.PreDestroy
@@ -390,8 +391,15 @@ public class SingleSymbolRealtimeTradingEngine {
     }
 
     private boolean validWindow(SingleSymbolEntryRisk.SignalWindow window, Instant now, String symbol, long marketVersion) {
-        if (window == null || window.fresh(now)) return true;
-        ExecutionSpan.finish("REJECTED", !sameMarket(symbol, marketVersion) ? "MARKET_UNTRUSTED" : "SIGNAL_EXPIRED");
+        if (window == null) return true;
+        MarketCheck state = window.validate(now);
+        if (state == MarketCheck.CURRENT) return true;
+        String reason = switch (state) {
+            case DRIFT -> "ENTRY_SIGNAL_DRIFT";
+            case UNTRUSTED -> "MARKET_UNTRUSTED";
+            default -> !sameMarket(symbol, marketVersion) ? "MARKET_UNTRUSTED" : "SIGNAL_EXPIRED";
+        };
+        ExecutionSpan.finish("REJECTED", reason);
         return false;
     }
 
@@ -426,17 +434,20 @@ public class SingleSymbolRealtimeTradingEngine {
                         : task.current(marketStateStore.now()) && sameMarket(symbol, task.marketVersion()));
     }
 
-    private boolean signalCurrent(Work task, String symbol, BigDecimal reference, Instant priceAt, long marketVersion) {
-        if (!entryCurrent(task, symbol) || task == null && !sameMarket(symbol, marketVersion)) return false;
-        if (task == null || maxSignalDeviationPct == null) return true;
-        var event = task.trigger().event();
+    private MarketCheck checkMarket(Work task, String symbol, BigDecimal reference, Instant priceAt, long marketVersion) {
+        if (!entryCurrent(task, symbol) || task == null && !sameMarket(symbol, marketVersion))
+            return sameMarket(symbol, marketVersion) ? MarketCheck.EXPIRED : MarketCheck.UNTRUSTED;
+        if (maxSignalDeviationPct == null) return MarketCheck.CURRENT;
+        var event = task == null ? null : task.trigger().event();
         BigDecimal original = event instanceof MarketEvent.TickEvent || event instanceof MarketEvent.TradeEvent
                 ? SingleSymbolEventDispatch.price(event) : null;
         if (original != null && original.subtract(reference).abs()
-                .compareTo(original.multiply(maxSignalDeviationPct).movePointLeft(2)) > 0) return false;
+                .compareTo(original.multiply(maxSignalDeviationPct).movePointLeft(2)) > 0) return MarketCheck.DRIFT;
+        // The periodic fallback has no originating event, but is bound to the very same quote limit.
         var latest = marketStateStore.latestQuoteAt(symbol, marketStateStore.now());
-        return latest == null || latest.observedAt().isBefore(priceAt) || latest.price().subtract(reference).abs()
-                .compareTo(reference.multiply(maxSignalDeviationPct).movePointLeft(2)) <= 0;
+        if (latest == null || latest.observedAt().isBefore(priceAt)) return MarketCheck.CURRENT;
+        return latest.price().subtract(reference).abs().compareTo(reference.multiply(maxSignalDeviationPct).movePointLeft(2))
+                <= 0 ? MarketCheck.CURRENT : MarketCheck.DRIFT;
     }
 
     /** Deletion may refresh a known order but must never place, amend or cancel an order. */
@@ -526,13 +537,19 @@ public class SingleSymbolRealtimeTradingEngine {
             }
             boolean entryFinal = makerCheck != SingleSymbolEventDispatch.MakerCheck.WAIT
                     && refreshPartialEntry(agent, symbol, makerCheck == SingleSymbolEventDispatch.MakerCheck.OBSERVE);
-            var touch = queuedPaperQuote(agent, activeTrade, task, symbol, now);
-            boolean touched = touch != null && !isPositionStillOpen(agent, symbol, activeTrade, touch);
-            var paperMarket = touched ? touch : agent.getRunMode() == TradingAgentRunMode.PAPER
-                    ? positionMarket(symbol, marketStateStore.now(), marketStateStore::now) : null;
+            var touch = queuedPaperTouch(agent, activeTrade, task, symbol);
+            PositionMarket paperMarket = touch;
+            if (touch == null && agent.getRunMode() == TradingAgentRunMode.PAPER) {
+                paperMarket = positionMarket(symbol, marketStateStore.now(), marketStateStore::now);
+                // A slow ticker fallback can overlap a whole excursion. Merge observations
+                // received in that interval before settling at the fallback price.
+                touch = pendingPaperTouch(agent, activeTrade, task, symbol, paperMarket);
+                if (touch != null) paperMarket = touch;
+            }
             // Use the observed touch for simulated settlement, never backdate the processing clock or cooldown.
-            if (!touched && paperMarket != null) now = paperMarket.asOf();
-            if (!touched && isPositionStillOpen(agent, symbol, activeTrade, paperMarket)) {
+            if (touch != null) now = marketStateStore.now();
+            else if (paperMarket != null) now = paperMarket.asOf();
+            if (touch == null && isPositionStillOpen(agent, symbol, activeTrade, paperMarket)) {
                 if (agent.getRunMode() != TradingAgentRunMode.PAPER && protection != null) {
                     if (protectPartialEntry(agent, symbol)) return null;
                     // Re-read the status and stage after protection may have claimed an exit.
@@ -684,7 +701,8 @@ public class SingleSymbolRealtimeTradingEngine {
         var originalQuote = quote;
         var window = pending == null ? new SingleSymbolEntryRisk.SignalWindow(now, quote.observedAt(), depthAt,
                 lastClose, agent.getSignalTtlSeconds(), maxSignalDeviationPct, marketStateStore::now,
-                () -> signalCurrent(task, symbol, originalQuote.price(), originalQuote.observedAt(), marketVersion)) : null;
+                () -> checkMarket(task, symbol, originalQuote.price(), originalQuote.observedAt(), marketVersion),
+                () -> true, () -> marketStateStore.latestBookAt(symbol, marketStateStore.now())) : null;
         if (exchangeEntry) {
             boolean hasDepth = SingleSymbolEntryRisk.SignalWindow.freshBook(depthAt, now)
                     && view.top5BidDepthUsdt() != null && view.top5BidDepthUsdt().signum() > 0
@@ -740,6 +758,9 @@ public class SingleSymbolRealtimeTradingEngine {
                 ExecutionSpan.decided();
             } finally {
                 ExecutionSpan.stage("strategy", System.nanoTime() - strategyStarted);
+            }
+            if (task != null && task.trigger().event() != null && decision.marketNotReady()) {
+                return marketScreen(agent, symbol, decision);
             }
             direction = decision.direction();
             if (decision.skip() != null || !("LONG".equals(direction) || "SHORT".equals(direction))) {
@@ -800,6 +821,8 @@ public class SingleSymbolRealtimeTradingEngine {
         String symbol = assessment.symbol();
         Instant now = assessment.asOf();
         var window = assessment.window();
+        if (window != null && pulse != null && agent.getRunMode() == TradingAgentRunMode.AUTO)
+            window = window.watchAccount(pulse, agent.getUserName());
         long marketVersion = assessment.marketVersion();
         if (!validWindow(window, marketStateStore.now(), symbol, marketVersion)) return null;
         BigDecimal entryPrice = assessment.reference();
@@ -1001,11 +1024,7 @@ public class SingleSymbolRealtimeTradingEngine {
                 return pauseBelowMinimum(agent, symbol, direction, rules, fixedMargin, leverage, shortfall.required, now);
             } catch (SingleSymbolLiveEntry.EntryRiskException ex) {
                 String reason = truncate(ex.getMessage(), 500);
-                if (pending == null) {
-                    String code = reason == null ? null : reason.split(":", 2)[0];
-                    ExecutionSpan.finish("REJECTED", code != null && code.matches("ENTRY_[A-Z_0-9]{1,80}")
-                            ? code : "SKIP_ENTRY_RISK");
-                }
+                if (pending == null) ExecutionSpan.finish("REJECTED", entryRejection(reason));
                 log.info("Single-symbol entry filtered agent={} symbol={} reason={}", agent.getId(), symbol, reason);
                 agent.setLastDecision("SKIP_ENTRY_RISK");
                 agent.setLastSummary(reason);
@@ -1103,25 +1122,68 @@ public class SingleSymbolRealtimeTradingEngine {
         boolean current() { return quote != null && InMemoryMarketStateStore.freshPrice(quote.observedAt(), clock.now()); }
     }
 
-    // A tick can cross the frozen PAPER stop or target and revert before the worker wakes.
-    // Price the touch only if it was the visible quote at arrival for this position and policy.
-    // No REST backfill, old generation, late prior tick or candle high/low can prove that touch.
-    private PositionMarket queuedPaperQuote(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade,
-                                             Work task, String symbol, Instant now) {
-        if (agent.getRunMode() != TradingAgentRunMode.PAPER || task == null || !task.protection()
-                || trade == null || trade.getOpenedAt() == null || task.route().version() != agent.getVersionNo()
-                || !sameMarket(symbol, task.marketVersion())) return null;
-        var event = task.trigger().event();
+    // Only an actual tick or print visible when the event arrived can prove a local PAPER
+    // execution. Do not use mark prices, candle extremes or later backfills.
+    private SingleSymbolEventDispatch.PaperQuote observePaperQuote(MarketEvent event) {
         if (!(event instanceof MarketEvent.TickEvent || event instanceof MarketEvent.TradeEvent)
-                || !symbol.equals(event.symbol()) || event.receivedAt() == null || event.receivedAt().isAfter(now)
-                || !InMemoryMarketStateStore.freshPrice(event.eventTime(), now)
-                || !event.eventTime().isAfter(trade.getOpenedAt())
-                || agent.getUpdatedAt() != null && event.eventTime().isBefore(agent.getUpdatedAt())) return null;
-        var quote = marketStateStore.latestQuoteAt(symbol, event.receivedAt());
-        BigDecimal value = SingleSymbolEventDispatch.price(event);
+                || event.receivedAt() == null) return null;
+        var quote = marketStateStore.latestQuoteAt(event.symbol(), event.receivedAt());
+        var value = SingleSymbolEventDispatch.price(event);
         if (quote == null || !quote.observedAt().equals(event.eventTime()) || value == null
                 || value.compareTo(quote.price()) != 0) return null;
-        return new PositionMarket(event.receivedAt(), null, quote, marketStateStore::now);
+        return new SingleSymbolEventDispatch.PaperQuote(event.receivedAt(), quote);
+    }
+
+    private boolean acceptsPaperQuotes(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade,
+                                       Work task, String symbol) {
+        return agent.getRunMode() == TradingAgentRunMode.PAPER && task != null && task.protection()
+                && trade != null && trade.getOpenedAt() != null && task.route().version() == agent.getVersionNo()
+                && sameMarket(symbol, task.marketVersion());
+    }
+
+    private PositionMarket queuedPaperTouch(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade,
+                                            Work task, String symbol) {
+        if (!acceptsPaperQuotes(agent, trade, task, symbol)) return null;
+        // Read the clock after ledger access. Re-check the position, policy and age of every
+        // receipt. The first eligible boundary wins even if the price has already reversed.
+        var now = marketStateStore.now();
+        for (var receipt : task.paperQuotes()) {
+            var touch = paperTouch(agent, trade, symbol, receipt, now);
+            if (touch != null) return touch;
+        }
+        var event = task.trigger().event();
+        if (event != null && symbol.equals(event.symbol())) {
+            var touch = paperTouch(agent, trade, symbol, observePaperQuote(event), now);
+            if (touch != null) return touch;
+        }
+        return pendingPaperTouch(agent, trade, task, symbol, null);
+    }
+
+    private PositionMarket pendingPaperTouch(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade,
+                                             Work task, String symbol, PositionMarket fallback) {
+        if (dispatch == null || !acceptsPaperQuotes(agent, trade, task, symbol)) return null;
+        var arrivals = dispatch.pendingPaperQuotes(task);
+        if (!sameMarket(symbol, task.marketVersion())) return null;
+        var now = marketStateStore.now();
+        for (var receipt : arrivals) {
+            if (fallback != null && receipt.receivedAt().isAfter(fallback.asOf())) {
+                if (!isPositionStillOpen(agent, symbol, trade, fallback)) return fallback;
+                fallback = null;
+            }
+            var touch = paperTouch(agent, trade, symbol, receipt, now);
+            if (touch != null) return touch;
+        }
+        return null;
+    }
+
+    private PositionMarket paperTouch(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade, String symbol,
+                                      SingleSymbolEventDispatch.PaperQuote receipt, Instant now) {
+        if (receipt == null || receipt.receivedAt().isAfter(now)) return null;
+        var at = receipt.observation().observedAt();
+        if (!InMemoryMarketStateStore.freshPrice(at, now) || !at.isAfter(trade.getOpenedAt())
+                || agent.getUpdatedAt() != null && at.isBefore(agent.getUpdatedAt())) return null;
+        var market = new PositionMarket(receipt.receivedAt(), null, receipt.observation(), marketStateStore::now);
+        return isPositionStillOpen(agent, symbol, trade, market) ? null : market;
     }
 
     private PositionMarket positionMarket(String symbol, Instant asOf, PointInTimeClock clock) {
@@ -1474,6 +1536,29 @@ public class SingleSymbolRealtimeTradingEngine {
         agent.setUpdatedAt(now);
         agentRepository.save(agent);
         return saveRun(agent, "PAUSED_BELOW_MIN_SIZE", symbol, direction, agent.getLastSummary(), List.of());
+    }
+
+    // Called only after the normal eligibility, cooldown, snapshot and direction audit checks.
+    // A rejected market observation has its own trace and run. It is not a timer decision and
+    // cannot move the next eligible time, issue an order or invalidate other queued observations.
+    private AgentRunEntity marketScreen(TradingAgentEntity agent, String symbol,
+                                        SingleSymbolProgramDecision.Decision decision) {
+        ExecutionSpan.finish("SCREENED", decision.skip());
+        String summary = truncate("行情预筛，等待有效信号。" + decision.reason(), 500);
+        var run = saveRun(agent, decision.skip(), symbol, null, summary,
+                List.of(new AgentRunStep(1, "MARKET_SCREEN", "SKIPPED", summary, 0L)));
+        if (!decision.skip().equals(agent.getLastDecision()) || !summary.equals(agent.getLastSummary())) {
+            // The worker owns this detached snapshot. Only project the reason if it is still current.
+            int rows = agentRepository.displayMarketScreen(agent.getId(), agent.getUserName(), agent.getActiveSymbol(),
+                    agent.getRevision(), decision.skip(), summary);
+            if (rows == 1) {
+                agent.setLastDecision(decision.skip());
+                agent.setLastSummary(summary);
+            } else {
+                pulse.count("single_screen_projection_stale");
+            }
+        }
+        return run;
     }
 
     private AgentRunEntity skipAnalysis(TradingAgentEntity agent, String symbol, String direction, String decision,
@@ -2020,6 +2105,13 @@ public class SingleSymbolRealtimeTradingEngine {
         return scope == null ? "rt-" + java.util.UUID.randomUUID() : scope.scan();
     }
 
+    // Store a bounded reason code, never free-form exchange text. The original run decision
+    // remains available in the journal facts and the agent history.
+    private static String entryRejection(String reason) {
+        String code = reason == null ? "" : reason.split(":", 2)[0];
+        return "MARKET_UNTRUSTED".equals(code) || code.matches("ENTRY_[A-Z_0-9]{1,80}") ? code : "SKIP_ENTRY_RISK";
+    }
+
     private AgentRunEntity saveRun(
             TradingAgentEntity agent,
             String decision,
@@ -2047,7 +2139,8 @@ public class SingleSymbolRealtimeTradingEngine {
         run.setElapsedMs(0L);
         run.setCreatedAt(Instant.now());
         var saved = runRepository.save(run);
-        if (journal != null) journal.agentRun(run, null, steps);
+        if (journal != null)
+            journal.agentRun(run, "SKIP_ENTRY_RISK".equals(decision) ? entryRejection(summary) : null, steps);
         return saved;
     }
 

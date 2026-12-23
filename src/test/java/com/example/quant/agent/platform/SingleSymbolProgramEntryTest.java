@@ -151,7 +151,168 @@ class SingleSymbolProgramEntryTest {
         } finally { engine.shutdownDispatch(); }
     }
 
+    private MarketEvent.TickEvent tickAt(int millis, String price) {
+        var at = now.plusMillis(millis);
+        var value = new BigDecimal(price);
+        return new MarketEvent.TickEvent(SYMBOL, value, value, value, BigDecimal.ONE, at, at);
+    }
+
+    private MarketEvent.TradeEvent printAt(Instant at, String price) {
+        return new MarketEvent.TradeEvent(SYMBOL, "t" + at, "sell", new BigDecimal(price), BigDecimal.ONE, at, at);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "LONG,false,99.99,100.51,100,NEW,ENTRY_SIGNAL_DRIFT",
+            "SHORT,false,99.49,100.01,100,NEW,ENTRY_SIGNAL_DRIFT",
+            "LONG,true,100.51,100.52,100,NEW,ENTRY_SIGNAL_DRIFT",
+            "SHORT,true,99.48,99.49,100,NEW,ENTRY_SIGNAL_DRIFT",
+            "LONG,false,99.99,100.01,0.01,NEW,ENTRY_BOOK_DEPTH_CHANGED",
+            "SHORT,true,99.99,100.01,0.01,NEW,ENTRY_BOOK_DEPTH_CHANGED",
+            "LONG,false,99.99,100.5,100,NEW,ALLOW",
+            "SHORT,false,99.5,100.01,100,NEW,ALLOW",
+            "LONG,true,99.99,100.51,100,NEW,ALLOW",
+            "SHORT,true,99.49,100.01,100,NEW,ALLOW",
+            "LONG,false,99.99,101,100,OLDER_THAN_REST,ALLOW",
+            "SHORT,false,99.01,100.01,100,LATER_RECEIPT,ALLOW",
+            "LONG,false,99.99,100.51,100,OTHER_SYMBOL,ALLOW"
+    })
+    void newerVisibleBookRevalidatesTheLockedPlanEvenIfThereHasBeenNoTrade(String direction, boolean maker,
+            BigDecimal bid, BigDecimal ask, BigDecimal qty, String timing, String expected) {
+        closedCandles(5);
+        var order = new AtomicReference<Map<String,Object>>();
+        var auto = automaticEntry(direction,maker,new BigDecimal("99.99"),new BigDecimal("100.01"),
+                new BigDecimal("50"),"20",order);
+        var json = new ObjectMapper();
+        var restAt = current.minusMillis(10);
+        when(rest.publicGet(contains("/market/books"))).thenReturn(json.valueToTree(Map.of(
+                "code","0","data",List.of(Map.of("ts",restAt.toEpochMilli(),
+                "asks",List.of(List.of("100.01","10")),"bids",List.of(List.of("99.99","10")))))));
+        doAnswer(call -> {
+            var at = "OLDER_THAN_REST".equals(timing) ? restAt.minusMillis(2) : current;
+            var received = "LATER_RECEIPT".equals(timing) ? current.plusSeconds(1) : current;
+            String symbol = "OTHER_SYMBOL".equals(timing) ? "SOL-USDT-SWAP" : SYMBOL;
+            assertThat(store.accept(new MarketEvent.BookEvent(symbol,List.of(
+                    new MarketEvent.BookLevel(bid,qty),new MarketEvent.BookLevel(bid.subtract(BigDecimal.ONE),PRICE)),
+                    List.of(new MarketEvent.BookLevel(ask,qty),new MarketEvent.BookLevel(ask.add(BigDecimal.ONE),PRICE)),
+                    2L,at,received))).isTrue();
+            return json.valueToTree(Map.of("code","0","data",List.of(call.<Map<String,String>>getArgument(0))));
+        }).when(gateway).setEntryLeverage(any(),anyString());
+        var result = auto.processAgent(25L,false);
+        verify(gateway).setEntryLeverage(any(),anyString());
+        verify(rest,times(1)).publicGet(contains("/market/books"));
+        assertThat(agent.getPendingEntryJson()).isNull();
+        assertThat(agent.getStatus()).isEqualTo(TradingAgentStatus.RUNNING);
+        if ("ALLOW".equals(expected)) {
+            assertThat(result.getDecision()).as(result.getSummaryReason()).isEqualTo("OPEN_" + direction);
+            assertThat(order.get()).containsEntry("sz","1").containsEntry("ordType",maker ? "post_only" : "market");
+            if (maker) assertThat(order.get()).containsEntry("px","LONG".equals(direction) ? "99.99" : "100.01");
+        } else {
+            assertThat(order.get()).isNull();
+            verify(gateway,never()).placeOrder(any(),any());
+            assertThat(result.getDecision()).isEqualTo("SKIP_ENTRY_RISK");
+            assertThat(result.getSummaryReason()).contains(expected);
+            assertThat(agent.getNextTradeAt()).isNull();
+            verify(ledger,never()).save(any());
+        }
+    }
+    @ParameterizedTest
+    @CsvSource({"TICK,100.51,false", "TICK,100.50,true", "TRADE,99.49,false", "TRADE,99.5,true"})
+    void latestVisiblePriceMustAlsoBeCheckedOnTheScheduledFallback(String source, BigDecimal price, boolean allowed) {
+        closedCandles(5);
+        var order = new AtomicReference<Map<String,Object>>();
+        var auto = automaticEntry("LONG", false, new BigDecimal("99.99"), new BigDecimal("100.01"),
+                new BigDecimal("50"), "20", order);
+        doAnswer(call -> {
+            MarketEvent event = "TICK".equals(source)
+                    ? new MarketEvent.TickEvent(SYMBOL, price, price, price, BigDecimal.ONE, current, current)
+                    : new MarketEvent.TradeEvent(SYMBOL, "new", "buy", price, BigDecimal.ONE, current, current);
+            assertThat(store.accept(event)).isTrue();
+            return new ObjectMapper().valueToTree(Map.of("code","0","data",List.of(call.<Map<String,String>>getArgument(0))));
+        }).when(gateway).setEntryLeverage(any(), anyString());
+
+        var result = auto.processAgent(25L, false);
+        verify(gateway).setEntryLeverage(any(), anyString());
+        assertThat(agent.getPendingEntryJson()).isNull();
+        if (allowed) {
+            assertThat(result.getDecision()).as(result.getSummaryReason()).isEqualTo("OPEN_LONG");
+            assertThat(order.get()).containsEntry("sz", "1");
+        } else {
+            assertThat(order.get()).isNull();
+            verify(gateway, never()).placeOrder(any(), any());
+            assertThat(result.getDecision()).isEqualTo("SKIP_ENTRY_RISK");
+            assertThat(result.getSummaryReason()).contains("ENTRY_SIGNAL_DRIFT");
+            assertThat(agent.getNextTradeAt()).isNull();
+            verify(ledger, never()).save(any());
+        }
+    }
+
     @Test void aBriefPaperStopSurvivesAQueuedTimerAndReboundExactlyOnce() throws Exception {
+        assertQueuedStop(List.of(tickAt(100, "98.99"), tickAt(200, "100")), false);
+    }
+
+    @Test void identicalRepetitionsDoNotChangeTheFirstTouchTime() throws Exception {
+        assertQueuedStop(List.of(tickAt(100, "98.99"), tickAt(101, "98.99"), tickAt(102, "100")), false);
+    }
+
+    @Test void aLaterLowerPriceIsNotTheFirstStopPrice() throws Exception {
+        assertQueuedStop(List.of(tickAt(99, "100"), tickAt(100, "98.99"), tickAt(101, "98.50"), tickAt(102, "100")), false);
+    }
+
+    @Test void olderReceiptsRemainVerifiableAfterTheShortMarketHistoryRollsOff() throws Exception {
+        var updates = new java.util.ArrayList<MarketEvent>();
+        updates.add(printAt(now.plusMillis(100), "98.99"));
+        for (int i = 101; i <= 480; i++) updates.add(printAt(now.plusMillis(i), "100"));
+        assertQueuedStop(updates, false);
+    }
+
+    @Test void queuedMarkExtremesAreNotExecutablePaperPrices() throws Exception {
+        var updates = new java.util.ArrayList<MarketEvent>();
+        for (int i = 1; i <= 2; i++) {
+            var at = now.plusMillis(i);
+            updates.add(new MarketEvent.MarkEvent(SYMBOL, BigDecimal.valueOf(i == 1 ? 95 : 105), at, at));
+        }
+        updates.add(printAt(now.plusMillis(100), "98.99"));
+        for (int i = 101; i <= 165; i++) updates.add(printAt(now.plusMillis(i), "100"));
+        assertQueuedStop(updates, false);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false, true})
+    void aLaterTargetDoesNotTurnAnEarlierStopIntoAProfit(boolean reconnect) throws Exception {
+        assertQueuedStop(List.of(printAt(now.plusMillis(100), "98.99"), printAt(now.plusMillis(101), "100"),
+                printAt(now.plusMillis(102), "101.5")), reconnect);
+    }
+
+    @Test void burstsAboveCapacityRetainTheFirstNewExtremeBeforeAnOppositeTouch() throws Exception {
+        var updates = new java.util.ArrayList<MarketEvent>();
+        for (int i = 1; i <= 2500; i++) updates.add(printAt(now.plusNanos(i * 30000L), i % 2 == 0 ? "100.1" : "99.9"));
+        updates.add(printAt(now.plusMillis(100), "98.99"));
+        updates.add(printAt(now.plusMillis(101), "98.50"));
+        updates.add(printAt(now.plusMillis(102), "101.5"));
+        assertQueuedStop(updates, true);
+    }
+
+    @Test void aFullReserveOfHigherPricesDoesNotSwallowANewLow() throws Exception {
+        var updates = new java.util.ArrayList<MarketEvent>();
+        for (int i = 1; i <= 2400; i++) {
+            var value = new BigDecimal("99.80").add(BigDecimal.valueOf(i, 4));
+            updates.add(printAt(now.plusNanos(i * 30000L), value.toPlainString()));
+        }
+        updates.add(printAt(now.plusMillis(100), "98.99"));
+        updates.add(printAt(now.plusMillis(102), "101.5"));
+        assertQueuedStop(updates, false);
+    }
+
+    @Test void aTickerFallbackCannotSettleAtTheReboundAfterAnEarlierStop() throws Exception {
+        assertQueuedStop(List.of(tickAt(6100, "98.99"), tickAt(6200, "101.5")), false, true);
+    }
+
+    private void assertQueuedStop(List<MarketEvent> burst, boolean reconnect) throws Exception {
+        assertQueuedStop(burst, reconnect, false);
+    }
+
+    private void assertQueuedStop(List<MarketEvent> burst, boolean reconnect, boolean waitForTicker) throws Exception {
         agent.setActivePositionSide("long");
         agent.setActiveEntryPrice(PRICE);
         agent.setActiveContractSize(BigDecimal.ONE);
@@ -165,11 +326,20 @@ class SingleSymbolProgramEntryTest {
         var busy = new java.util.concurrent.CountDownLatch(1);
         var resume = new java.util.concurrent.CountDownLatch(1);
         var closed = new java.util.concurrent.CountDownLatch(1);
-        when(ledger.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(25L,"OPEN")).thenAnswer(invocation -> {
-            busy.countDown();
-            if (!resume.await(5,java.util.concurrent.TimeUnit.SECONDS)) throw new IllegalStateException("blocked fixture");
-            return Optional.of(trade);
-        });
+        if (waitForTicker) {
+            when(ledger.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(25L, "OPEN")).thenReturn(Optional.of(trade));
+            when(rest.publicGet(contains("/market/ticker"))).thenAnswer(invocation -> {
+                busy.countDown();
+                if (!resume.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new IllegalStateException("blocked ticker");
+                return null;
+            });
+        } else {
+            when(ledger.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(25L, "OPEN")).thenAnswer(invocation -> {
+                busy.countDown();
+                if (!resume.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new IllegalStateException("blocked ledger");
+                return Optional.of(trade);
+            });
+        }
         when(ledger.save(any())).thenAnswer(invocation -> {
             if ("CLOSED".equals(trade.getStatus())) closed.countDown();
             return invocation.getArgument(0);
@@ -179,22 +349,37 @@ class SingleSymbolProgramEntryTest {
         var dispatch = (SingleSymbolEventDispatch) org.springframework.test.util.ReflectionTestUtils
                 .getField(engine,"dispatch");
         try {
-            current = now;
+            current = waitForTicker ? now.plusSeconds(6) : now;
+            if (reconnect) {
+                pulse.marketTrust(SYMBOL, false, "GAP");
+                pulse.marketTrust(SYMBOL, true, null);
+            }
             dispatch.refresh(List.of(agent),current);
             assertThat(busy.await(3,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-            for (int offset : List.of(100,200)) {
-                var px = offset == 100 ? new BigDecimal("98.99") : PRICE;
-                current = now.plusMillis(offset);
-                var tick = new MarketEvent.TickEvent(SYMBOL,px,px,px,BigDecimal.ONE,current,current);
-                store.accept(tick);
-                pulse.market(tick);
+            long[] dispatchNanos = new long[burst.size()];
+            int index = 0;
+            for (var event : burst) {
+                current = event.receivedAt();
+                long start = System.nanoTime();
+                boolean accepted = store.accept(event);
+                if (accepted) pulse.market(event);
+                dispatchNanos[index++] = System.nanoTime() - start;
+                assertThat(accepted).isTrue();
             }
-            assertThat(store.latestPriceAt(SYMBOL,current)).isEqualByComparingTo(PRICE);
+            assertThat(store.latestPriceAt(SYMBOL, current)).isEqualByComparingTo(
+                    SingleSymbolEventDispatch.price(burst.get(burst.size() - 1)));
             resume.countDown();
             assertThat(closed.await(3,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-            assertThat(trade.getClosedAt()).isEqualTo(now.plusMillis(100));
+            assertThat(trade.getClosedAt()).isEqualTo(now.plusMillis(waitForTicker ? 6100 : 100));
             assertThat(trade.getExitPrice()).isEqualByComparingTo("98.99");
             assertThat(agent.getNextTradeAt()).isEqualTo(current.plusSeconds(600));
+            if (dispatchNanos.length > 2048) {
+                java.util.Arrays.sort(dispatchNanos);
+                int n = dispatchNanos.length;
+                System.out.printf("SIMULATED_PAPER_QUEUE n=%d p50Ns=%d p95Ns=%d p99Ns=%d maxNs=%d%n",
+                        n, dispatchNanos[(n * 50 - 1) / 100], dispatchNanos[(n * 95 - 1) / 100],
+                        dispatchNanos[(n * 99 - 1) / 100], dispatchNanos[n - 1]);
+            }
             verify(ledger,times(1)).save(trade);
             verifyNoInteractions(program,gateway);
         } finally {

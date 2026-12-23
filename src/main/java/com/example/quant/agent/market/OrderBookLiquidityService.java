@@ -37,6 +37,17 @@ public class OrderBookLiquidityService {
         this.instrumentRulesProvider = instrumentRulesProvider;
     }
 
+    // Detached data sources may supply their own updates. A configured terminal with
+    // sockets disabled only needs the initial availability check per contract.
+    private java.util.function.BooleanSupplier updates = () -> true;
+
+    @Autowired(required = false)
+    void observeMarketUpdates(com.example.quant.config.RealtimeProperties config) {
+        updates = config.ws()::enabled;
+    }
+
+    public boolean prefilterCanRefresh() { return updates.getAsBoolean(); }
+
     private Function<String,BookEvent> tradingBook;
     private Function<String,BookEvent> depthBook;
     private java.util.function.Consumer<List<String>> depthSelection;

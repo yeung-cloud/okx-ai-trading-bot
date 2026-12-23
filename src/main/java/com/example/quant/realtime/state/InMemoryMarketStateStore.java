@@ -232,6 +232,16 @@ public class InMemoryMarketStateStore {
         }
     }
 
+    /** Bounded lookup used by the last pre-submit check. Do not rebuild a candle or trade history here. */
+    public MarketEvent.BookEvent latestBookAt(String symbol, Instant asOf) {
+        if (symbol == null || asOf == null) return null;
+        var state = states.get(symbol.trim().toUpperCase(Locale.ROOT));
+        if (state == null) return null;
+        synchronized (state) {
+            return MutableSymbolState.visible(state.recentBooks, asOf);
+        }
+    }
+
     public record PriceObservation(BigDecimal price, Instant observedAt) {}
 
     /** Intrabar price for protective checks only. Keep it separate from closed-bar features. */

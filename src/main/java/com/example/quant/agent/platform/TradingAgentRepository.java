@@ -5,6 +5,25 @@ import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface TradingAgentRepository extends JpaRepository<TradingAgentEntity, Long> {
+    /**
+     * A market screen is informational. Change the two display fields only, never the
+     * revision, cooldown or trading controls used by an already queued timer. An actual
+     * lifecycle, configuration or intent change invalidates this snapshot as usual.
+     */
+    @org.springframework.data.jpa.repository.Modifying
+    @org.springframework.transaction.annotation.Transactional
+    @org.springframework.data.jpa.repository.Query("""
+            update TradingAgentEntity a set a.lastDecision=:decision, a.lastSummary=:summary
+            where a.id=:id and a.userName=:owner and a.activeSymbol=:symbol and a.revision=:revision
+              and a.mode=com.example.quant.agent.platform.TradingAgentMode.SINGLE_SYMBOL
+              and a.status=com.example.quant.agent.platform.TradingAgentStatus.RUNNING
+              and a.runMode in (com.example.quant.agent.platform.TradingAgentRunMode.AUTO,
+                                com.example.quant.agent.platform.TradingAgentRunMode.PAPER)
+              and a.archivedAt is null and a.exitOnly=false and a.pendingEntryJson is null
+              and (a.activePositionSide is null or trim(a.activePositionSide)='')
+            """)
+    int displayMarketScreen(Long id, String owner, String symbol, long revision, String decision, String summary);
+
     // Scalar projection bypasses a potentially stale managed agent in the current persistence context.
     @org.springframework.data.jpa.repository.Query("""
             select a.revision from TradingAgentEntity a

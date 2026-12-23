@@ -23,6 +23,131 @@ class ExecutionTelemetryTest {
         return new JdbcTemplate(ds);
     }
 
+    @Test void localDrillsCannotMoveObservedPercentilesOrInflateVenueRiskRejections() {
+        for (var mode : List.of(TradingMode.DEMO, TradingMode.LIVE)) {
+            var bus = new ExecutionPulse();
+            var settings = new TradingProperties(mode,true,60,false);
+            try (var meter = new ExecutionTelemetry(bus,settings,
+                    new TimingStore(db(),new ObjectMapper().findAndRegisterModules(),settings))) {
+                for (boolean paper : List.of(false,true)) {
+                    try (var scope=bus.begin(null,"alice",1L,"ETH-USDT-SWAP",false)) {
+                        if (paper) ExecutionSpan.paper();
+                        ExecutionSpan.stage("strategy", paper ? 950_000_000L : 2_000_000L);
+                        ExecutionSpan.finish("REJECTED","ENTRY_EXISTING_POSITION");
+                    }
+                    // No signal or recording. The span still contributes to the right phase window.
+                    try (var scope=bus.begin(null,"alice",2L,"ETH-USDT-SWAP",true)) {
+                        if (paper) ExecutionSpan.paper();
+                        ExecutionSpan.stage("features",paper ? 500_000_000L : 3_000_000L);
+                    }
+                }
+                var snapshot=meter.snapshot("alice",null);
+                var view=meter.report(snapshot,"READY","ACTIVE",snapshot.traces());
+                assertThat(view.source()).isEqualTo(mode.name());
+                assertThat(view.traces()).extracting(ExecutionTelemetry.Trace::source)
+                        .containsExactlyInAnyOrder(mode.name(),"SIMULATED");
+                assertThat(view.phases().get("strategy").p95()).isEqualTo(2.0);
+                assertThat(view.phases().get("features").p95()).isEqualTo(3.0);
+                assertThat(view.phases().get("protection").count()).isOne();
+                assertThat(view.counters()).containsEntry("risk_rejected",1L);
+                assertThat(view.simulation().phases().get("strategy").p95()).isEqualTo(950.0);
+                assertThat(view.simulation().phases().get("features").p95()).isEqualTo(500.0);
+                assertThat(view.simulation().phases().get("protection").count()).isOne();
+                assertThat(view.simulation().counters()).containsEntry("risk_rejected",1L);
+                assertThat(meter.snapshot("bob",null).simulation()).isNull();
+            }
+        }
+    }
+
+    @Test void paperOnlyIsNeverLabelledAsAnExchangeMeasurement() {
+        var bus = new ExecutionPulse();
+        try (var meter = new ExecutionTelemetry(bus,DEMO,
+                new TimingStore(db(),new ObjectMapper().findAndRegisterModules(),DEMO))) {
+            try (var scope = bus.begin(null,"alice",1L,"ETH-USDT-SWAP",false)) {
+                ExecutionSpan.paper();
+                ExecutionSpan.stage("strategy",27_000_000L);
+                ExecutionSpan.finish("SIMULATED", null);
+            }
+            bus.measureFor("alice","ai_research",33_000_000L);
+            bus.countFor("alice","ai_research_timeout");
+            var snapshot = meter.snapshot("alice",null);
+            assertThat(snapshot.counters()).containsEntry("ai_research_timeout",1L);
+            assertThat(snapshot.phases().get("ai_research").p95()).isEqualTo(33.0);
+            assertThat(snapshot.source()).isEqualTo("SIMULATED");
+            assertThat(snapshot.venue()).isEqualTo("DEMO");
+            assertThat(snapshot.phases().get("strategy").p95()).isEqualTo(27.0);
+            assertThat(meter.snapshot("bob",null).phases()).doesNotContainKey("strategy");
+        }
+    }
+
+    @Test void priceDeviationIsARejectedQuoteNotProofOfADelayLoss() {
+        var bus=new ExecutionPulse();
+        try (var meter=new ExecutionTelemetry(bus,DEMO,
+                new TimingStore(db(),new ObjectMapper().findAndRegisterModules(),DEMO))) {
+            try (var scope=bus.begin(null,"alice",1L,"ETH-USDT-SWAP",false)) {
+                ExecutionSpan.finish("REJECTED","ENTRY_SIGNAL_DRIFT");
+            }
+            assertThat(meter.snapshot("alice",null).counters()).containsEntry("signal_drift",1L)
+                    .containsEntry("expired",0L).containsEntry("stale",0L)
+                    .containsEntry("risk_rejected",0L).containsEntry("missed",0L);
+        }
+    }
+
+    @Test void strategyScreensAndOperationalInterruptionsAreNotRiskRejectionsOrMissedTrades() {
+        var bus = new ExecutionPulse();
+        try (var meter = new ExecutionTelemetry(bus,DEMO,
+                new TimingStore(db(),new ObjectMapper().findAndRegisterModules(),DEMO))) {
+            for (String reason : List.of("SKIP_NO_SETUP", "SKIP_OVEREXTENDED", "SKIP_NEWS_VETO",
+                    "SKIP_DIRECTION_AUDIT_UNAVAILABLE", "JOURNAL_COMMIT_FAILED", "ENTRY_AUTHORIZATION_CHANGED",
+                    "ENTRY_ACCOUNT_CHANGED", "DISPATCH_STOPPED", "CONFIRMATION_OVERFLOW", "TRADING_MODE_DISABLED",
+                    "SKIP_ENTRY_RISK", "SKIP_RISK_MIN_SIZE", "ENTRY_EXISTING_POSITION", "PAUSED_BELOW_MIN_SIZE",
+                    "SKIP_EXIT_PLAN", "ALTS_CORRELATION_GROUP_CAP", "ENTRY_SIGNAL_STALE", "MARKET_UNTRUSTED")) {
+                try (var scope = bus.begin(null,"alice",1L,"BTC-USDT-SWAP",false)) {
+                    if ("ALTS_CORRELATION_GROUP_CAP".equals(reason)) {
+                        ExecutionSpan.riskStart();
+                        ExecutionSpan.riskEnd();
+                    }
+                    ExecutionSpan.finish("REJECTED",reason);
+                }
+            }
+            try (var scope = bus.begin(null,"alice",1L,"BTC-USDT-SWAP",false)) {
+                ExecutionSpan.finish("SCREENED","SKIP_OVEREXTENDED");
+            }
+            try (var scope = bus.begin(null,"alice",1L,"BTC-USDT-SWAP",false)) {
+                ExecutionSpan.finish("EXCHANGE_REJECTED","EXCHANGE_CODE");
+            }
+            var snapshot=meter.snapshot("alice",null);
+            assertThat(snapshot.counters()).containsEntry("single_market_screen",1L)
+                    .containsEntry("strategy_skipped",3L).containsEntry("execution_blocked",7L)
+                    .containsEntry("risk_rejected",6L).containsEntry("exchange_rejected",1L)
+                    .containsEntry("expired",1L).containsEntry("stale",1L).containsEntry("missed",0L);
+            assertThat(snapshot.traces()).hasSize(20);
+            assertThat(snapshot.traces()).anyMatch(t -> "SCREENED".equals(t.status())
+                    && "SKIP_OVEREXTENDED".equals(t.reason()));
+            assertThat(meter.snapshot("bob",null).counters()).containsEntry("risk_rejected",0L)
+                    .doesNotContainKeys("single_market_screen","strategy_skipped","execution_blocked","exchange_rejected");
+        }
+    }
+
+    @Test void aConfirmedLateAuthorizationCountsOnlyIfItNeverReachedTheWire() {
+        var bus = new ExecutionPulse();
+        try (var meter = new ExecutionTelemetry(bus,DEMO,
+                new TimingStore(db(),new ObjectMapper().findAndRegisterModules(),DEMO))) {
+            for (boolean sent : List.of(false,true)) {
+                try (var scope=bus.begin(null,"alice",1L,"BTC-USDT-SWAP",false)) {
+                    ExecutionSpan.riskStart();
+                    ExecutionSpan.riskEnd();
+                    ExecutionSpan.committed(12_000);
+                    ExecutionSpan.approved();
+                    if (sent) ExecutionSpan.submitted();
+                    ExecutionSpan.finish("REJECTED","ENTRY_SIGNAL_STALE");
+                }
+            }
+            assertThat(meter.snapshot("alice",null).counters())
+                    .containsEntry("risk_rejected",0L).containsEntry("expired",2L).containsEntry("missed",1L);
+        }
+    }
+
     @Test void aPersistedIntentCanPrecedeTheRequestButCannotStartAMonotonicSignalTimer() {
         var bus = new ExecutionPulse();
         try (var meter = new ExecutionTelemetry(bus,DEMO,

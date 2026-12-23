@@ -177,6 +177,11 @@ public final class ExecutionSpan implements ExecutionPulse.Window {
         s.times.put("journalCommittedAt",Instant.now());
     }
 
+    static boolean paperFor(String owner) {
+        var span = ACTIVE.get();
+        return span != null && span.owner.equals(owner) && "SIMULATED".equals(span.source);
+    }
+
     static String measuredOwner() {
         var span = ACTIVE.get();
         return span == null ? ParallelApiWindow.parentOwner() : span.owner;
@@ -254,7 +259,7 @@ public final class ExecutionSpan implements ExecutionPulse.Window {
     private void publish() {
         if (decision == null && !times.containsKey("signalDetectedAt") && !times.containsKey("intentCreatedAt")
                 && "OBSERVED".equals(outcome)) {
-            collector.sample(owner, durations);
+            collector.sample(owner, source, durations);
             return;
         }
         var ms = new LinkedHashMap<String,Double>();

@@ -11,6 +11,8 @@ import com.example.quant.okxtrade.OkxApiRejectedException;
 import com.example.quant.okxtrade.OkxInstrumentRules;
 import com.example.quant.okxtrade.OkxOrderGateway;
 import com.example.quant.okxtrade.OkxPositionMode;
+import com.example.quant.realtime.event.MarketEvent.BookEvent;
+import com.example.quant.realtime.event.MarketEvent.BookLevel;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
@@ -757,7 +759,8 @@ class SingleSymbolLiveEntryTest {
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
-            "expired", "paused", "replaced", "revised", "lateExpired", "latePaused", "lateDisconnected", "approved"})
+            "expired", "paused", "replaced", "revised", "lateExpired", "latePaused", "lateDisconnected", "approved",
+            "lateBookDrift", "lateBookDepth", "lateBookUncertain", "lateBookUnavailable"})
     void originalQuoteOrAgentAuthorizationCanExpireInsideTheRealGatewayEvenWithAFreshBookAndMark(String scenario) {
         var mode = com.example.quant.config.TradingMode.DEMO;
         var settings = new com.example.quant.config.TradingProperties(mode, true, 60, false);
@@ -768,8 +771,19 @@ class SingleSymbolLiveEntryTest {
         var now = java.time.Instant.now();
         var clock = new java.util.concurrent.atomic.AtomicReference<>(now);
         var eventCurrent = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var bookChanged = scenario.startsWith("lateBook");
+        var wireBook = new java.util.concurrent.atomic.AtomicReference<BookEvent>();
+        if (bookChanged) {
+            doReturn(response(Map.of("asks", List.of(List.of("80001", "999")),
+                    "bids", List.of(List.of("80000", "999")), "ts", now.minusMillis(5).toEpochMilli())))
+                    .when(rest).publicGet(contains("/market/books"));
+        }
         var window = new SingleSymbolEntryRisk.SignalWindow(now, now.minusSeconds(4), now,
-                now.minusSeconds(15), 5, new BigDecimal("0.25"), clock::get, eventCurrent::get);
+                now.minusSeconds(15), 5, new BigDecimal("0.25"), clock::get, eventCurrent::get).watchBook(() -> {
+            if (wireBook.get() != null && "lateBookUnavailable".equals(scenario))
+                throw new IllegalStateException("offline");
+            return wireBook.get();
+        });
         var accounts = mock(com.example.quant.account.AccountSnapshotService.class);
         var positions = mock(com.example.quant.account.PositionSnapshotService.class);
         var ledger = mock(com.example.quant.ledger.LedgerPnlService.class);
@@ -805,7 +819,8 @@ class SingleSymbolLiveEntryTest {
         var inTransport = new java.util.concurrent.atomic.AtomicBoolean(false);
         when(agents.fixedApprovalRevision(1L,"wallet",SYMBOL)).thenReturn(java.util.Optional.of(agent.getRevision()));
         when(agents.fixedExecutionRevision(1L, "wallet")).thenAnswer(call -> switch (scenario) {
-            case "expired", "lateExpired", "lateDisconnected", "approved" -> java.util.Optional.of(7L);
+            case "expired", "lateExpired", "lateDisconnected", "approved", "lateBookDrift", "lateBookDepth",
+                    "lateBookUncertain", "lateBookUnavailable" -> java.util.Optional.of(7L);
             case "latePaused" -> inTransport.get() ? java.util.Optional.empty() : java.util.Optional.of(7L);
             case "revised" -> java.util.Optional.of(8L);
             default -> java.util.Optional.empty();
@@ -831,6 +846,14 @@ class SingleSymbolLiveEntryTest {
             inTransport.set(true);
             if ("lateExpired".equals(scenario)) clock.set(now.plusSeconds(2));
             if ("lateDisconnected".equals(scenario)) eventCurrent.set(false);
+            if (bookChanged) {
+                var best = new BookLevel(new BigDecimal("lateBookDrift".equals(scenario) ? "79000" : "80000"),
+                        new BigDecimal("0.1"));
+                var bids = "lateBookDepth".equals(scenario)
+                        ? List.of(best, new BookLevel(new BigDecimal("78000"), BigDecimal.TEN)) : List.of(best);
+                wireBook.set(new BookEvent(SYMBOL, bids, List.of(new BookLevel(new BigDecimal("80001"),
+                        BigDecimal.TEN)), null, now, now));
+            }
             call.<Runnable>getArgument(2).run();
             Map<String, Object> order = call.getArgument(1);
             submissions.add(order);
@@ -847,6 +870,15 @@ class SingleSymbolLiveEntryTest {
                             new SingleSymbolAiAdvisor.Signal("RULE", null, null), rules, List.of(10), false, window);
             if ("approved".equals(scenario)) {
                 assertDoesNotThrow(open);
+            } else if (bookChanged) {
+                String reason = switch (scenario) {
+                    case "lateBookDrift" -> "ENTRY_SIGNAL_DRIFT";
+                    case "lateBookDepth" -> "ENTRY_BOOK_DEPTH_CHANGED";
+                    default -> "ENTRY_BOOK_UNCONFIRMED";
+                };
+                assertTrue(assertThrows(SingleSymbolEntryRisk.SignalChanged.class, open)
+                        .getMessage().startsWith(reason));
+                verify(rest, times(1)).publicGet(contains("/market/books"));
             } else if (expired) {
                 assertTrue(assertThrows(SingleSymbolEntryRisk.SignalChanged.class, open)
                         .getMessage().contains("ENTRY_SIGNAL_STALE"));
@@ -877,7 +909,7 @@ class SingleSymbolLiveEntryTest {
         if ("approved".equals(scenario)) {
             verify(agents).flushRevision(agent);
             assertEquals(live.pending(agent).id(), submissions.get(0).get("clOrdId"));
-        } else if (expired) {
+        } else if (expired || bookChanged) {
             verify(agents, times(2)).flushRevision(agent);
             assertNull(agent.getPendingEntryJson());
         } else {

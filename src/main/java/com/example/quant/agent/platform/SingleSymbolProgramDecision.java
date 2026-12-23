@@ -36,7 +36,19 @@ class SingleSymbolProgramDecision {
     }
 
     record Decision(String direction, String skip, String reason, boolean maker, boolean range,
-                    boolean rangeReversionMode, double riskMultiplier) {}
+                    boolean rangeReversionMode, double riskMultiplier) {
+        // A market wake-up is an additional chance to find a setup between two regular
+        // evaluations. Unknown skips, data/audit failures and vetoes remain formal decisions.
+        boolean marketNotReady() {
+            if (direction != null || skip == null) return false;
+            return switch (skip) {
+                case "SKIP_CHOP_REGIME", "SKIP_OVEREXTENDED", "SKIP_COUNTER_4H", "SKIP_WEAK_GAP",
+                     "SKIP_COUNTER_TREND", "SKIP_MID_RANGE", "SKIP_NO_SETUP", "SKIP_FLOW_DIVERGENCE",
+                     "SKIP_BTC_ANCHOR", "SKIP_LOW_CONFLUENCE" -> true;
+                default -> false;
+            };
+        }
+    }
 
     Decision evaluate(TradingAgentEntity agent, String symbol, BigDecimal price, SymbolMarketView view,
                       BigDecimal atr, DirectionCandles candles, Instant now) {

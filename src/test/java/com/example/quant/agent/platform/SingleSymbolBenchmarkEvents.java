@@ -19,6 +19,20 @@ final class SingleSymbolBenchmarkEvents implements Events {
 
     // The timer-only reference on a current build uses the same approval query as its event counterpart.
     static void bindApproval(Scenario fixture) {
+        // A display-only write does not advance the execution revision. The H2 integration
+        // test verifies the actual conditional update. Keep this offline transport scoped too.
+        when(fixture.agents.displayMarketScreen(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyString()))
+                .thenAnswer(i -> {
+                    var account=fixture.all.get(i.getArgument(0));
+                    if (account==null) return 0;
+                    var a=account.a;
+                    return a.getUserName().equals(i.getArgument(1)) && a.getActiveSymbol().equals(i.getArgument(2))
+                            && a.getRevision()==i.<Long>getArgument(3) && a.getMode()==TradingAgentMode.SINGLE_SYMBOL
+                            && (a.getRunMode()==TradingAgentRunMode.AUTO || a.getRunMode()==TradingAgentRunMode.PAPER)
+                            && a.getArchivedAt()==null && a.getStatus()==TradingAgentStatus.RUNNING && !a.isExitOnly()
+                            && a.getPendingEntryJson()==null
+                            && (a.getActivePositionSide()==null || a.getActivePositionSide().isBlank()) ? 1 : 0;
+                });
         when(fixture.agents.fixedApprovalRevision(anyLong(),anyString(),anyString())).thenAnswer(i -> {
             var a = fixture.all.get(i.getArgument(0)).a;
             return a.getStatus() == TradingAgentStatus.RUNNING && a.getPendingEntryJson() == null

@@ -30,6 +30,8 @@ export function useLatency(path: string | null) {
   const venue = sessionStorage.getItem(modeKey);
   if (data !== undefined && (!data || !['DEMO', 'LIVE', 'DISABLED'].includes(data.venue) ||
     (venue && data.venue !== venue) || (['DEMO', 'LIVE'].includes(data.source) && data.source !== data.venue) ||
+    (data.simulation != null && (data.source === 'SIMULATED' || !data.simulation.phases || !data.simulation.counters ||
+      !Object.values(data.simulation.phases).every(Boolean))) ||
     !data.phases || !data.counters || !data.slippage || !Array.isArray(data.queues) || !Array.isArray(data.traces) ||
     !data.traces.every(row => row?.stages && row.timestamps) || !Object.values(data.phases).every(Boolean))) {
     return {...request, data: undefined, error: <Alert severity="error">{t('耗时数据与当前盘面不符或格式异常，已停止展示。')}</Alert>};

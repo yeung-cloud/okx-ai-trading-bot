@@ -210,12 +210,22 @@ class DirectionPreparationTest {
             when(resilience.sparePublicReads(any())).thenReturn(true);
             var arrived=new CountDownLatch(1);
             var release=new CountDownLatch(1);
+            var finished=new CountDownLatch(1);
+            var failure=new AtomicReference<Throwable>();
+            pulse.observe(new ExecutionPulse.Observer() {
+                @Override public void measure(String phase,long nanos) {
+                    if ("direction_warm".equals(phase)) finished.countDown();
+                }
+            });
             publicMarket.onFetch=() -> {
                 if (!Thread.currentThread().getName().startsWith("quant-direction")) return;
-                assertThat(AuthUserContext.currentUsername()).isEmpty();
                 arrived.countDown();
-                try { assertThat(release.await(5,TimeUnit.SECONDS)).isTrue(); }
-                catch (InterruptedException ex) { throw new AssertionError(ex); }
+                try {
+                    assertThat(AuthUserContext.currentUsername()).isEmpty();
+                    assertThat(release.await(5,TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException | RuntimeException | AssertionError ex) {
+                    failure.compareAndSet(null,ex);
+                }
             };
             warm.schedule(List.of(route));
             try {
@@ -225,6 +235,9 @@ class DirectionPreparationTest {
                 assertThat(publicMarket.reads.get()).isBetween(9,10);
             } finally {
                 release.countDown();
+                // The lane closes with shutdownNow. Finish the provider assertions before closing it.
+                assertThat(finished.await(2,TimeUnit.SECONDS)).isTrue();
+                assertThat(failure.get()).isNull();
             }
         }
     }

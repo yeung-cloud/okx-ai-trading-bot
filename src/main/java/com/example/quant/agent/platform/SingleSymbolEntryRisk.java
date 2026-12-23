@@ -2,11 +2,14 @@ package com.example.quant.agent.platform;
 
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.crypto.OkxRestClient;
+import com.example.quant.latency.ExecutionPulse;
 import com.example.quant.latency.ExecutionSpan;
 import com.example.quant.latency.ParallelApiWindow;
 import com.example.quant.okxtrade.OkxInstrumentRules;
 import com.example.quant.okxtrade.OkxPositionMode;
+import com.example.quant.okxtrade.OrderNotSubmittedException;
 import com.example.quant.pit.PointInTimeClock;
+import com.example.quant.realtime.event.MarketEvent;
 import com.example.quant.realtime.state.InMemoryMarketStateStore;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
@@ -197,28 +200,54 @@ final class SingleSymbolEntryRisk {
         SignalChanged(String message) { super(message); }
     }
 
+    enum MarketCheck { CURRENT, EXPIRED, UNTRUSTED, DRIFT }
+
     /** 新仓的方向信号有独立时效。重取可成交价格不能延长旧方向的寿命。 */
     record SignalWindow(Instant evaluatedAt, Instant priceAt, Instant bookAt, Instant minuteCloseAt,
-                        int ttlSeconds, BigDecimal maxDeviationPct, PointInTimeClock clock, BooleanSupplier eventCurrent) {
+                        int ttlSeconds, BigDecimal maxDeviationPct, PointInTimeClock clock, Supplier<MarketCheck> checkMarket,
+                        BooleanSupplier accountCurrent, Supplier<MarketEvent.BookEvent> latestBook) {
+        SignalWindow(Instant evaluatedAt, Instant priceAt, Instant bookAt, Instant minuteCloseAt,
+                     int ttlSeconds, BigDecimal maxDeviationPct, PointInTimeClock clock, BooleanSupplier eventCurrent) {
+            this(evaluatedAt, priceAt, bookAt, minuteCloseAt, ttlSeconds, maxDeviationPct, clock,
+                    () -> eventCurrent.getAsBoolean() ? MarketCheck.CURRENT : MarketCheck.EXPIRED, () -> true, null);
+        }
+
         SignalWindow(Instant evaluatedAt, Instant priceAt, Instant bookAt, Instant minuteCloseAt,
                      int ttlSeconds, BigDecimal maxDeviationPct, PointInTimeClock clock) {
             this(evaluatedAt, priceAt, bookAt, minuteCloseAt, ttlSeconds, maxDeviationPct, clock, () -> true);
         }
 
-        boolean fresh(Instant now) {
-            return InMemoryMarketStateStore.freshPrice(priceAt, now)
-                    && !evaluatedAt.isAfter(now) && !now.isAfter(evaluatedAt.plusSeconds(Math.max(1, ttlSeconds)))
-                    && (bookAt == null || freshBook(bookAt, now))
-                    && (minuteCloseAt == null || freshMinute(minuteCloseAt, now))
-                    && currentEventAvailable();
+        // Keep one account version from the first sizing read through final submission. A report
+        // or a disconnect between checking resting orders and setting leverage invalidates both.
+        SignalWindow watchAccount(ExecutionPulse events, String owner) {
+            long start = events.accountVersion(owner);
+            return new SignalWindow(evaluatedAt, priceAt, bookAt, minuteCloseAt, ttlSeconds, maxDeviationPct,
+                    clock, checkMarket, () -> events.accountVersion(owner) == start, latestBook);
         }
 
-        private boolean currentEventAvailable() {
+        SignalWindow watchBook(Supplier<MarketEvent.BookEvent> visible) {
+            return new SignalWindow(evaluatedAt, priceAt, bookAt, minuteCloseAt, ttlSeconds, maxDeviationPct,
+                    clock, checkMarket, accountCurrent, visible);
+        }
+
+        private void requireAccount(boolean orderCheck) {
+            if (accountCurrent.getAsBoolean()) return;
+            // Keep gateway rejections on the original order-error cooldown. Earlier read-only
+            // checks have not submitted anything and discard only this superseded decision.
+            if (orderCheck) throw new OrderNotSubmittedException("ENTRY_ACCOUNT_CHANGED", null);
+            throw new SignalChanged("ENTRY_ACCOUNT_CHANGED: 账户状态已变化，等待重新评估");
+        }
+
+        MarketCheck validate(Instant now) {
+            if (!InMemoryMarketStateStore.freshPrice(priceAt, now) || evaluatedAt.isAfter(now)
+                    || now.isAfter(evaluatedAt.plusSeconds(Math.max(1, ttlSeconds)))
+                    || bookAt != null && !freshBook(bookAt, now)
+                    || minuteCloseAt != null && !freshMinute(minuteCloseAt, now)) return MarketCheck.EXPIRED;
             try {
-                return eventCurrent != null && eventCurrent.getAsBoolean();
+                return java.util.Objects.requireNonNull(checkMarket.get());
             } catch (RuntimeException unavailable) {
-                // Keep a failed observation on the stale-signal path, even just after an intent commit.
-                return false;
+                // An observation failure after intent persistence still means no order went out.
+                return MarketCheck.EXPIRED;
             }
         }
 
@@ -230,10 +259,11 @@ final class SingleSymbolEntryRisk {
             return at != null && !at.isAfter(now) && at.isAfter(now.minusSeconds(60));
         }
 
-        // Only elapsed TTL is irreversible. Keep event, price and depth checks at their original boundaries.
+        // Stop a superseded account round at the next read boundary. Keep price and depth checks in place.
         void requireUnexpired() { remainingNanos(); }
 
         long remainingNanos() {
+            requireAccount(false);
             Instant expires = evaluatedAt.plusSeconds(Math.max(1, ttlSeconds));
             Instant now = clock.now();
             if (now.isAfter(expires)) {
@@ -243,7 +273,28 @@ final class SingleSymbolEntryRisk {
         }
 
         void requireCurrent(BigDecimal reference, BigDecimal executable) {
-            if (!fresh(clock.now())) throw new SignalChanged("ENTRY_SIGNAL_STALE: 方向信号或原行情过期，等待重新评估");
+            requireAccount(false);
+            requirePrice(reference, executable);
+        }
+
+        void requireSubmission(BigDecimal reference, BigDecimal executable) {
+            requireAccount(true);
+            requirePrice(reference, executable);
+        }
+
+        private void requirePrice(BigDecimal reference, BigDecimal executable) {
+            MarketCheck observation;
+            try {
+                observation = validate(clock.now());
+            } catch (RuntimeException unavailable) {
+                observation = MarketCheck.EXPIRED;
+            }
+            if (observation == MarketCheck.DRIFT)
+                throw new SignalChanged("ENTRY_SIGNAL_DRIFT: 最新交易价格偏离原方向信号，等待重新评估");
+            if (observation == MarketCheck.UNTRUSTED)
+                throw new SignalChanged("MARKET_UNTRUSTED: 行情连接或数据版本已变化，等待重新评估");
+            if (observation != MarketCheck.CURRENT)
+                throw new SignalChanged("ENTRY_SIGNAL_STALE: 方向信号或原行情过期，等待重新评估");
             if (maxDeviationPct != null && (reference == null || reference.signum() <= 0 || executable == null
                     || executable.subtract(reference).abs().compareTo(reference.multiply(maxDeviationPct).movePointLeft(2)) > 0)) {
                 throw new SignalChanged("ENTRY_SIGNAL_DRIFT: 交易所报价偏离原方向信号，等待重新评估");
@@ -253,9 +304,10 @@ final class SingleSymbolEntryRisk {
 
     private static final long BOOK_MAX_AGE_MS = 10_000;
 
-    record Book(BigDecimal entry, BigDecimal contracts, long timestamp, BigDecimal makerPrice) {
+    record Book(BigDecimal entry, BigDecimal contracts, long timestamp, BigDecimal makerPrice,
+                List<MarketEvent.BookLevel> prefix) {
         Book(BigDecimal entry, BigDecimal contracts, long timestamp) {
-            this(entry, contracts, timestamp, entry);
+            this(entry, contracts, timestamp, entry, List.of());
         }
         void requireFresh() { requireFreshTimestamp(timestamp, "ENTRY_BOOK_STALE"); }
     }
@@ -272,6 +324,7 @@ final class SingleSymbolEntryRisk {
         BigDecimal best = null;
         BigDecimal depth = BigDecimal.ZERO;
         BigDecimal previous = null;
+        var prefix = new ArrayList<MarketEvent.BookLevel>(5);
         for (JsonNode level : side) {
             BigDecimal price;
             BigDecimal quantity;
@@ -287,6 +340,7 @@ final class SingleSymbolEntryRisk {
             }
             if (best == null) best = price;
             if (price.subtract(best).abs().compareTo(best.multiply(slippagePct.movePointLeft(2))) > 0) break;
+            if (prefix.size() < 5) prefix.add(new MarketEvent.BookLevel(price,quantity));
             depth = depth.add(quantity);
             previous = price;
         }
@@ -301,7 +355,7 @@ final class SingleSymbolEntryRisk {
                 // fallback to best
             }
         }
-        var book = new Book(best, depth, row.path("ts").asLong(0), makerPrice);
+        var book = new Book(best, depth, row.path("ts").asLong(0), makerPrice, List.copyOf(prefix));
         book.requireFresh();
         return book;
     }

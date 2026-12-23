@@ -146,4 +146,3 @@ class BurstInvariants(unittest.TestCase):
         for after in ([],[dict(old[0],side="sell")],[dict(old[0],at=1)],[dict(old[0],posts=0)]):
             with self.subTest(data=after), self.assertRaises(ValueError):
                 aligned(old,after)
-

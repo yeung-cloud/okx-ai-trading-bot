@@ -319,6 +319,54 @@ test('order flow and calibration stay visible without replacing the slowest trad
   expect(errors).toEqual([]);
 });
 
+test('market screening stays separate from strategy, risk and missed orders in both locales', async ({page}) => {
+  const counters = {...report.counters, single_market_screen: 37, strategy_skipped: 9, execution_blocked: 3,
+    exchange_rejected: 2, signal_drift: 4, single_paper_quote_overflow: 6, single_paper_quote_unknown: 4, single_screen_projection_stale: 11};
+  const screened = {...trace, status: 'SCREENED', reason: 'SKIP_OVEREXTENDED', stages: {strategy: 0.7},
+    expectedBps: null, actualBps: null, timestamps: {signalDetectedAt: asOf, signalEvaluatedAt: asOf}};
+  const {errors} = await setup(page, {...report, counters, traces: [screened]});
+  await page.setViewportSize({width: 390, height: 844});
+  await page.goto(site + '/#/latency');
+  for (const [name, n] of [['行情预筛未通过', '37'], ['策略未通过', '9'], ['执行中断', '3'],
+    ['交易所拒单', '2'], ['报价偏离超限', '4'], ['风控拒绝', '5'], ['延迟错失', '1'], ['模拟保护报价溢出', '6'],
+    ['模拟保护报价不可核实', '4'], ['预筛摘要写入冲突', '11']]) {
+    const amount = page.getByText(name, {exact: true}).locator('..').locator('dd');
+    await expect(amount).toHaveText(n);
+    if (name === '行情预筛未通过' || name === '策略未通过') await expect(amount).not.toHaveClass(/text-warning/);
+  }
+  await page.getByText(symbol, {exact:true}).first().click();
+  await expect(page.getByText('行情预筛', {exact:true})).toBeVisible();
+  await expect(page.getByText('偏离过大防追高', {exact:true})).toBeVisible();
+  await fits(page);
+  await button(page, '切换到英文').click();
+  await expect(page.getByText('Market screens without a setup', {exact:true})).toBeVisible();
+  await expect(page.getByText('Risk rejections', {exact:true})).toBeVisible();
+  await expect(page.getByText('Price moved too far to chase', {exact:true})).toBeVisible();
+  await fits(page);
+  expect(errors).toEqual([]);
+});
+
+for (const [reason, zh, en] of [
+  ['ENTRY_BOOK_DEPTH_CHANGED', '滑点限制内的最新深度不足', 'Insufficient depth within the slippage limit'],
+  ['ENTRY_BOOK_UNCONFIRMED', '无法确认最新盘口深度', 'Latest book depth could not be verified'],
+  ['MARKET_UNTRUSTED', '行情连接或数据已失效', 'Market connection or data is no longer valid'],
+]) {
+  test('explain final quote rejection ' + reason + ' without reporting an expiry', async ({page}) => {
+    const rejected = {...trace, status: 'REJECTED', reason, stages: {risk_local: 0.7},
+      expectedBps: null, actualBps: null, timestamps: {signalDetectedAt: asOf, signalEvaluatedAt: asOf}};
+    const {errors} = await setup(page, {...report, traces: [rejected]});
+    await page.setViewportSize({width: 390, height: 844});
+    await page.goto(site + '/#/latency');
+    await page.getByText(symbol, {exact:true}).first().click();
+    await expect(page.getByText(zh, {exact:true})).toBeVisible();
+    await fits(page);
+    await button(page, '切换到英文').click();
+    await expect(page.getByText(en, {exact:true})).toBeVisible();
+    await fits(page);
+    expect(errors).toEqual([]);
+  });
+}
+
 test('prefetch counts are distinct from on-demand reads and survive a locale switch', async ({page}) => {
   const {errors} = await setup(page, {...report,
     phases: {...report.phases, direction_warm: report.phases.ack, direction_read: report.phases.signal_submit},
@@ -384,3 +432,45 @@ test('market depth shows fifty-level reuse as part of the WebSocket count and di
   expect(errors).toEqual([]);
 });
 
+test('switch between venue and PAPER phase measurements without changing terminal, data or queue', async ({page}) => {
+  const simulation = {phases: {strategy: {...report.phases.ack, count: 1, p50: 950, p90: 950, p95: 950,
+    p99: 950, max: 950, mean: 950, timeouts: 0, distribution: [0,0,0,0,0,0,0,0,1,0]}},
+    counters: {risk_rejected: 67}};
+  const {errors, requested} = await setup(page, {...report, simulation});
+  await page.setViewportSize({width: 360, height: 800});
+  await page.goto(site + '/#/latency');
+  const control = page.getByRole('group', {name: '执行样本来源'});
+  const main = control.getByRole('button', {name:'盘面执行'});
+  const local = control.getByRole('button', {name:'PAPER 演练'});
+  await expect(main).toHaveAttribute('aria-pressed','true');
+  const histogram = page.getByRole('figure', {name: '耗时分布'});
+  await expect(histogram).toContainText('77 ms');
+  await expect(histogram).not.toContainText('950 ms');
+  const risks = page.getByText('风控拒绝',{exact:true}).locator('..');
+  await expect(risks).toContainText('5');
+  await local.click();
+  await expect(local).toHaveAttribute('aria-pressed','true');
+  await expect(histogram).toContainText('950 ms');
+  await expect(histogram).not.toContainText('77 ms');
+  await expect(risks).toContainText('67');
+  await expect(page.getByText('events',{exact:true})).toBeVisible();
+  await expect(page.getByText('+0.85 bps',{exact:true})).toBeVisible();
+  await expect(page.getByText('ETH-USDT-SWAP',{exact:true})).toBeVisible();
+  await fits(page);
+  await button(page,'切换到英文').click();
+  await expect(button(page,'PAPER drill')).toHaveAttribute('aria-pressed','true');
+  await button(page,'Venue execution').click();
+  await expect(page.getByRole('figure',{name:'Latency distribution'})).toContainText('77 ms');
+  await expect(page.getByText('950 ms',{exact:true})).toHaveCount(0);
+  await fits(page);
+  expect(requested).toEqual([null]);
+  expect(errors).toEqual([]);
+});
+
+test('a malformed PAPER timing group cannot become an exchange observation', async ({page}) => {
+  const {errors} = await setup(page, {...report, simulation:{phases:{strategy: null},counters:{}}});
+  await page.goto(site + '/#/latency');
+  await expect(page.getByText('耗时数据与当前盘面不符或格式异常，已停止展示。')).toBeVisible();
+  await expect(page.getByText('14 ms', {exact: true})).toHaveCount(0);
+  expect(errors).toEqual([]);
+});

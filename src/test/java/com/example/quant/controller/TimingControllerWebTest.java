@@ -66,6 +66,35 @@ class TimingControllerWebTest {
         }
     }
 
+    @Test void reportsDrillsAlongsideVenueResultsWithoutPoolingTheirSamplesOrCounts() throws Exception {
+        authorize("SourceCheck");
+        try (var scope = pulse.begin(null,"SourceCheck",1L,"BTC-USDT-SWAP",false)) {
+            ExecutionSpan.paper();
+            ExecutionSpan.signal("drill","BTC-USDT-SWAP",Instant.now(),null,null);
+            ExecutionSpan.stage("strategy",800_000_000L);
+            pulse.count("api_timeout");
+            ExecutionSpan.finish("REJECTED","ENTRY_EXISTING_POSITION");
+        }
+        try (var scope = pulse.begin(null,"SourceCheck",2L,"BTC-USDT-SWAP",false)) {
+            ExecutionSpan.signal("observed","BTC-USDT-SWAP",Instant.now(),null,null);
+            ExecutionSpan.stage("strategy",3_000_000L);
+            ExecutionSpan.finish("SCREENED","SKIP_OVEREXTENDED");
+        }
+        mvc.perform(get(URL).header("Authorization","Bearer fixture").header("X-Quant-Environment","DEMO"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.traces.length()").value(2))
+                .andExpect(jsonPath("$.venue").value("DEMO"))
+                .andExpect(jsonPath("$.source").value("DEMO"))
+                .andExpect(jsonPath("$.phases.strategy.count").value(1))
+                .andExpect(jsonPath("$.phases.strategy.p95").value(3.0))
+                .andExpect(jsonPath("$.counters.risk_rejected").value(0))
+                .andExpect(jsonPath("$.counters.timeout").value(0))
+                .andExpect(jsonPath("$.counters.single_market_screen").value(1))
+                .andExpect(jsonPath("$.simulation.phases.strategy.count").value(1))
+                .andExpect(jsonPath("$.simulation.phases.strategy.p95").value(800.0))
+                .andExpect(jsonPath("$.simulation.counters.timeout").value(1))
+                .andExpect(jsonPath("$.simulation.counters.risk_rejected").value(1))
+                .andExpect(jsonPath("$.simulation.counters.single_market_screen").doesNotExist());
+    }
     @Test void backgroundFillDeliveryCanReadTheSameSchemaAsTheLatencyPage() {
         org.springframework.test.util.ReflectionTestUtils.invokeMethod(relay, "drain");
         assertThat(db.queryFailures.get()).isZero();

@@ -290,12 +290,17 @@ docker compose --env-file .env logs --tail=100 app
 | `#/performance` 与 `#/replay` | 区分预期与实付成本、真实观测与假设成交。用决策编号关联时间轴，按决策时刻回看可见数据。 |
 | `#/latency` 定位延迟 | [性能监控](src/main/java/com/example/quant/latency) 展示当前盘连接、线程队列、保护、研究、超时和拒绝，分阶段统计最近至多 1,024 条样本。分位数不能相加。受理往返包含网络时间，成交时钟未经校准时单列。未知项显示为空，错失数只含能够确认的机会。 |
 
-固定合约保留 2 秒定时兜底。启用行情订阅后，WebSocket 事件可提前唤醒策略。收盘确认、预热、冷却、原信号期限、报价偏差和限流继续生效。断流或状态不可信须先恢复核验。多标的扫描独立调度，保护与回报优先。报价、账户与订单的最终复核仍可能访问交易所。提交状态不明时先按原客户订单号对账，禁止直接重发。
+[基础配置](src/main/resources/application.yml)中，固定合约自动评估 `QUANT_SINGLE_SYMBOL_ENABLED` 和实时行情订阅 `QUANT_REALTIME_WS_ENABLED` 默认均关闭。运行环境可以覆盖默认值。固定合约启用后仍有 2 秒定时兜底。订阅实时行情后，事件可以提前唤醒策略。两项都不授予交易权限。多标的扫描独立调度，保护与回报优先。
 
+- [固定合约调度](src/main/java/com/example/quant/agent/platform/SingleSymbolEventDispatch.java)将待开仓和持仓保护分开。两条队列各自最多容纳 512 个任务，每个账户每条队列最多 32 个。收盘确认、预热、冷却、信号期限、报价偏差和限流继续生效。断流或状态不可信时先恢复核验。
+- 额外的[行情预筛](src/main/java/com/example/quant/agent/platform/SingleSymbolProgramDecision.java)只在原冷却结束后评估。行情过度偏离、尚无入场形态等明确未形成信号的结果记为 `MARKET_SCREEN`，不挤掉下一次定时评估。Agent 运行记录与 Journal 保留原因，已启用的方向审计照常执行。正式策略跳过仍按原规则冷却 60 秒。预筛不会解除已有冷却、审计失败或任何风险限制。
+- 在[开仓复核](src/main/java/com/example/quant/agent/platform/SingleSymbolEntryRisk.java)中，从首次核算可用余额到最终提交都校验同一账户的状态版本。账户事件或断线导致版本变化时，旧授权失效。只读阶段等待新的行情重新评估，网关报错仍保留原有的 10 秒冷却。报价、账户与订单的最终复核仍可能访问交易所。提交状态不明时先按原客户订单号对账，禁止直接重发。
+- 固定合约新增委托在发送前[核对最新可见盘口](src/main/java/com/example/quant/agent/platform/SingleSymbolBookConfirmation.java)。事件和定时兜底都按原价格上限复核新到的报价与成交。市价单看当前可成交侧，挂单看按价格精度取整后的被动报价。若五档变化后无法确认原委托数量，每次尝试最多在进入发送回调前补查一次 50 档，回调内不发起额外网络请求。深度不足或无法核实就作废本轮，不改价、改量或延长有效期。
 - 启用原有方向引擎时，[后台准备](src/main/java/com/example/quant/agent/platform/DirectionPreparation.java) 按账户、盘面与绑定版本轮换固定合约和 BTC 的公开数据。有空余限流额度时，每轮至多尝试 4 次预读。只在决策时采用已到达、连续、已收盘且仍有效的 K 线。未命中走原查询，持仓保护不等待预读。监控中分别查看预读、首次采用、按需查询和核验失败次数。
-- 设置 `QUANT_REALTIME_WS_ENABLED=true` 后，[扫描初筛](src/main/java/com/example/quant/crypto/filter/OrderBookPrefilter.java) 可用两条额外的公开 `books` 连接，每条为至多 20 个候选预读[深度](src/main/java/com/example/quant/realtime/ws/ScanOrderBook.java)。上限只约束预读，不缩减合约准入范围。候选计划 10 分钟未更新即失效。确认订阅后 10 秒未收到首帧、75 秒无更新或序列断档时，该连接的盘口失效。交易所观测和本机接收都须在 250 毫秒以内。本地深度不足或不可信时走原 REST 检查。预读本身不触发订单，最终实时复核仍独立执行。
-- 本地 `PAPER` 演练按已观测的逐笔或最新价检查止盈止损。行情在保护任务排队期间越过冻结边界又回到原位时，可按触及时已可见、仍有效且属于本次持仓的报价模拟结算。冷却从处理时间起算。该结果不能证明交易所实际成交。
-- 时间轴区分扫描轮次、发现信号、开始评估和创建委托意图。手动委托可能早于当前评估，没有观测到信号的保护操作不计算“信号至提交”耗时。查看交易所受理或成交时，先确认数据来源和时钟状态。
+- 设置 `QUANT_REALTIME_WS_ENABLED=true` 后，[扫描初筛](src/main/java/com/example/quant/crypto/filter/OrderBookPrefilter.java) 可用两条额外的公开 `books` 连接，每条为至多 20 个候选预读[深度](src/main/java/com/example/quant/realtime/ws/ScanOrderBook.java)。上限只约束预读，不缩减合约准入范围。候选计划 10 分钟未更新即失效。确认订阅后 10 秒未收到首帧、75 秒无更新或序列断档时，该连接的盘口失效。交易所观测和本机接收都须在 250 毫秒以内。本地深度不足或不可信时走原 REST 检查。同时有 4 个 REST 读取占用工作线程时，剩余候选继续检查新到的本地盘口。等待限流额度时也会复查，未取得额度不会发出请求。初筛结果仍按原候选顺序返回。预读本身不触发订单，最终实时复核仍独立执行。
+- 本地 `PAPER` 演练按接收顺序检查逐笔或最新价。止盈、止损先后触及时，以本次持仓最早可核实且处理时仍有效的触价为准。标记价和 K 线极值不代替成交报价。每组待处理报价保留前 2,048 条，另留 128 个位置记录后续极值。溢出会计数，持续过载时无法保证还原全部路径。冷却从处理时间起算。模拟结算不能证明交易所实际成交。
+- 本地 `PAPER` 演练耗时标记为 `SIMULATED`。同一账户还有交易所观测时，可切换来源分别查看两组分布。模拟盘和实盘使用各自的后端。演练记录不能确认交易所下单、补齐其成交或改变其滑点。
+- [性能监控](frontend/src/pages/research/LatencyPage.tsx)分别列出行情预筛、策略未通过、报价偏离、执行中断、风控拒绝和交易所拒单。只有通过风控、授权已落库且因过期未提交的信号才计为延迟错失。时间轴区分扫描轮次、发现信号、开始评估和创建委托意图。手动委托可能早于当前评估，没有观测到信号的保护操作不计算“信号至提交”耗时。查看交易所受理或成交时，先确认数据来源和时钟状态。
 - `quant.research.scout-enabled`、`quant.research.enabled`、`quant.research.shadow-enabled` 默认开启。影子订单流还要求交易所环境和实时 WebSocket 开启。BTC、ETH 优先，其他合约按分钟轮换，总计至多 24 个。按 5 秒窗口更新 OFI、归一化与多档 OFI、CVD 和 Z 分数。缺真实盘口时不得把普通 K 线当作逐事件深度。
 - `quant.research.evidence-file` 可指向本盘授权的只读 JSON，结构见 [ResearchInputs](src/main/java/com/example/quant/research/ResearchInputs.java) 中的 `mappings`、`chain`、`news`。文件上限 512 KiB。`quant.research.blockscout-enabled` 与 `quant.research.ai-enabled` 默认关闭。AI 还需通过 `quant.research.ai-grants` 显式匹配 `owner`、`venue`、`profileId`、`model` 和已启用的授权配置。没有外部证据时仅注明缺失。既有下架安全检查仍执行。
 - 图表复用 Lightweight Charts 和 ECharts。离线导入支持本地 Binance UM 压缩包、CCXT 公开行情和 OpenBB 宏观序列导出。来源与接收时间需保留，其他交易所数据不能替代 OKX 执行证据。运行 `PYTHONPATH=quant-research python3 -B -m quant_lab ingest --help` 可查看输入约束。
@@ -304,7 +309,13 @@ docker compose --env-file .env logs --tail=100 app
 
 ## 隔离回放与专项验证
 
-在独立的可销毁工作副本中从仓库根目录执行，使用无交易凭据的干净环境。准备本地缓存的 Maven 依赖、Python 研究依赖、前端依赖、Node 22 和 Playwright Chromium。可通过 `CHROME_PATH` 指向已安装的 Chrome。后端只在临时目录用内存 H2 测试。浏览器测试拦截请求并使用本地构建。无需启动应用服务。
+在独立的可销毁工作副本中从仓库根目录执行，使用无交易凭据的干净环境。准备本地缓存的 Maven 依赖、Python 研究依赖、前端依赖、支持 `--experimental-strip-types` 的 Node 22（本次测试使用 22.23.1）和 Playwright Chromium。可通过 `CHROME_PATH` 指向已安装的 Chrome。后端只在临时目录用内存 H2 测试。浏览器测试拦截请求并使用本地构建。无需启动应用服务。
+
+固定合约的预算上限、可用资金和最终风控继续分别核验。完成条件委托、持仓和普通订单检查后，绑定账户路径并发读取盘口、风险档位和标记价。按实际取整张数选档，提交前再次检查信号。开仓读取受剩余信号时限约束，提交后的对账不受该时限截断。时间轴将这组并发读取列为一个阶段。
+
+只有需要测量公网查询时才在下方隔离构建前设置 `export OKX_PUBLIC_QUOTE_PROFILE=1`。[公开查询专项](src/test/java/com/example/quant/agent/platform/PublicQuoteProfile.java) 只对 BTC、ETH 发起无凭据的 OKX 公开请求。默认测试不会执行它。排除预热轮 `-1` 后，`PUBLIC_ONLY` 各列依次是轮次、合约、请求分组、合计纳秒、盘口纳秒、标记价纳秒、档位纳秒、标记价与盘口时间戳之差（毫秒）。这些读数不含订单提交。
+
+还可在下方构建前单独设置 `export OKX_PUBLIC_FEED_PROFILE=--public-only`，用[公开订阅](scripts/research/PublicFeedProfile.java)观察 BTC、ETH 约 185 秒，输出原始时间差、时钟采样和本地耗时。改用 `--public-scan` 会观察 40 个高成交额样本约 125 秒，然后将本地盘口可用状态交给[离线初筛对照](scripts/research/PrefilterArrivalProfile.java)。整轮扫描结束时才可使用该轮观测。回放采用固定模拟报价，缺失时为每次 REST 模拟 180 毫秒等待。40 个样本仅用于压力测试。两个选项默认均关闭，只访问无需凭据的公开接口。
 
 如需额外运行两个本地模拟专项，在执行下列命令前设置 `export OKX_LOCAL_PROFILES=1`。第一个用两个独立 JVM 竞争一次性授权，临时 H2 只监听回环地址。第二个在模拟盘口上对照 40 个候选的初筛结果与耗时。两者都不访问交易所，也无法验证生产 MySQL 锁或真实网络。
 
@@ -312,6 +323,7 @@ docker compose --env-file .env logs --tail=100 app
 PYTHONPATH=quant-research python3 -B -m unittest discover -s quant-research -v
 (
   set -eu -o pipefail
+  repo="$PWD"
   work=$(mktemp -d)
   tar --exclude='.env*' --exclude='*.pem' --exclude='*.key' -cf - pom.xml src | tar -xf - -C "$work"
   cd "$work"
@@ -320,7 +332,7 @@ PYTHONPATH=quant-research python3 -B -m unittest discover -s quant-research -v
     SPRING_DATASOURCE_URL="$db" MYSQL_URL="$db" SPRING_DATASOURCE_DRIVER_CLASS_NAME=org.h2.Driver \
     JAVA_TOOL_OPTIONS='-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1 -Dhttp.nonProxyHosts=localhost|127.*|[::1]' \
     mvn -B -ntp -o package
-  if [[ "${OKX_LOCAL_PROFILES:-0}" == 1 ]]; then
+  if [[ "${OKX_LOCAL_PROFILES:-0}" == 1 || "${OKX_PUBLIC_QUOTE_PROFILE:-0}" == 1 || -n "${OKX_PUBLIC_FEED_PROFILE:-}" ]]; then
     classpath=$(python3 -B - <<'PY'
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -329,9 +341,23 @@ print(xml.find(".//property[@name='java.class.path']").get("value"))
 PY
 )
     local_java=(env -i HOME="$work" PATH="$PATH" LANG=C.UTF-8 java -Xmx512m
-      -Djava.io.tmpdir="$work" -Duser.home="$work" -cp "$classpath")
-    "${local_java[@]}" -Dh2.bindAddress=127.0.0.1 com.example.quant.agent.journal.JournalProcessProfile
-    "${local_java[@]}" -Djdk.attach.allowAttachSelf=true com.example.quant.realtime.ws.ScanDepthIntegrationTest
+      -Djava.io.tmpdir="$work" -Duser.home="$work" -cp "$work:$classpath")
+    if [[ "${OKX_LOCAL_PROFILES:-0}" == 1 ]]; then
+      "${local_java[@]}" -Dh2.bindAddress=127.0.0.1 com.example.quant.agent.journal.JournalProcessProfile
+      "${local_java[@]}" -Djdk.attach.allowAttachSelf=true com.example.quant.realtime.ws.ScanDepthIntegrationTest
+    fi
+    if [[ "${OKX_PUBLIC_QUOTE_PROFILE:-0}" == 1 ]]; then
+      "${local_java[@]}" com.example.quant.agent.platform.PublicQuoteProfile --public-only
+    fi
+    if [[ -n "${OKX_PUBLIC_FEED_PROFILE:-}" ]]; then
+      env -i HOME="$work" PATH="$PATH" LANG=C.UTF-8 javac -proc:none -cp "$classpath" -d "$work" \
+        "$repo"/scripts/research/{PublicFeedProfile,PrefilterArrivalProfile}.java
+      echo "$work/feed.log"
+      "${local_java[@]}" com.example.quant.realtime.ws.PublicFeedProfile "$OKX_PUBLIC_FEED_PROFILE" > feed.log
+      if [[ "$OKX_PUBLIC_FEED_PROFILE" == --public-scan ]]; then
+        "${local_java[@]}" com.example.quant.agent.market.PrefilterArrivalProfile feed.log
+      fi
+    fi
   fi
 )
 (cd frontend && npm test && npm run build && npm run test:browser)
@@ -359,6 +385,20 @@ python3 -B -m quant_v21 compare before after paired-report
 python3 -B -m quant_v21 verify paired-report
 ```
 
+**短窗口能否赶上提交**。[交叉试验](scripts/research/measure_entry_windows.py)用同一份冻结代码和当前源码，分别在独立 JVM 中运行[固定合约策略](scripts/research/TimedEntryWindow.java)。只需要冻结的 V1 Java 清单和归档、仓库内的测试数据及已缓存的离线构建依赖。给每次运行选一个新目录名。复验会核对源码、测试驱动、原始样本和报告。
+
+```bash
+export PYTHONPATH=quant-research
+python3 -B -m unittest discover -s scripts/research -p test_measure_entry_windows.py -v
+python3 -B scripts/research/measure_entry_windows.py run timed-windows
+python3 -B scripts/research/measure_entry_windows.py verify timed-windows
+```
+
+模拟 ETH 合约窗口持续 100、250、500、1,000、2,000 或 5,000 毫秒，交叉 5 个轮询起点和每次请求 10、25、50 或 100 毫秒的等待。资格用实际策略校验，每次只允许一个尝试。窗口结束时让盘口移出原价格范围，不重复触发。记录见 `.data/quant-lab/timed-windows/`。
+
+- 先看 `evaluatedInTime`，再看 `IN_TIME`。在窗口内开始评估、风控批准、在窗口内实际模拟提交是三个不同结果。撤回后提交列为 `AFTER_WITHDRAWAL`，当前版只要出现一次就会让校验失败。
+- 此次本地每版 120 个样本，准时模拟提交从 38 增至 70。最快一组每次等待 10 毫秒，100 毫秒的窗口仍未赶上。固定合约一次正常路径的 18 项外部等待可重叠为 11 轮。每轮 50 毫秒时，仅外部等待就超过 500 毫秒。真实网络、交易所受理、排队及成交均未验证。
+
 [影子对照](quant-research/quant_v2/compare.py) 分别编译冻结版和当前版的组合计算，逐字节复核两者的全部预测与完整报告。[冻结源码](quant-research/quant_v2/reference/ShadowPortfolio.java.txt) 只用于离线复验。当前算法仅统计不重叠的 30 分钟 BTC、ETH 配对样本。没有同一时点的配对时，相关性标为未知。两套源码清单分别见 `compare.json` 的 `isolatedResearchRun` 和 `javaSourceComparison.currentResearchRun`。
 
 复验 [OKX 公开历史数据](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-historical-market-data) 时，将[输入清单](quant-research/quant_v21/archive_depth.py)中 15 个 BTC、ETH 永续合约日压缩包原样放在 `.data/quant-lab/20261222-public-depth/`。提取器校验文件指纹，按 400 档盘口的 UTC 和逐笔成交的 UTC+8 分别划分交易日。下面的命令还需上文的冻结 Java 基线与 2026 年 1 月分钟线归档。
@@ -371,6 +411,26 @@ python3 -B -m quant_v21.depth verify depth-input depth-replay
 ```
 
 [盘口回放](quant-research/quant_v21/depth.py)按文件顺序重建 11 段历史，核验滚动特征与固定时点决策。在每段的 5 秒窗口内，用理想的 2 秒定时点对照逐帧结果，连续同方向获准的观察归为一段。每次观察重置模拟账户，多帧通过不等于多笔订单。归档缺实时接收时钟和序号，标记价以最新成交价代替。排队位置、交易所受理、成交与实际滑点均未验证。
+
+[扩展采样](quant-research/quant_v21/survey.py)覆盖全部 11 段各 15 分钟的历史。每个非空的 100 毫秒区间取首个真实盘口，另取每 2 秒的理想定时点。每次评估重置模拟时钟和账户，只用当时可见的盘口、成交与已收盘 K 线。未取得首帧、缺成交和成交过期均单列。连续获准的采样点只能说明观察到的区间，不能据此推断两点间的价格变化、百毫秒内漏检数或实际成交数。
+
+```bash
+export PYTHONPATH=quant-research
+python3 -B -m quant_v21.survey prepare depth-input depth-calendar
+python3 -B -m quant_v21.survey verify-input depth-input depth-calendar
+python3 -B -m quant_v21.survey run depth-calendar depth-survey
+python3 -B -m quant_v21.survey verify depth-calendar depth-survey
+python3 -B -m quant_v21.focus run depth-input depth-calendar depth-survey depth-focus
+python3 -B -m quant_v21.focus verify depth-input depth-calendar depth-survey depth-focus
+```
+
+[逐帧复核](quant-research/quant_v21/focus.py)回看所有仅事件采样命中的区间，覆盖前后两个定时点及其间每次归档盘口更新。`depth-focus/report.json` 提供三套独立证据。
+
+1. `localMs` 每个时点重置账户，对比同一输入的方向、风控、仓位、止盈止损与本地耗时。
+2. `continuous` 在相邻定时点之间保留同一 Agent 状态和冷却，分别设为左端、左端至首个合格事件的中点、首个合格事件、右端到期。模拟时钟逐帧推进，确认较早的不合格行情不会挡住原定时机会。
+3. `paced` 按原归档间隔投放行情，用单调时钟记录实际抵达、模拟提交与初次保护。等待两版各完成 5 次保护核对后再比较分批止盈状态。
+
+后两组在首笔模拟提交或右侧定时点结束开仓测试。四种初始状态不能相加当作四笔独立交易。样本按事后结果选择，不含仅由成交触发的决策、真实网络或 Maker 排队成交，不可推算全市场捕获率。
 
 [对照工具](quant-research/quant_v21) 将原始样本、摘要与校验值保存在 `.data/quant-lab/`。两边复用同一测试驱动，`soak` 持续 1,805 秒。固定时点对照和额外短暂窗口分开统计。`paired-report/report.json` 中的 V1、V2 分别表示冻结执行器、当前执行器。历史分钟线配合模拟盘口不能证明真实订单流、交易所受理耗时、实际成交或跨实例 MySQL 锁行为。不要把模拟结果作为实盘授权。
 
