@@ -76,22 +76,22 @@ export function AutoTradeRecordList() {
             <div key={item.id} className="rounded-[20px] border border-line bg-raised p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded-full bg-[#16382B] px-3 py-0.5 text-[12px] font-semibold text-[#D6EE8A]">
+                  <span className="rounded-md bg-accent-soft px-2.5 py-0.5 text-[12px] font-semibold text-accent-ink">
                     {item.agentName}
                   </span>
-                  <span className="text-[15px] font-semibold text-ink">{item.symbol}</span>
+                  <span className="font-mono text-[15px] font-semibold text-ink">{item.symbol}</span>
                   <span
                     className={cn(
-                      'rounded-full px-2.5 py-0.5 text-[11px] font-semibold',
-                      item.direction === 'LONG' ? 'bg-emerald-500/15 text-up' : 'bg-rose-500/15 text-down',
+                      'rounded-md px-2 py-0.5 text-[11px] font-semibold',
+                      item.direction === 'LONG' ? 'bg-up-soft text-up' : 'bg-down-soft text-down',
                     )}
                   >
                     {item.direction}
                   </span>
                   <span
                     className={cn(
-                      'rounded-full px-2.5 py-0.5 text-[11px] font-semibold',
-                      item.status === 'OPEN' ? 'bg-[#D6EE8A] text-[#13261B]' : 'bg-sunken text-muted',
+                      'rounded-md px-2 py-0.5 text-[11px] font-semibold',
+                      item.status === 'OPEN' ? 'bg-up-soft text-up' : 'bg-sunken text-muted',
                     )}
                   >
                     {item.status === 'OPEN' ? t('持仓中') : t('已平仓')}

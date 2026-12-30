@@ -85,7 +85,7 @@ export function RuntimeStatusBar() {
         onClick={() => setOpen((value) => !value)}
       >
         <Activity size={16} />
-        {needsAttention ? <i className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-down" /> : null}
+        {needsAttention ? <i className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-warning md:hidden" /> : null}
       </button>
       {open ? (
         <>

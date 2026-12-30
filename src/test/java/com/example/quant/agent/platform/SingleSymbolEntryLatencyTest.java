@@ -56,7 +56,7 @@ class SingleSymbolEntryLatencyTest {
         var pulse = new ExecutionPulse();
         var config = new TradingProperties(TradingMode.DEMO, true, 60, false);
         var empty = mapper.valueToTree(Map.of("code", "0", "data", List.of()));
-        var first = new CountDownLatch(3);
+        var first = new CountDownLatch(4);
         var callers = ConcurrentHashMap.<Thread>newKeySet();
         when(rest.privateGet(anyString())).thenAnswer(call -> {
             String path = call.getArgument(0);
@@ -67,7 +67,7 @@ class SingleSymbolEntryLatencyTest {
                 long start = System.nanoTime();
                 Thread.sleep(15);
                 ExecutionSpan.stage("api", System.nanoTime() - start);
-                if (reject && path.contains("ordType=twap&")) throw new IllegalStateException("injected");
+                if (reject && path.contains("ordType=trigger&")) throw new IllegalStateException("injected");
             }
             return empty;
         });
@@ -79,19 +79,20 @@ class SingleSymbolEntryLatencyTest {
                 ExecutionSpan.riskEnd();
             }
             assertTrue(callers.contains(Thread.currentThread()));
-            assertTrue(callers.size() >= 3);
+            assertTrue(callers.size() >= 4);
             var times = telemetry.snapshot("alice", null).phases();
             assertTrue(times.containsKey("risk_algo_wall"), times.keySet().toString());
             double wall = times.get("risk_algo_wall").mean();
             double batches = 0;
-            for (int i = 1; i <= (reject ? 2 : 3); i++) {
+            for (int i = 1; i <= (reject ? 1 : 2); i++) {
                 var phase = times.get("risk_algo_" + i);
                 assertEquals(1, phase.count());
                 batches += phase.mean();
             }
-            assertEquals(!reject, times.containsKey("risk_algo_3"));
+            assertEquals(!reject, times.containsKey("risk_algo_2"));
+            assertFalse(times.containsKey("risk_algo_3"));
             assertTrue(batches <= wall);
-            assertTrue(times.get("api").mean() >= (reject ? 30 : 45));
+            assertTrue(times.get("api").mean() >= (reject ? 15 : 30));
             assertTrue(times.get("api").mean() <= wall);
             assertEquals(times.get("risk_total").mean(),
                     times.get("risk_local").mean() + times.get("api").mean(), 0.00001);
@@ -155,7 +156,7 @@ class SingleSymbolEntryLatencyTest {
             String path = call.getArgument(0);
             if (path.contains("/orders-algo-pending?")) {
                 assertTrue(seen.add(path.split("ordType=")[1].split("&")[0]));
-                assertTrue(active.incrementAndGet() <= 3);
+                assertTrue(active.incrementAndGet() <= 4);
                 try {
                     overlap.countDown();
                     assertTrue(overlap.await(2, TimeUnit.SECONDS), "independent reads remained serial");

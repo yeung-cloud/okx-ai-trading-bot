@@ -60,7 +60,7 @@ class ShadowRepository {
         Long count = db.queryForObject("SELECT (SELECT COUNT(*) " + PENDING + ") + "
                 + "(SELECT COUNT(*) FROM quant_shadow_journal WHERE venue=? AND research_version=? AND due_at<=?)",
                 Long.class, 0L, venue, at, venue, VERSION, at);
-        return Math.toIntExact(Objects.requireNonNull(count));
+        return count == null ? 0 : Math.toIntExact(count);
     }
 
     List<Candidate> pending(long after, Instant now, boolean fresh) {
@@ -164,15 +164,27 @@ class ShadowRepository {
             if (!owner.equals(rs.getString(1)) || !venue.equals(rs.getString(2)) || !symbol.equals(rs.getString(3)))
                 return null;
             try {
-                Input input = inputs.readValue(rs.getString(5));
-                Label[] outcomes = labels.readValue(rs.getString(6));
-                Instant known = rs.getTimestamp(7).toInstant();
-                if (!known.isBefore(asOf) || !input.symbol().equals(symbol) || !venue.equals(input.flow().venue())
-                        || input.eventId()!=rs.getLong(4)) return null;
-                Label valid = ShadowAnalysis.trainingLabel(input,Arrays.asList(outcomes),known);
-                if (valid!=null) return new Training(input,valid);
+                String rawInput = rs.getString(5);
+                String rawLabels = rs.getString(6);
+                Timestamp learnedTs = rs.getTimestamp(7);
+                if (rawInput == null || rawLabels == null || learnedTs == null) {
+                    invalidRows.incrementAndGet();
+                    return null;
+                }
+                Input input = inputs.readValue(rawInput);
+                Label[] outcomes = labels.readValue(rawLabels);
+                Instant known = learnedTs.toInstant();
+                if (!known.isBefore(asOf)) return null;
+                if (input == null || outcomes == null || input.flow() == null
+                        || !symbol.equals(input.symbol()) || !venue.equals(input.flow().venue())
+                        || input.eventId() != rs.getLong(4)) {
+                    invalidRows.incrementAndGet();
+                    return null;
+                }
+                Label valid = ShadowAnalysis.trainingLabel(input, Arrays.asList(outcomes), known);
+                if (valid != null) return new Training(input, valid);
                 invalidRows.incrementAndGet();
-            } catch (JsonProcessingException | IllegalArgumentException | NullPointerException malformed) {
+            } catch (JsonProcessingException | IllegalArgumentException malformed) {
                 invalidRows.incrementAndGet();
             }
             return null;
@@ -186,21 +198,36 @@ class ShadowRepository {
     private Stored decode(ResultSet rs,int index) throws SQLException {
         if (!venue.equals(rs.getString("venue")) || !VERSION.equals(rs.getString("research_version"))) return null;
         try {
-            Input in = inputs.readValue(rs.getString("input_json"));
-            if (in==null || in.eventId()!=rs.getLong("event_id") || !in.decisionId().equals(rs.getString("decision_id"))
-                    || !in.symbol().equals(rs.getString("inst_id")) || !venue.equals(in.flow().venue())) {
+            String rawInput = rs.getString("input_json");
+            String rawPrediction = rs.getString("prediction_json");
+            String rawLabels = rs.getString("labels_json");
+            Timestamp observedTs = rs.getTimestamp("observed_at");
+            if (rawInput == null || rawPrediction == null || rawLabels == null || observedTs == null) {
                 invalidRows.incrementAndGet();
                 return null;
             }
-            Prediction prediction = outputs.readValue(rs.getString("prediction_json"));
-            if (prediction==null || prediction.generatedAt()==null || prediction.forecast()==null || prediction.edge()==null
-                    || prediction.edge().longSide()==null || prediction.edge().shortSide()==null)
+            Input in = inputs.readValue(rawInput);
+            if (in == null || in.flow() == null || in.decisionId() == null || in.eventId() != rs.getLong("event_id")
+                    || !in.decisionId().equals(rs.getString("decision_id"))
+                    || !Objects.equals(in.symbol(), rs.getString("inst_id"))
+                    || !venue.equals(in.flow().venue())) {
+                invalidRows.incrementAndGet();
+                return null;
+            }
+            Prediction prediction = outputs.readValue(rawPrediction);
+            if (prediction == null || prediction.generatedAt() == null || prediction.forecast() == null
+                    || prediction.edge() == null || prediction.edge().longSide() == null
+                    || prediction.edge().shortSide() == null)
                 throw new IllegalArgumentException("INCOMPLETE_PREDICTION");
-            Label[] published = labels.readValue(rs.getString("labels_json"));
-            return new Stored(rs.getString("owner_name"),rs.getTimestamp("observed_at").toInstant(),
-                    rs.getString("strategy_version"),rs.getBigDecimal("reference_price"),in,prediction,
-                    List.of(published),rs.getInt("revision"));
-        } catch (JsonProcessingException | IllegalArgumentException | NullPointerException malformed) {
+            Label[] published = labels.readValue(rawLabels);
+            if (published == null) throw new IllegalArgumentException("INCOMPLETE_LABELS");
+            for (Label item : published) {
+                if (item == null) throw new IllegalArgumentException("INCOMPLETE_LABELS");
+            }
+            return new Stored(rs.getString("owner_name"), observedTs.toInstant(),
+                    rs.getString("strategy_version"), rs.getBigDecimal("reference_price"), in, prediction,
+                    List.of(published), rs.getInt("revision"));
+        } catch (JsonProcessingException | IllegalArgumentException malformed) {
             invalidRows.incrementAndGet();
             return null;
         }

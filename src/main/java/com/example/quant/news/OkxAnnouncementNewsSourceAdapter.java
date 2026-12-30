@@ -61,7 +61,7 @@ public final class OkxAnnouncementNewsSourceAdapter implements NewsSourceAdapter
                 return thread;
             });
     private ExecutionPulse pulse;
-    private boolean warmupEnabled;
+    private volatile boolean warmupEnabled;
     private String venue = "STANDALONE";
     private volatile Instant retryAfter = Instant.EPOCH;
 

@@ -22,7 +22,7 @@ import {
   Wallet,
   Waypoints,
 } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useGetIdentity, useLogout } from 'react-admin';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { BrandMark } from './components/BrandMark';
@@ -60,48 +60,56 @@ const system = [
   { to: '/system-control', label: '系统控制', icon: Settings2 },
 ];
 
-function Brand() {
+function Brand({ compact = false }: { compact?: boolean }) {
   return (
-    <div className="mb-6 flex h-9 items-center gap-2.5 px-2">
+    <div className={cn('mb-5 flex h-9 items-center gap-2.5', compact ? 'justify-center px-0' : 'px-2')}>
       <BrandMark tone="forest" size={26} />
-      <div className="min-w-0 leading-none">
-        <b className="block font-serif text-[17px] font-medium tracking-[-0.02em] text-ink">Quant Desk</b>
-      </div>
+      {compact ? null : (
+        <div className="min-w-0 leading-none">
+          <b className="block text-[15px] font-semibold tracking-[-0.02em] text-ink">Vektor</b>
+          <span className="mt-0.5 block font-mono text-[10px] tracking-wider text-muted">OKX TERMINAL</span>
+        </div>
+      )}
     </div>
   );
 }
 
-function NavItem({ to, label, icon: Icon, end = false, onClick }: { to: string; label: string; icon: typeof LayoutDashboard; end?: boolean; onClick?: () => void }) {
+function NavItem({ to, label, icon: Icon, end = false, compact = false, onClick }: {
+  to: string; label: string; icon: typeof LayoutDashboard; end?: boolean; compact?: boolean; onClick?: () => void;
+}) {
   return (
     <NavLink
       to={to}
       end={end}
+      title={compact ? t(label) : undefined}
+      aria-label={compact ? t(label) : undefined}
       onClick={onClick}
       className={({ isActive }) => cn(
-        'flex h-9 items-center gap-2.5 whitespace-nowrap rounded-full px-3 text-[13px] leading-[18px] transition-colors',
-        isActive ? 'bg-accent-soft font-semibold text-accent-ink' : 'text-ink/80 hover:bg-sunken',
+        'flex h-9 items-center whitespace-nowrap rounded-lg text-[13px] leading-[18px] transition-colors',
+        compact ? 'justify-center px-0' : 'gap-2.5 px-2.5',
+        isActive ? 'bg-accent-soft font-semibold text-accent-ink' : 'text-ink/80 hover:bg-sunken hover:text-ink',
       )}
     >
       {({ isActive }) => (
         <>
-          <Icon size={15} strokeWidth={1.7} className={isActive ? 'text-accent-ink' : 'text-muted'} />
-          {t(label)}
+          <Icon size={16} strokeWidth={isActive ? 2 : 1.7} className={isActive ? 'text-accent-ink' : 'text-muted'} />
+          {compact ? null : t(label)}
         </>
       )}
     </NavLink>
   );
 }
 
-function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
+function NavGroups({ compact = false, onNavigate }: { compact?: boolean; onNavigate?: () => void }) {
   useLanguage();
   return (
-    <nav className="flex flex-col" aria-label={t('主导航')}>
-      <p className="mb-1.5 mt-0 px-2 text-[12px] font-medium leading-4 text-muted">{t('交易')}</p>
-      {trade.map((item) => <NavItem key={item.to} {...item} onClick={onNavigate} />)}
-      <p className="mb-1.5 mt-[18px] px-2 text-[12px] font-medium leading-4 text-muted">{t('复盘')}</p>
-      {review.map((item) => <NavItem key={item.to} {...item} onClick={onNavigate} />)}
-      <p className="mb-1.5 mt-[18px] px-2 text-[12px] font-medium leading-4 text-muted">{t('系统')}</p>
-      {system.map((item) => <NavItem key={item.to} {...item} onClick={onNavigate} />)}
+    <nav className="flex flex-col gap-0.5" aria-label={t('主导航')}>
+      {compact ? <div className="my-1 border-t border-line first:hidden" /> : <p className="mb-1 mt-0 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-faint">{t('交易')}</p>}
+      {trade.map((item) => <NavItem key={item.to} {...item} compact={compact} onClick={onNavigate} />)}
+      {compact ? <div className="my-2 border-t border-line" /> : <p className="mb-1 mt-4 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-faint">{t('复盘')}</p>}
+      {review.map((item) => <NavItem key={item.to} {...item} compact={compact} onClick={onNavigate} />)}
+      {compact ? <div className="my-2 border-t border-line" /> : <p className="mb-1 mt-4 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-faint">{t('系统')}</p>}
+      {system.map((item) => <NavItem key={item.to} {...item} compact={compact} onClick={onNavigate} />)}
     </nav>
   );
 }
@@ -115,18 +123,18 @@ function UserMenu() {
   const name = data?.fullName || 'admin';
   return (
     <div className="relative">
-      <button type="button" className="flex items-center gap-2 text-[13px] font-medium" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
-        <span className="grid size-6 place-items-center rounded-full bg-[#E5E8EF] text-[11px] font-semibold text-ink dark:bg-sunken dark:text-ink">{String(name).slice(0, 1).toUpperCase()}</span>
-        <span className="hidden sm:inline">{name}</span>
+      <button type="button" className="flex h-8 items-center gap-2 rounded-lg px-1.5 text-[13px] font-medium hover:bg-sunken" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
+        <span className="grid size-6 place-items-center rounded-md border border-line-strong bg-field text-[11px] font-semibold text-ink">{String(name).slice(0, 1).toUpperCase()}</span>
+        <span className="hidden lg:inline">{name}</span>
       </button>
       {open ? (
         <>
           <button type="button" className="fixed inset-0 z-30 cursor-default" aria-label={t('关闭')} onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-9 z-40 w-40 rounded-xl bg-raised p-1 shadow-[0_1px_1px_rgba(16,20,28,0.05),0_16px_40px_rgba(16,20,28,0.12)]">
-            <button type="button" className="flex h-9 w-full items-center gap-2 rounded-lg px-2 text-left text-[13px] hover:bg-sunken" onClick={() => { setOpen(false); navigate('/security'); }}>
+          <div className="absolute right-0 top-10 z-40 w-40 rounded-xl border border-line-strong bg-raised p-1 shadow-[0_16px_40px_rgba(0,0,0,0.35)]">
+            <button type="button" className="flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] hover:bg-sunken" onClick={() => { setOpen(false); navigate('/security'); }}>
               <LockKeyhole size={14} /> {t('账号安全')}
             </button>
-            <button type="button" className="flex h-9 w-full items-center rounded-lg px-2 text-left text-[13px] hover:bg-sunken" onClick={() => void logout({ explicit: true })}>
+            <button type="button" className="flex h-9 w-full items-center rounded-lg px-2.5 text-left text-[13px] hover:bg-sunken" onClick={() => void logout({ explicit: true })}>
               {t('退出登录')}
             </button>
           </div>
@@ -136,11 +144,11 @@ function UserMenu() {
   );
 }
 
-function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
+function Sidebar({ compact = false, onNavigate }: { compact?: boolean; onNavigate?: () => void }) {
   return (
-    <aside className="min-h-full px-3 pb-4 pt-5">
-      <Brand />
-      <NavGroups onNavigate={onNavigate} />
+    <aside className={cn('min-h-full pb-4 pt-4', compact ? 'px-2' : 'px-3')}>
+      <Brand compact={compact} />
+      <NavGroups compact={compact} onNavigate={onNavigate} />
     </aside>
   );
 }
@@ -175,6 +183,12 @@ function MobileNav() {
     { label: '系统控制', path: '/system-control', icon: Settings2 },
   ] as const;
   const moreActive = moreItems.some((item) => location.pathname === item.path);
+  useEffect(() => {
+    if (!more) return;
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setMore(false); };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [more]);
   return (
     <>
       <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-canvas/92 pb-[env(safe-area-inset-bottom)] shadow-[0_-4px_24px_rgba(16,20,28,0.06)] backdrop-blur-md md:hidden" aria-label={t('主导航')}>
@@ -215,7 +229,7 @@ function MobileNav() {
         </div>
       </nav>
       {more ? (
-        <div className="fixed inset-0 z-50 md:hidden">
+        <div className="fixed inset-0 z-50 md:hidden" role="dialog" aria-modal="true" aria-label={t('更多功能')}>
           <button type="button" className="absolute inset-0 bg-[var(--overlay)] backdrop-blur-[2px]" aria-label={t('关闭')} onClick={() => setMore(false)} />
           <div className="absolute inset-x-0 bottom-0 max-h-[82dvh] overflow-auto rounded-t-[24px] border-t border-line bg-raised px-3 pb-[calc(20px+env(safe-area-inset-bottom))] pt-2.5 shadow-[0_-12px_40px_rgba(0,0,0,0.2)]">
             <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-line-strong" />
@@ -256,18 +270,34 @@ export const appIcons = {
 
 export function AppLayout({ children }: { children?: ReactNode }) {
   const [drawer, setDrawer] = useState(false);
+  useEffect(() => {
+    if (!drawer) return;
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setDrawer(false); };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawer]);
   return (
     <div className="min-h-dvh bg-canvas text-ink">
-      <div className="md:grid md:min-h-dvh md:grid-cols-[228px_minmax(0,1fr)]">
-        <div className="sticky top-0 hidden h-dvh overflow-y-auto border-r border-line bg-canvas md:block">
+      {/* Desktop (>=1280px): 220px full rail; iPad (768px-1279px): 68px icon rail + expandable drawer; Mobile (<768px): drawer + bottom tab bar */}
+      <div className="md:grid md:min-h-dvh md:grid-cols-[68px_minmax(0,1fr)] xl:grid-cols-[220px_minmax(0,1fr)]">
+        <div className="sticky top-0 hidden h-dvh overflow-y-auto border-r border-line bg-raised/70 md:block xl:hidden">
+          <Sidebar compact />
+        </div>
+        <div className="sticky top-0 hidden h-dvh overflow-y-auto border-r border-line bg-raised/70 xl:block">
           <Sidebar />
         </div>
         <div className="min-w-0 pb-20 md:pb-0">
-          <header className="sticky top-0 z-20 flex h-[54px] items-center justify-end gap-0.5 border-b border-line bg-canvas/90 px-3 backdrop-blur-md sm:gap-3.5 sm:px-8 md:px-9">
-            <button type="button" className="mr-auto inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl py-1 pl-1 pr-2 text-[14px] font-semibold hover:bg-sunken md:hidden" onClick={() => setDrawer(true)}>
+          <header className="sticky top-0 z-20 flex h-[52px] items-center justify-end gap-1 border-b border-line bg-canvas/92 px-3 backdrop-blur-md sm:gap-2.5 sm:px-5 lg:px-7">
+            <button
+              type="button"
+              aria-label={t('主导航')}
+              aria-expanded={drawer}
+              className="mr-auto inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg py-1.5 pl-1.5 pr-2 text-[14px] font-semibold hover:bg-sunken xl:hidden"
+              onClick={() => setDrawer(true)}
+            >
               <Menu size={17} className="text-muted" />
-              <BrandMark tone="forest" size={20} />
-              <span className="hidden sm:inline font-serif text-[16px] font-medium tracking-[-0.02em] text-ink">Quant Desk</span>
+              <BrandMark tone="forest" size={20} className="md:hidden" />
+              <span className="hidden text-[15px] font-semibold tracking-[-0.02em] text-ink sm:inline">Vektor</span>
             </button>
             <RuntimeStatusBar />
             <LanguageSwitch />
@@ -278,9 +308,9 @@ export function AppLayout({ children }: { children?: ReactNode }) {
         </div>
       </div>
       {drawer ? (
-        <div className="fixed inset-0 z-50 md:hidden">
-          <button type="button" className="absolute inset-0 bg-[var(--overlay)]" aria-label={t('关闭')} onClick={() => setDrawer(false)} />
-          <div className="absolute inset-y-0 left-0 w-[260px] overflow-auto border-r border-line bg-canvas">
+        <div className="fixed inset-0 z-50 xl:hidden" role="dialog" aria-modal="true" aria-label={t('主导航')}>
+          <button type="button" className="absolute inset-0 bg-[var(--overlay)] backdrop-blur-[2px]" aria-label={t('关闭')} onClick={() => setDrawer(false)} />
+          <div className="absolute inset-y-0 left-0 w-[260px] overflow-auto border-r border-line-strong bg-raised shadow-[8px_0_32px_rgba(0,0,0,0.4)]">
             <Sidebar onNavigate={() => setDrawer(false)} />
           </div>
         </div>

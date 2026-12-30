@@ -35,8 +35,8 @@ import org.springframework.stereotype.Component;
 public class AutoTradeRecoveryTask {
     @org.springframework.beans.factory.annotation.Autowired
     private com.example.quant.latency.ProtectionHeartbeat heartbeats;
-    private String exchangeMode = "UNKNOWN";
-    private boolean writesEnabled;
+    private volatile String exchangeMode = "UNKNOWN";
+    private volatile boolean writesEnabled;
     private SingleSymbolAccountLock accountLock;
     @Autowired
     private com.example.quant.risk.DailyRiskService dailyClaims;

@@ -106,7 +106,7 @@ export function CurrentOkxOrderList() {
                         <div className="flex items-start justify-between gap-2">
                           <div>
                             <div className="flex items-center gap-2">
-                              <span className="font-serif text-[19px] font-semibold text-ink">{instId}</span>
+                              <span className="font-mono text-[17px] font-semibold text-ink">{instId}</span>
                               <span
                                 className={cn(
                                   'rounded-full px-2 py-0.5 text-[11px] font-semibold',

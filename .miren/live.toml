@@ -1,0 +1,75 @@
+name = "okx-quant-live"
+
+[build]
+dockerfile = "Dockerfile"
+
+[services.web]
+command = "exec /app/start-miren.sh"
+port = 8080
+port_timeout = "3m"
+
+[services.web.concurrency]
+mode = "fixed"
+num_instances = 1
+shutdown_timeout = "40s"
+
+[addons.miren-mysql]
+variant = "small"
+version = "8"
+
+[[env]]
+key = "SPRING_PROFILES_ACTIVE"
+value = "miren"
+
+[[env]]
+key = "JAVA_TOOL_OPTIONS"
+value = "-Xms96m -Xmx384m -XX:ActiveProcessorCount=2 -Dfile.encoding=UTF-8 -Djava.net.preferIPv4Stack=true"
+
+[[env]]
+key = "QUANT_AGENT_AUTO_TRADE_ENABLED"
+value = "false"
+
+[[env]]
+key = "QUANT_SINGLE_SYMBOL_ENABLED"
+value = "true"
+
+[[env]]
+key = "QUANT_REALTIME_WS_ENABLED"
+value = "true"
+
+[[env]]
+key = "QUANT_CREDENTIAL_MASTER_KEY"
+backend = "cluster"
+ref = "okx-quant-live/credential-master-key"
+
+[[env]]
+key = "QUANT_AUTH_PASSWORD"
+backend = "cluster"
+ref = "okx-quant-live/bootstrap-admin-password"
+
+[[env]]
+key = "QUANT_AUTH_USERNAME"
+backend = "cluster"
+ref = "okx-quant-live/bootstrap-admin-name"
+
+[[env]]
+key = "LIVE_INITIAL_USER_PASSWORD"
+backend = "cluster"
+ref = "okx-quant-live/initial-user-password"
+
+[[env]]
+key = "QUANT_AUTH_REGISTRATION_ENABLED"
+value = "false"
+
+[[env]]
+key = "TRADING_MODE"
+value = "LIVE"
+
+[[env]]
+key = "QUANT_TERMINAL_PAIRED"
+value = "true"
+
+[[env]]
+key = "QUANT_TERMINAL_LINKS"
+backend = "cluster"
+ref = "okx-quant-live/terminal-links"

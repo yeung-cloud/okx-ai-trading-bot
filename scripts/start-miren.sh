@@ -1,5 +1,6 @@
 #!/bin/bash
 set -eu
+unset LIVE_INITIAL_USER_PASSWORD
 
 # Only the Java process needs database, account and notification credentials.
 web_pid=

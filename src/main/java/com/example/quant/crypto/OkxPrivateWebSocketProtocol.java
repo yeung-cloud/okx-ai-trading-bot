@@ -29,7 +29,7 @@ final class OkxPrivateWebSocketProtocol {
     private volatile String reason = "NOT_CONNECTED";
     private volatile Instant lastMessageAt;
     private Consumer<String> sender;
-    private Updates updates;
+    private volatile Updates updates;
     private boolean bootstrapPending;
 
     interface Updates {
@@ -37,7 +37,7 @@ final class OkxPrivateWebSocketProtocol {
         void bootstrap();
     }
 
-    void updates(Updates callbacks) { this.updates = callbacks; }
+    synchronized void updates(Updates callbacks) { this.updates = callbacks; }
 
     OkxPrivateWebSocketProtocol(ObjectMapper objectMapper, OkxSigner signer,
                                 OkxOrderEventService orderEvents, BooleanSupplier reconciliation,

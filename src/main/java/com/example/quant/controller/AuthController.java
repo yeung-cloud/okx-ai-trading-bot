@@ -4,6 +4,8 @@ import com.example.quant.auth.AuthLoginRequest;
 import com.example.quant.auth.AuthRegisterRequest;
 import com.example.quant.auth.AuthSessionService;
 import com.example.quant.auth.AuthUserService;
+import com.example.quant.auth.AuthUserContext;
+import com.example.quant.auth.TerminalLinks;
 import com.example.quant.auth.ChangePasswordRequest;
 import com.example.quant.auth.CreateUserRequest;
 import com.example.quant.auth.ForgotPasswordResetRequest;
@@ -66,7 +68,13 @@ public class AuthController {
 
     @GetMapping("/session")
     public Object session(HttpServletRequest request) {
-        return authSessionService.session(bearerToken(request.getHeader(HttpHeaders.AUTHORIZATION)));
+        return authSessionService.session(bearerToken(request.getHeader(HttpHeaders.AUTHORIZATION)),
+                request.getHeader(TerminalLinks.HEADER));
+    }
+
+    @PostMapping("/peer-session")
+    public Object peerSession(HttpServletRequest request) {
+        return authSessionService.peerSession(bearerToken(request.getHeader(HttpHeaders.AUTHORIZATION)));
     }
 
     @GetMapping("/users")
@@ -103,8 +111,7 @@ public class AuthController {
     }
 
     private String currentUsername(HttpServletRequest request) {
-        String token = bearerToken(request.getHeader(HttpHeaders.AUTHORIZATION));
-        return authSessionService.currentUsername(token)
+        return AuthUserContext.currentUsername()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "需要登录"));
     }
 

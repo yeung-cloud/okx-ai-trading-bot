@@ -717,7 +717,7 @@ public class OkxRealtimeMarketWebSocketClient implements MarketEventSource, Agen
         private final Set<String> activeSubs = ConcurrentHashMap.newKeySet();
         private record Pending(String operation,Instant since) {}
         private final Map<String,Pending> pending = new java.util.HashMap<>();
-        private volatile long generation;
+        private final java.util.concurrent.atomic.AtomicLong generation = new java.util.concurrent.atomic.AtomicLong();
         private Instant connectingAt;
         private volatile WebSocket socket;
         private volatile Instant lastMessageAt = Instant.EPOCH;
@@ -822,13 +822,13 @@ public class OkxRealtimeMarketWebSocketClient implements MarketEventSource, Agen
             }
             connecting = true;
             connectingAt = now;
-            long attempt = ++generation;
+            long attempt = generation.incrementAndGet();
             StringBuilder buffer = new StringBuilder();
             connector.connect(uri, new WebSocket.Listener() {
                 @Override
                 public void onOpen(WebSocket ws) {
                     synchronized (EndpointSession.this) {
-                        if (attempt != generation || !connecting || socket != null) {
+                        if (attempt != generation.get() || !connecting || socket != null) {
                             ws.abort();
                             return;
                         }
@@ -867,7 +867,7 @@ public class OkxRealtimeMarketWebSocketClient implements MarketEventSource, Agen
                     if (last) {
                         String msg = buffer.toString();
                         buffer.setLength(0);
-                        if (socket != ws || generation != attempt) return null;
+                        if (socket != ws || generation.get() != attempt) return null;
                         lastMessageAt = now;
                         if (depthLane >= 0) {
                             try { depthMessage(ws,msg,now); }
@@ -896,7 +896,7 @@ public class OkxRealtimeMarketWebSocketClient implements MarketEventSource, Agen
             }).whenComplete((ws, err) -> {
                 if (err != null) {
                     synchronized (EndpointSession.this) {
-                        if (generation == attempt) onDisconnected(clock.instant());
+                        if (generation.get() == attempt) onDisconnected(clock.instant());
                     }
                 }
             });
@@ -965,7 +965,7 @@ public class OkxRealtimeMarketWebSocketClient implements MarketEventSource, Agen
         }
 
         synchronized void close() {
-            generation++;
+            generation.incrementAndGet();
             depth.clear();
             connecting = false;
             pending.clear();
@@ -977,7 +977,7 @@ public class OkxRealtimeMarketWebSocketClient implements MarketEventSource, Agen
         }
 
         private synchronized void onDisconnected(Instant now) {
-            generation++;
+            generation.incrementAndGet();
             depth.clear();
             pending.clear();
             if (socket != null) {

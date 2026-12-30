@@ -1,6 +1,10 @@
-@import "@fontsource/inter/400.css";
-@import "@fontsource/inter/500.css";
-@import "@fontsource/inter/600.css";
+@import "@fontsource/ibm-plex-sans/latin-400.css";
+@import "@fontsource/ibm-plex-sans/latin-500.css";
+@import "@fontsource/ibm-plex-sans/latin-600.css";
+@import "@fontsource/ibm-plex-sans/latin-700.css";
+@import "@fontsource/jetbrains-mono/latin-400.css";
+@import "@fontsource/jetbrains-mono/latin-500.css";
+@import "@fontsource/jetbrains-mono/latin-600.css";
 @import "tailwindcss";
 
 @font-face {
@@ -28,8 +32,9 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme inline {
-  --font-sans: Inter, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
-  --font-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, "Songti SC", "STSong", "Noto Serif SC", serif;
+  --font-sans: "IBM Plex Sans", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-serif: "IBM Plex Sans", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --color-canvas: var(--bg);
   --color-raised: var(--raised);
   --color-sunken: var(--sunken);
@@ -51,58 +56,58 @@
   --color-down-soft: var(--down-soft);
   --color-warning: var(--warning);
   --color-warning-soft: var(--warning-soft);
-  --radius-control: 10px;
+  --radius-control: 8px;
 }
 
 :root {
-  --bg: #f7f6f2;
+  --bg: #f5f7fa;
   --raised: #ffffff;
-  --sunken: #eeece5;
+  --sunken: #eceff4;
   --field: #ffffff;
-  --text: #17211b;
-  --muted: #5a635d;
-  --faint: #848c86;
-  --line: rgba(23, 33, 27, 0.08);
-  --line-strong: #dedcd3;
-  --accent: #16382b;
-  --accent-ink: #16382b;
-  --accent-soft: #e5f3b8;
-  --on-accent: #f8faf5;
-  --lime: #d6ee8a;
-  --forest: #13261b;
-  --up: #157347;
-  --up-soft: rgba(21, 115, 71, 0.1);
-  --down: #be2b3c;
-  --down-soft: rgba(190, 43, 60, 0.08);
-  --warning: #9a5d14;
-  --warning-soft: rgba(154, 93, 20, 0.1);
-  --overlay: rgba(12, 20, 15, 0.44);
+  --text: #111827;
+  --muted: #5b6678;
+  --faint: #848e9c;
+  --line: rgba(17, 24, 39, 0.08);
+  --line-strong: #d6dce6;
+  --accent: #1d6ff2;
+  --accent-ink: #1659c7;
+  --accent-soft: rgba(29, 111, 242, 0.1);
+  --on-accent: #ffffff;
+  --lime: #0ba36a;
+  --forest: #12161c;
+  --up: #0a8754;
+  --up-soft: rgba(10, 135, 84, 0.11);
+  --down: #cf2643;
+  --down-soft: rgba(207, 38, 67, 0.1);
+  --warning: #a16207;
+  --warning-soft: rgba(161, 98, 7, 0.12);
+  --overlay: rgba(9, 12, 18, 0.52);
   color-scheme: light;
 }
 
 .dark {
-  --bg: #0b100d;
-  --raised: #121a15;
-  --sunken: #070b08;
-  --field: #141d17;
-  --text: #edf2eb;
-  --muted: #98a59c;
-  --faint: #758279;
-  --line: rgba(237, 242, 235, 0.09);
-  --line-strong: rgba(237, 242, 235, 0.16);
-  --accent: #d6ee8a;
-  --accent-ink: #d6ee8a;
-  --accent-soft: rgba(214, 238, 138, 0.14);
-  --on-accent: #102016;
-  --lime: #d6ee8a;
-  --forest: #16382b;
-  --up: #4cc38a;
-  --up-soft: rgba(76, 195, 138, 0.14);
-  --down: #f0767d;
-  --down-soft: rgba(240, 118, 125, 0.14);
-  --warning: #e0a55e;
-  --warning-soft: rgba(224, 165, 94, 0.14);
-  --overlay: rgba(0, 0, 0, 0.62);
+  --bg: #0b0e11;
+  --raised: #12161c;
+  --sunken: #07090c;
+  --field: #161b22;
+  --text: #eaecef;
+  --muted: #848e9c;
+  --faint: #76808f;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: #252c37;
+  --accent: #2f81f7;
+  --accent-ink: #58a6ff;
+  --accent-soft: rgba(47, 129, 247, 0.14);
+  --on-accent: #ffffff;
+  --lime: #0ecb81;
+  --forest: #12161c;
+  --up: #0ecb81;
+  --up-soft: rgba(14, 203, 129, 0.14);
+  --down: #f6465d;
+  --down-soft: rgba(246, 70, 93, 0.14);
+  --warning: #f0b90b;
+  --warning-soft: rgba(240, 185, 11, 0.14);
+  --overlay: rgba(4, 6, 9, 0.72);
   color-scheme: dark;
 }
 
@@ -120,15 +125,27 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font-family: Inter, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
-  font-feature-settings: "ss01", "cv11";
+  font-family: "IBM Plex Sans", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-feature-settings: "tnum" 1;
   -webkit-font-smoothing: antialiased;
   text-rendering: geometricPrecision;
 }
 
 ::selection {
-  background: #d6ee8a;
-  color: #13261b;
+  background: rgba(29, 111, 242, 0.22);
+  color: var(--text);
+}
+
+.dark ::selection {
+  background: rgba(47, 129, 247, 0.36);
+  color: #ffffff;
+}
+
+.terminal-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 40px 40px;
 }
 
 .grain-overlay {

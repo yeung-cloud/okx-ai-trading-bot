@@ -490,4 +490,143 @@ class PreTradeRiskEngineTest {
         org.assertj.core.api.Assertions.assertThat(full.remainders()).isEmpty();
         org.assertj.core.api.Assertions.assertThat(full.holdings().get(key)).isEqualByComparingTo("10");
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"895","896","897","daily","lowCash","failed","prefetchFailed"})
+    void boundPositionRequiresFreshFundsAfterFundingAndDayRisk(String after) throws Exception {
+        var bills = mock(com.example.quant.ledger.AccountBillLedgerService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(risk, "bills", bills);
+        String eth = "ETH-USDT-SWAP";
+        var holding = new com.example.quant.account.dto.PositionSummary(eth,"long","25",new BigDecimal("4000"),
+                BigDecimal.ZERO,null,null,"isolated",BigDecimal.TEN,null,new BigDecimal("1000"),null,"DEMO");
+        when(positions.verifiedRiskPositions()).thenReturn(List.of(holding));
+        var refreshed = new java.util.concurrent.atomic.AtomicBoolean();
+        org.mockito.Mockito.doAnswer(i -> { refreshed.set(true); return null; })
+                .when(bills).refreshFunding(eq("alice"),eq("DEMO"),any());
+        var dayRead = new java.util.concurrent.atomic.AtomicBoolean();
+        when(dayRisk.read(eq("alice"),eq("DEMO"),any(),org.mockito.ArgumentMatchers.isNull())).thenAnswer(i -> {
+            org.junit.jupiter.api.Assertions.assertTrue(refreshed.get());
+            dayRead.set(true);
+            // 8.96 + 1 + 16.94 = 26.90, between the daily budgets at 896 and 897.
+            BigDecimal realized = after.equals("daily") ? new BigDecimal("-16.94") : BigDecimal.ONE.negate();
+            return new AccountDayRisk.Snapshot(realized,Map.of(eth,BigDecimal.ONE),List.of(),
+                    Map.of(new AccountDayRisk.Position(eth,"buy"),new BigDecimal("25")));
+        });
+        when(accounts.verifiedFunds()).thenAnswer(i -> {
+            if (!dayRead.get()) {
+                if (after.equals("prefetchFailed")) throw new IllegalStateException("PREFETCH_UNAVAILABLE");
+                return funds(after.equals("daily") ? "897" : "896");
+            }
+            org.junit.jupiter.api.Assertions.assertTrue(AuthUserContext.requiresBoundOkxAccount());
+            return switch (after) {
+                case "daily", "prefetchFailed" -> funds("896");
+                case "failed" -> throw new IllegalStateException("LATEST_FUNDS_UNAVAILABLE");
+                case "lowCash" -> new AccountSnapshotService.VerifiedFunds(new BigDecimal("896"),BigDecimal.ONE,BigDecimal.ONE);
+                default -> funds(after);
+            };
+        });
+        fixed(System.currentTimeMillis());
+        AuthUserContext.withBoundOkxAccount("alice", () -> {
+            var rejection = switch (after) {
+                case "895" -> "ENTRY_SINGLE_LOSS_LIMIT";
+                case "daily" -> "ENTRY_DAILY_LOSS_LIMIT";
+                case "prefetchFailed" -> "PREFETCH_UNAVAILABLE";
+                case "lowCash" -> "ENTRY_AVAILABLE_BALANCE_INSUFFICIENT";
+                case "failed" -> "LATEST_FUNDS_UNAVAILABLE";
+                default -> null;
+            };
+            if (rejection != null) {
+                assertThatThrownBy(() -> risk.verify(payload, TradingMode.DEMO)).hasMessage(rejection);
+            } else {
+                var approval = risk.verify(payload, TradingMode.DEMO);
+                approval.recheck().run();
+                org.assertj.core.api.Assertions.assertThat((BigDecimal)approval.facts().get("equity")).isEqualByComparingTo(after);
+                org.assertj.core.api.Assertions.assertThat((BigDecimal)approval.facts().get("estimatedLoss")).isEqualByComparingTo("8.96");
+            }
+            return null;
+        });
+        org.mockito.Mockito.verify(accounts,org.mockito.Mockito.times(after.equals("prefetchFailed") ? 1 : 2)).verifiedFunds();
+    }
+
+    @Test void boundFinalRiskReadsOverlapAndDrainBeforeReturningOnFailure() throws Exception {
+        fixed(System.currentTimeMillis());
+        var overlap = new java.util.concurrent.CountDownLatch(2);
+        var fundsFinished = new java.util.concurrent.atomic.AtomicBoolean();
+        org.mockito.Mockito.doAnswer(ignored -> {
+            org.assertj.core.api.Assertions.assertThat(AuthUserContext.requiresBoundOkxAccount()).isTrue();
+            org.assertj.core.api.Assertions.assertThat(AuthUserContext.currentUsername()).contains("alice");
+            overlap.countDown();
+            org.assertj.core.api.Assertions.assertThat(overlap.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            return List.of();
+        }).when(positions).verifiedRiskPositions();
+        org.mockito.Mockito.doAnswer(ignored -> {
+            org.assertj.core.api.Assertions.assertThat(AuthUserContext.requiresBoundOkxAccount()).isTrue();
+            org.assertj.core.api.Assertions.assertThat(AuthUserContext.currentUsername()).contains("alice");
+            overlap.countDown();
+            org.assertj.core.api.Assertions.assertThat(overlap.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            return funds("1000");
+        }).when(accounts).verifiedFunds();
+        AuthUserContext.withBoundOkxAccount("alice", () -> {
+            com.example.quant.crypto.OkxEntryRead.within(() -> java.util.concurrent.TimeUnit.SECONDS.toNanos(2), () -> {
+                risk.verify(payload, TradingMode.DEMO);
+                return null;
+            });
+            return null;
+        });
+
+        // Verify OkxEntryRead TTL window is propagated into the funds worker thread and expiry blocks immediately.
+        var fundsWindowSeen = new java.util.concurrent.atomic.AtomicReference<java.time.Duration>();
+        org.mockito.Mockito.doAnswer(ignored -> List.of()).when(positions).verifiedRiskPositions();
+        org.mockito.Mockito.doAnswer(ignored -> {
+            fundsWindowSeen.set(com.example.quant.crypto.EntryReadProbe.remaining());
+            return funds("1000");
+        }).when(accounts).verifiedFunds();
+        AuthUserContext.withBoundOkxAccount("alice", () ->
+                com.example.quant.crypto.OkxEntryRead.within(() -> java.util.concurrent.TimeUnit.SECONDS.toNanos(3), () -> {
+                    risk.verify(payload, TradingMode.DEMO);
+                    return null;
+                }));
+        org.assertj.core.api.Assertions.assertThat(fundsWindowSeen.get()).isNotNull();
+        org.assertj.core.api.Assertions.assertThat(com.example.quant.crypto.EntryReadProbe.remaining()).isNull();
+
+        // Verify funds failure is rethrown after dayRisk check when positions succeeded.
+        org.mockito.Mockito.doAnswer(ignored -> List.of()).when(positions).verifiedRiskPositions();
+        org.mockito.Mockito.doAnswer(ignored -> {
+            throw new IllegalStateException("FUNDS_UNAVAILABLE");
+        }).when(accounts).verifiedFunds();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> AuthUserContext.withBoundOkxAccount("alice", () -> {
+            risk.verify(payload, TradingMode.DEMO);
+            return null;
+        })).hasMessage("FUNDS_UNAVAILABLE");
+
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(ignored -> {
+            started.countDown();
+            org.assertj.core.api.Assertions.assertThat(release.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            fundsFinished.set(true);
+            return funds("1000");
+        }).when(accounts).verifiedFunds();
+        org.mockito.Mockito.doAnswer(ignored -> {
+            org.assertj.core.api.Assertions.assertThat(started.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            throw new IllegalStateException("POSITIONS_UNAVAILABLE");
+        }).when(positions).verifiedRiskPositions();
+        var exec = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var future = exec.submit(() -> AuthUserContext.withBoundOkxAccount("alice", () -> {
+                risk.verify(payload, TradingMode.DEMO);
+                return null;
+            }));
+            org.assertj.core.api.Assertions.assertThat(started.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> future.get(80, java.util.concurrent.TimeUnit.MILLISECONDS))
+                    .isInstanceOf(java.util.concurrent.TimeoutException.class);
+            release.countDown();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> future.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                    .hasRootCauseMessage("POSITIONS_UNAVAILABLE");
+            org.assertj.core.api.Assertions.assertThat(fundsFinished.get()).isTrue();
+        } finally {
+            release.countDown();
+            exec.shutdownNow();
+        }
+    }
 }

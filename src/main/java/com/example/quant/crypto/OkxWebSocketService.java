@@ -41,8 +41,8 @@ public class OkxWebSocketService {
     private final SystemControlService systemControl;
     private final TradingReadinessService readiness;
     private volatile OkxPrivateSession current;
-    private PrivateSocketWorkers workers;
-    private PrivateAccountSnapshots snapshots;
+    private volatile PrivateSocketWorkers workers;
+    private volatile PrivateAccountSnapshots snapshots;
     private ObjectProvider<OkxRealtimeMarketWebSocketClient> publicFeed;
 
     public OkxWebSocketService() {
@@ -51,7 +51,7 @@ public class OkxWebSocketService {
         this.readiness = null;
     }
 
-    void configureLive(PrivateSocketWorkers workers, PrivateAccountSnapshots snapshots) {
+    synchronized void configureLive(PrivateSocketWorkers workers, PrivateAccountSnapshots snapshots) {
         this.workers = workers;
         this.snapshots = snapshots;
     }

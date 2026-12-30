@@ -387,10 +387,11 @@ final class SingleSymbolEntryRisk {
     }
 
     // Conditional/oco are the only types which OKX allows together in a single request.
+    // Two batches (4 + 3) keep trigger ahead of chase while staying well under OKX's 20/2s limit.
     private static final List<String> ALGO_GROUPS = List.of(
-            "conditional,oco", "trigger", "move_order_stop", "chase", "iceberg", "twap", "smart_iceberg");
-    private static final int ALGO_BATCH = 3;
-    // At most two auxiliary reads across the process. Saturation falls back to the submitting thread.
+            "conditional,oco", "trigger", "move_order_stop", "smart_iceberg", "chase", "iceberg", "twap");
+    private static final int ALGO_BATCH = 4;
+    // At most three auxiliary reads across the process. Saturation falls back to the submitting thread.
     private static final Executor ALGO_READS = new ThreadPoolExecutor(0, ALGO_BATCH - 1, 30, TimeUnit.SECONDS,
             new SynchronousQueue<>(), task -> {
                 var thread = new Thread(null, task, "quant-entry-algo-read", 0, false);
@@ -436,6 +437,44 @@ final class SingleSymbolEntryRisk {
      * after applying the actual price, cash, depth, lot and loss caps. Keep the book and sizing
      * errors ahead of any deferred tier/mark rejection, as on the sequential path. */
     record Quote(Book book, java.util.function.Function<BigDecimal, Reads<Tier, Mark>> prices) {}
+
+    record FinalRiskReads<P, F>(P positions, long positionsNanos, F funds, RuntimeException fundsFailure, long fundsNanos) {}
+
+    /** Overlap the two independent final exchange reads under the same account lock and join both before returning. */
+    static <P, F> FinalRiskReads<P, F> readFinalPositionsAndFunds(String owner, Supplier<P> readPositions, Supplier<F> readFunds) {
+        var deadline = com.example.quant.crypto.OkxEntryRead.capture();
+        try (var calls = new ParallelApiWindow()) {
+            var fundsFuture = CompletableFuture.supplyAsync(() -> calls.capture(() -> {
+                long started = System.nanoTime();
+                try {
+                    F value = AuthUserContext.withBoundOkxAccount(owner,
+                            () -> com.example.quant.crypto.OkxEntryRead.propagate(deadline, readFunds));
+                    return new TimedObservation<>(value, null, System.nanoTime() - started);
+                } catch (RuntimeException failure) {
+                    return new TimedObservation<F>(null, failure, System.nanoTime() - started);
+                }
+            }), ALGO_READS);
+            P open;
+            long posNanos;
+            TimedObservation<F> observed = null;
+            long posStart = System.nanoTime();
+            try {
+                open = calls.capture(readPositions);
+                posNanos = System.nanoTime() - posStart;
+            } finally {
+                // Never leave a bound exchange read running after leaving the account lock, even on failure.
+                try {
+                    observed = fundsFuture.join();
+                } catch (CompletionException failed) {
+                    if (failed.getCause() instanceof Error error) throw error;
+                    throw failed;
+                }
+            }
+            return new FinalRiskReads<>(open, posNanos, observed.value(), observed.failure(), observed.nanos());
+        }
+    }
+
+    private record TimedObservation<T>(T value, RuntimeException failure, long nanos) {}
 
     private record Observation<T>(T value, RuntimeException failure) {
         T require() {

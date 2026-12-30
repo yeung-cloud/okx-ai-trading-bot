@@ -11,17 +11,17 @@ export function BrandMark({ tone = 'forest', size = 28, className }: BrandMarkPr
   const isLight = tone === 'light';
 
   const containerStyle = isLime
-    ? 'bg-[#D6EE8A] ring-1 ring-[#13261B]/15'
+    ? 'bg-gradient-to-br from-[#0ECB81] to-[#0BA36A] ring-1 ring-[#0ECB81]/35 shadow-[0_2px_10px_rgba(14,203,129,0.28)]'
     : isLight
-      ? 'bg-gradient-to-br from-[#275A44] via-[#16382B] to-[#0D2118] ring-1 ring-white/25 shadow-[0_2px_10px_rgba(0,0,0,0.22)]'
-      : 'bg-gradient-to-br from-[#234F3C] via-[#143326] to-[#0D2118] ring-1 ring-[#D6EE8A]/25 shadow-[0_2px_8px_rgba(19,38,27,0.16)]';
+      ? 'bg-gradient-to-br from-[#1C222B] via-[#12161C] to-[#0B0E11] ring-1 ring-white/15 shadow-[0_2px_12px_rgba(0,0,0,0.4)]'
+      : 'bg-gradient-to-br from-[#1B212B] via-[#12161C] to-[#0B0E11] ring-1 ring-white/15 shadow-[0_2px_10px_rgba(0,0,0,0.32)]';
 
-  const ringStroke = isLime ? '#13261B' : '#F7FAF4';
-  const vectorStroke = isLime ? '#13261B' : '#D6EE8A';
+  const leftStroke = isLime ? '#0B0E11' : '#EAECEF';
+  const vectorStroke = isLime ? '#0B0E11' : '#0ECB81';
 
   return (
     <span
-      className={cn('inline-grid shrink-0 place-items-center rounded-[28%]', containerStyle, className)}
+      className={cn('inline-grid shrink-0 place-items-center rounded-[26%]', containerStyle, className)}
       style={{ width: size, height: size }}
       aria-hidden="true"
     >
@@ -32,25 +32,24 @@ export function BrandMark({ tone = 'forest', size = 28, className }: BrandMarkPr
         fill="none"
       >
         <path
-          d="M44.5 34.5C43.3 41.1 37.6 46 30.8 46C23.1 46 17 39.7 17 32C17 24.3 23.1 18 30.8 18C35.8 18 40.2 20.6 42.6 24.6"
-          stroke={ringStroke}
-          strokeWidth="4.4"
+          d="M17.5 19.5L31.5 46.5"
+          stroke={leftStroke}
+          strokeWidth="5"
           strokeLinecap="round"
         />
         <path
-          d="M31.5 35.5L46.5 20.5"
+          d="M31.5 46.5L47.5 18.5"
           stroke={vectorStroke}
-          strokeWidth="4.6"
+          strokeWidth="5"
           strokeLinecap="round"
         />
         <path
-          d="M38.5 20.5H46.5V28.5"
+          d="M39 18.5H47.5V27"
           stroke={vectorStroke}
           strokeWidth="4.2"
           strokeLinecap="round"
           strokeLinejoin="round"
         />
-        <circle cx="31.5" cy="35.5" r="3" fill={vectorStroke} />
       </svg>
     </span>
   );

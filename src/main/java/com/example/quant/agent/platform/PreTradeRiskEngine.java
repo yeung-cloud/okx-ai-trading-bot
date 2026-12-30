@@ -104,11 +104,11 @@ public class PreTradeRiskEngine {
         ExecutionSpan.stage("risk_ledger", System.nanoTime() - started);
         require(pnl != null && "EXCHANGE_RECENT_LEDGER".equals(pnl.dataQuality())
                 && pnl.todayNetRealizedPnl() != null, "DAILY_LEDGER_SYNC_REQUIRED");
-        started = System.nanoTime();
-        var open = positions.verifiedRiskPositions();
-        ExecutionSpan.stage("risk_positions", System.nanoTime() - started);
+        var verified = readFinalRiskObservations(owner);
+        var open = verified.positions();
         AgentEntryGuard.requireCapacity(symbol,entry.entryKey,open);
-        if (open.stream().anyMatch(position -> new BigDecimal(position.size()).signum() != 0)) {
+        boolean hasExposure = open.stream().anyMatch(position -> new BigDecimal(position.size()).signum() != 0);
+        if (hasExposure) {
             started = System.nanoTime();
             bills.refreshFunding(owner, mode.name(), day.atStartOfDay(TradingDayResolver.BUSINESS_ZONE).toInstant());
             ExecutionSpan.stage("risk_funding", System.nanoTime() - started);
@@ -117,9 +117,7 @@ public class PreTradeRiskEngine {
         var snapshot = dayRisk.read(owner, mode.name(), day, entry.entryKey);
         ExecutionSpan.stage("risk_day", System.nanoTime() - started);
         BigDecimal realized = snapshot.realized();
-        started = System.nanoTime();
-        var funds = accounts.verifiedFunds();
-        ExecutionSpan.stage("risk_equity", System.nanoTime() - started);
+        var funds = finalFunds(verified.prefetched(), hasExposure);
         require(funds != null && funds.equity() != null && funds.equity().signum() > 0,
                 "ACCOUNT_EQUITY_UNAVAILABLE");
         BigDecimal equity = funds.equity();
@@ -181,6 +179,35 @@ public class PreTradeRiskEngine {
             require(LocalDate.now(TradingDayResolver.BUSINESS_ZONE).equals(day), "RISK_DAY_CHANGED");
             entry.requireFresh();
         });
+    }
+
+    private record FinalObservations(List<PositionSummary> positions, DeferredFunds prefetched) {}
+    private record DeferredFunds(AccountSnapshotService.VerifiedFunds value, RuntimeException failure) {}
+
+    private AccountSnapshotService.VerifiedFunds finalFunds(DeferredFunds prefetched, boolean hasExposure) {
+        if (prefetched != null) {
+            if (prefetched.failure() != null) throw prefetched.failure();
+            if (!hasExposure) return prefetched.value();
+        }
+        // Funding may have changed equity or available margin before the private feed catches up.
+        // Never fall back to the earlier receipt if this post-ledger read fails.
+        long started = System.nanoTime();
+        try { return accounts.verifiedFunds(); }
+        finally { ExecutionSpan.stage("risk_equity", System.nanoTime() - started); }
+    }
+
+    private FinalObservations readFinalRiskObservations(String owner) {
+        if (!AuthUserContext.requiresBoundOkxAccount()) {
+            long started = System.nanoTime();
+            var open = positions.verifiedRiskPositions();
+            ExecutionSpan.stage("risk_positions", System.nanoTime() - started);
+            return new FinalObservations(open, null);
+        }
+        var parallel = SingleSymbolEntryRisk.readFinalPositionsAndFunds(
+                owner, positions::verifiedRiskPositions, accounts::verifiedFunds);
+        ExecutionSpan.stage("risk_positions", parallel.positionsNanos());
+        ExecutionSpan.stage("risk_equity", parallel.fundsNanos());
+        return new FinalObservations(parallel.positions(), new DeferredFunds(parallel.funds(), parallel.fundsFailure()));
     }
 
     private PreTradeRiskSnapshots.Ticket observe(String owner, TradingMode mode, String symbol) {

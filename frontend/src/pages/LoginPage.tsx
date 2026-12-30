@@ -268,14 +268,14 @@ export function LoginPage({ initialMode, onBackHome, onAuthSuccess }: LoginPageP
   }
 
   return (
-    <div className="flex min-h-dvh flex-col bg-canvas px-6 py-6 text-ink sm:px-12 lg:px-16">
+    <div className="flex min-h-dvh flex-col bg-canvas px-4 py-5 text-ink sm:px-8 lg:px-14">
       <div className="mx-auto flex w-full max-w-[1220px] items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           {onBackHome ? (
             <button
               type="button"
               onClick={onBackHome}
-              className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-raised px-3.5 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-sunken"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-raised px-3.5 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-sunken"
             >
               <ArrowLeft size={14} />
               {t('返回首页')}
@@ -283,40 +283,43 @@ export function LoginPage({ initialMode, onBackHome, onAuthSuccess }: LoginPageP
           ) : (
             <div className="flex items-center gap-2.5">
               <BrandMark tone="forest" size={26} />
-              <b className="font-serif text-[17px] font-medium tracking-[-0.02em]">Quant Desk</b>
+              <b className="text-[16px] font-semibold tracking-[-0.02em]">Vektor</b>
             </div>
           )}
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2">
           <ThemeToggle />
           <LanguageSwitch />
         </div>
       </div>
 
-      <div className="mx-auto flex w-full max-w-[1220px] flex-1 items-center py-8">
+      <div className="mx-auto flex w-full max-w-[1220px] flex-1 items-center py-6 sm:py-8">
         <motion.div
-          className="grid w-full items-center gap-10 lg:grid-cols-[440px_minmax(0,1fr)] lg:gap-16"
+          className="grid w-full items-center gap-8 lg:grid-cols-[440px_minmax(0,1fr)] lg:gap-12"
           initial={reduce ? false : { opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+          transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}
         >
-          <div className="rounded-[28px] border border-line bg-raised p-7 shadow-[0_10px_36px_rgba(19,38,27,0.05)] sm:p-9">
-            <div className="mb-6 flex items-center gap-2.5">
+          <div className="rounded-2xl border border-line-strong bg-raised p-6 shadow-[0_16px_48px_rgba(0,0,0,0.22)] sm:p-8">
+            <div className="mb-5 flex items-center gap-2.5">
               <BrandMark tone="forest" size={26} />
-              <b className="font-serif text-[17px] font-medium tracking-[-0.02em]">Quant Desk</b>
+              <b className="text-[16px] font-semibold tracking-[-0.02em]">Vektor</b>
+              <span className="rounded border border-accent/30 bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-accent-ink">
+                TERMINAL
+              </span>
             </div>
 
             {isForgot ? (
               <button
                 type="button"
                 onClick={() => switchMode('login')}
-                className="mb-5 inline-flex items-center gap-1.5 rounded-full bg-sunken px-3.5 py-1.5 text-[12px] font-medium text-muted transition-colors hover:text-ink"
+                className="mb-5 inline-flex items-center gap-1.5 rounded-lg bg-sunken px-3 py-1.5 text-[12px] font-medium text-muted transition-colors hover:text-ink"
               >
                 <ArrowLeft size={13} />
                 {t('返回登录')}
               </button>
             ) : regConfig.registrationEnabled ? (
-              <div className="mb-5 inline-flex rounded-full bg-sunken p-1" role="tablist" aria-label={t('账号入口')}>
+              <div className="mb-5 inline-flex rounded-lg border border-line bg-sunken p-1" role="tablist" aria-label={t('账号入口')}>
                 {(['login', 'register'] as const).map((tab) => (
                   <button
                     key={tab}
@@ -324,9 +327,9 @@ export function LoginPage({ initialMode, onBackHome, onAuthSuccess }: LoginPageP
                     role="tab"
                     aria-selected={mode === tab}
                     className={cn(
-                      'h-8 min-w-20 rounded-full px-4 text-[13px] font-medium transition-colors',
+                      'h-8 min-w-20 rounded-md px-4 text-[13px] font-medium transition-colors',
                       mode === tab
-                        ? 'bg-raised text-ink shadow-[0_1px_2px_rgba(19,38,27,0.08)]'
+                        ? 'bg-raised text-ink shadow-sm'
                         : 'text-muted hover:text-ink',
                     )}
                     onClick={() => switchMode(tab)}
@@ -337,7 +340,7 @@ export function LoginPage({ initialMode, onBackHome, onAuthSuccess }: LoginPageP
               </div>
             ) : null}
 
-            <h1 className="font-serif text-[34px] font-normal leading-[40px] tracking-[-0.02em]">
+            <h1 className="text-[26px] font-semibold leading-[32px] tracking-[-0.02em] sm:text-[30px]">
               {isForgot ? t('找回密码') : isRegister ? t('创建账号') : t('欢迎回来')}
             </h1>
             <p className="mt-2 text-[14px] leading-6 text-muted">
@@ -521,50 +524,50 @@ export function LoginPage({ initialMode, onBackHome, onAuthSuccess }: LoginPageP
             </p>
           </div>
 
-          {/* Right Atmospheric Editorial Forest Panel (Harmonized with Landing Hero) */}
-          <div className="relative hidden overflow-hidden rounded-[28px] bg-[#143528] p-10 text-white lg:flex lg:min-h-[540px] lg:flex-col lg:justify-between">
+          {/* Right Dark Trading Terminal Showcase Panel */}
+          <div className="relative hidden overflow-hidden rounded-2xl border border-[#252C37] bg-[#12161C] p-9 text-[#EAECEF] lg:flex lg:min-h-[520px] lg:flex-col lg:justify-between">
             <div
               className="pointer-events-none absolute inset-0"
               style={{
                 background:
-                  'radial-gradient(65% 65% at 75% 25%, rgba(92, 148, 114, 0.5) 0%, rgba(24, 64, 47, 0.88) 55%, rgba(12, 29, 21, 0.98) 100%)',
+                  'radial-gradient(65% 65% at 80% 18%, rgba(47, 129, 247, 0.2) 0%, rgba(18, 22, 28, 0.94) 60%, rgba(11, 14, 17, 1) 100%)',
               }}
             />
-            <div className="grain-overlay pointer-events-none absolute inset-0 opacity-40 mix-blend-overlay" />
+            <div className="terminal-grid-bg pointer-events-none absolute inset-0 opacity-60" />
 
             <div className="relative z-10">
-              <span className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1 text-[12px] font-medium text-white/85">
-                <span className="size-1.5 rounded-full bg-[#D6EE8A]" />
+              <span className="inline-flex items-center gap-2 rounded-md border border-[#0ECB81]/25 bg-[#0ECB81]/10 px-2.5 py-1 text-[12px] font-medium text-[#0ECB81]">
+                <span className="size-1.5 rounded-full bg-[#0ECB81]" />
                 {t('账户与风控优先于下单')}
               </span>
-              <h2 className="mt-6 font-serif text-[44px] font-normal leading-[1.15] tracking-[-0.02em] text-white">
+              <h2 className="mt-5 text-[36px] font-semibold leading-[1.18] tracking-[-0.025em] text-white">
                 {t('把纪律交给系统，')}<br />{t('把判断留给自己。')}
               </h2>
-              <p className="mt-4 max-w-[420px] text-[15px] leading-[1.7] text-white/70">
+              <p className="mt-4 max-w-[430px] text-[14px] leading-[1.7] text-[#848E9C]">
                 {t('确认订单之前，先核对权益、可用余额和风控状态。OKX 密钥与个人大模型 API 均按用户 AES-GCM 加密隔离。')}
               </p>
             </div>
 
             <div className="relative z-10 mt-8 grid gap-3 sm:grid-cols-2">
-              <div className="rounded-[20px] bg-white/95 p-4 text-[#17211B] shadow-[0_12px_30px_rgba(0,0,0,0.18)]">
-                <div className="flex items-center gap-2 text-[12px] font-semibold text-[#13261B]">
-                  <span className="grid size-5 place-items-center rounded-full bg-[#13261B] text-[#D6EE8A]">
-                    <ShieldCheck size={12} />
+              <div className="rounded-xl border border-white/[0.08] bg-[#0B0E11]/90 p-4 text-[#EAECEF]">
+                <div className="flex items-center gap-2 text-[12px] font-semibold text-white">
+                  <span className="grid size-6 place-items-center rounded-md bg-[#0ECB81]/14 text-[#0ECB81]">
+                    <ShieldCheck size={13} />
                   </span>
                   OKX API · AES-GCM
                 </div>
-                <p className="mt-2 text-[12px] leading-5 text-[#5A635D]">
+                <p className="mt-2 text-[12px] leading-5 text-[#848E9C]">
                   {t('支持 DEMO 模拟盘与 LIVE 实盘，密钥永不回显明文。')}
                 </p>
               </div>
-              <div className="rounded-[20px] border border-[#13261B]/20 bg-[#D6EE8A] p-4 text-[#13261B] shadow-[0_12px_30px_rgba(0,0,0,0.18)]">
-                <div className="flex items-center gap-2 text-[12px] font-semibold">
-                  <span className="grid size-5 place-items-center rounded-full bg-[#13261B] text-[#D6EE8A]">
-                    <Check size={12} strokeWidth={2.5} />
+              <div className="rounded-xl border border-[#2F81F7]/30 bg-[#2F81F7]/10 p-4 text-[#EAECEF]">
+                <div className="flex items-center gap-2 text-[12px] font-semibold text-[#58A6FF]">
+                  <span className="grid size-6 place-items-center rounded-md bg-[#2F81F7]/20 text-[#58A6FF]">
+                    <Check size={13} strokeWidth={2.5} />
                   </span>
                   LLM API · BYOK
                 </div>
-                <p className="mt-2 text-[12px] leading-5 text-[#13261B]/80">
+                <p className="mt-2 text-[12px] leading-5 text-[#A9B4C2]">
                   {t('自带 DeepSeek / OpenAI / Moonshot API Key，一键测试连通性。')}
                 </p>
               </div>

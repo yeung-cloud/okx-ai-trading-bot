@@ -11,7 +11,7 @@ import { skipLabels } from '../../lib/agentDecisionLabels';
 import { asContract, type Execution } from '../../lib/research';
 
 export const panel = 'min-w-0 rounded-[20px] border border-line bg-raised p-4 sm:rounded-[24px] sm:p-5';
-export const heading = 'font-serif text-[20px] font-medium leading-7 tracking-[-0.02em] text-ink';
+export const heading = 'text-[18px] font-semibold leading-6 tracking-[-0.02em] text-ink';
 export const hint = 'text-[13px] leading-5 text-muted';
 export const link = 'font-medium text-accent-ink underline decoration-accent/30 underline-offset-4 hover:decoration-current';
 export const control = 'h-10 w-auto max-w-full text-[14px] sm:h-10 sm:text-[14px]';

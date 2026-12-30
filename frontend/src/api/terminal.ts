@@ -68,7 +68,7 @@ export async function terminalStatus(owner: string, token: string, expected?: Tr
   return view;
 }
 
-export async function switchTerminal(current: Terminal, password: string) {
+export async function switchTerminal(current: Terminal) {
   assertSession();
   if (!current.paired || current.mode === 'DISABLED') throw new Error('UNAVAILABLE');
   const target = current.mode === 'DEMO' ? 'LIVE' : 'DEMO';
@@ -77,20 +77,27 @@ export async function switchTerminal(current: Terminal, password: string) {
   if (!active.token || active.username !== owner || current.mode !== sessionStorage.getItem(modeKey)) throw new Error('MISMATCH');
   const signal = AbortSignal.timeout(10000);
   let token = otherToken(owner);
-  let fresh: Credentials | undefined;
-  if (password) {
-    const res = await fetch(otherBase + '/auth/login', {
-      method: 'POST', redirect: 'error', signal,
-      headers: { 'Content-Type': 'application/json', 'X-Quant-Environment': target },
-      body: JSON.stringify({ username: owner, password }),
-    });
-    if (!res.ok || res.headers.get('X-Quant-Environment') !== target) throw new Error('EXPIRED');
-    fresh = await res.json() as Credentials;
-    assertSession(active.token);
-    if (!fresh.authenticated || fresh.username !== owner || !fresh.token) throw new Error('MISMATCH');
-    token = fresh.token;
+  if (token) {
+    try {
+      await terminalStatus(owner, token, target, signal);
+      selectPeer(owner, target, active.token, token);
+      return;
+    } catch (reason) {
+      if ((reason as Error).message !== 'EXPIRED') throw reason;
+    }
   }
-  if (!token) throw new Error('EXPIRED');
+  if (onPeer || target !== 'LIVE') throw new Error('EXPIRED');
+  const res = await fetch(primary + '/auth/peer-session', {
+    method: 'POST', redirect: 'error', signal, cache: 'no-store',
+    headers: { Authorization: 'Bearer ' + active.token, 'X-Quant-Environment': current.mode },
+  });
+  assertSession(active.token);
+  if (!res.ok || res.headers.get('X-Quant-Environment') !== current.mode) throw new Error('UNAVAILABLE');
+  const fresh = await res.json() as Credentials;
+  assertSession(active.token);
+  if (!fresh.authenticated || fresh.username !== owner || !fresh.token?.startsWith('peer.')
+    || fresh.role !== active.role || fresh.token === active.token) throw new Error('MISMATCH');
+  token = fresh.token;
   await terminalStatus(owner, token, target, signal);
   selectPeer(owner, target, active.token, token, fresh);
 }

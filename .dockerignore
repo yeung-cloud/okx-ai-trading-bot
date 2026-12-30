@@ -24,3 +24,6 @@
 !akshare-service/requirements.txt
 !akshare-service/server.py
 !scripts/start-miren.sh
+!scripts/paired-entry.sh
+!scripts/paired.conf
+!scripts/miren_gateway.py

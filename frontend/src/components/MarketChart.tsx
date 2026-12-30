@@ -19,8 +19,8 @@ type Props = {
   trend?: boolean;
 };
 
-const up = '#188557';
-const down = '#d54954';
+const up = '#0ECB81';
+const down = '#F6465D';
 const asTime = (ms: number) => Math.floor(ms / 1000) as UTCTimestamp;
 const noLines: PriceLine[] = [];
 const noMarkers: TradeMarker[] = [];
@@ -40,7 +40,7 @@ function createPlot(host: HTMLElement, compact: boolean, interval: string, local
   const chart = createChart(host, {
     autoSize: true,
     layout: { background: { type: ColorType.Solid, color: 'transparent' },
-      fontFamily: 'Inter, "Noto Sans SC", sans-serif', fontSize: 11, attributionLogo: !compact },
+      fontFamily: '"IBM Plex Sans", "JetBrains Mono", "Noto Sans SC", sans-serif', fontSize: 11, attributionLogo: !compact },
     handleScroll: compact ? false : { vertTouchDrag: false, horzTouchDrag: true, pressedMouseMove: true },
     handleScale: !compact,
     crosshair: { mode: CrosshairMode.Normal, vertLine: { labelVisible: !compact }, horzLine: { labelVisible: !compact } },
@@ -76,7 +76,7 @@ function createPlot(host: HTMLElement, compact: boolean, interval: string, local
     priceScaleId: 'vol', priceFormat: { type: 'volume' }, priceLineVisible: false, lastValueVisible: false,
   });
   volume?.priceScale().applyOptions({ scaleMargins: { top: .81, bottom: 0 } });
-  const trendLine = compact ? null : chart.addSeries(LineSeries, { color: '#B08B6E', lineWidth: 2,
+  const trendLine = compact ? null : chart.addSeries(LineSeries, { color: '#58A6FF', lineWidth: 2,
     lineStyle: LineStyle.Dashed, lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false });
   const markerSeries = createSeriesMarkers(candles);
   let priceLines: ReturnType<typeof candles.createPriceLine>[] = [];

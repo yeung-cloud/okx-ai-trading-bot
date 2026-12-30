@@ -491,7 +491,7 @@ export function AgentsPage() {
             <div className="mx-auto grid size-12 place-items-center rounded-full bg-accent-soft text-accent-ink">
               <Bot size={22} />
             </div>
-            <h2 className="mt-4 font-serif text-[24px] font-medium text-ink">{t('还没有创建个人交易 Agent')}</h2>
+            <h2 className="mt-4 text-[20px] font-semibold text-ink">{t('还没有创建个人交易 Agent')}</h2>
             <p className="mx-auto mt-2 max-w-[460px] text-[14px] leading-6 text-muted">
               {t('从内置策略模板一键创建，默认以 PAPER 模拟模式无风险运行，看清每轮决策轨迹后再切入确认下单。')}
             </p>
@@ -510,7 +510,7 @@ export function AgentsPage() {
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="truncate font-serif text-[19px] font-medium leading-6 text-ink sm:text-[22px] sm:leading-7">
+                      <h3 className="truncate text-[18px] font-semibold leading-6 text-ink sm:text-[20px] sm:leading-7">
                         {agent.name}
                       </h3>
                       <span className="shrink-0 rounded-full bg-sunken px-2 py-0.5 text-[11px] font-medium text-muted">
@@ -528,7 +528,7 @@ export function AgentsPage() {
                             : t('AUTO · 自动执行')}
                       </span>
                       {agent.activeSymbol ? (
-                        <span className="rounded-full bg-[#D6EE8A] px-2.5 py-0.5 text-[11px] font-semibold text-[#13261B]">
+                        <span className="rounded-md bg-accent-soft px-2 py-0.5 font-mono text-[11px] font-semibold text-accent-ink">
                           {agent.activeSymbol}
                         </span>
                       ) : null}
@@ -660,7 +660,7 @@ export function AgentsPage() {
         <div className="mt-6 rounded-[20px] border border-line bg-raised p-4 sm:mt-8 sm:rounded-[24px] sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="font-serif text-[20px] font-medium text-ink sm:text-[22px]">
+              <h2 className="text-[18px] font-semibold text-ink sm:text-[20px]">
                 {selectedMemoryAgent.name} · {t('长期记忆与复盘反思')}
               </h2>
               <p className="mt-1 text-[13px] text-muted">
@@ -717,7 +717,7 @@ export function AgentsPage() {
                 <div key={m.id} className="flex items-start justify-between gap-3 rounded-[16px] border border-line bg-canvas px-4 py-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
-                      <span className={cn('rounded-full px-2 py-0.5', m.pinned ? 'bg-[#D6EE8A] text-[#13261B]' : 'bg-sunken text-muted')}>
+                      <span className={cn('rounded-md px-2 py-0.5', m.pinned ? 'bg-accent-soft text-accent-ink' : 'bg-sunken text-muted')}>
                         {m.memoryType}
                       </span>
                       <span className="rounded-full bg-sunken px-2 py-0.5 text-muted">{t(memorySourceLabels[m.source || 'MANUAL'] ?? m.source ?? '手动')}</span>
@@ -744,11 +744,11 @@ export function AgentsPage() {
 
       {/* Decision Trace Modal */}
       {selectedTraceAgent ? (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-[#0B1712]/65 p-0 backdrop-blur-sm sm:items-center sm:p-4">
-          <div role="dialog" aria-modal="true" aria-label={t('决策轨迹')} className="flex h-[92dvh] w-full max-w-[880px] flex-col overflow-hidden rounded-t-[22px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)] sm:h-auto sm:max-h-[85dvh] sm:rounded-[26px]">
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-[var(--overlay)] p-0 backdrop-blur-sm sm:items-center sm:p-4">
+          <div role="dialog" aria-modal="true" aria-label={t('决策轨迹')} className="flex h-[92dvh] w-full max-w-[880px] flex-col overflow-hidden rounded-t-[20px] border border-line-strong bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.45)] sm:h-auto sm:max-h-[85dvh] sm:rounded-2xl">
             <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-6 sm:py-4">
               <div className="min-w-0">
-                <h2 className="truncate font-serif text-[18px] font-medium text-ink sm:text-[22px]">
+                <h2 className="truncate text-[17px] font-semibold text-ink sm:text-[20px]">
                   {selectedTraceAgent.name} · {t('决策轨迹')}
                 </h2>
                 <p className="mt-0.5 text-[12px] text-muted">
@@ -776,11 +776,11 @@ export function AgentsPage() {
 
       {/* Agent Trade Records Modal */}
       {selectedTradeAgent ? (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-[#0B1712]/65 p-0 backdrop-blur-sm sm:items-center sm:p-4">
-          <div role="dialog" aria-modal="true" aria-label={t('开仓记录')} className="flex h-[92dvh] w-full max-w-[920px] flex-col overflow-hidden rounded-t-[22px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)] sm:h-auto sm:max-h-[85dvh] sm:rounded-[26px]">
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-[var(--overlay)] p-0 backdrop-blur-sm sm:items-center sm:p-4">
+          <div role="dialog" aria-modal="true" aria-label={t('开仓记录')} className="flex h-[92dvh] w-full max-w-[920px] flex-col overflow-hidden rounded-t-[20px] border border-line-strong bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.45)] sm:h-auto sm:max-h-[85dvh] sm:rounded-2xl">
             <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-6 sm:py-4">
               <div className="min-w-0">
-                <h2 className="truncate font-serif text-[18px] font-medium text-ink sm:text-[22px]">
+                <h2 className="truncate text-[17px] font-semibold text-ink sm:text-[20px]">
                   {selectedTradeAgent.name} · {t('开仓记录')}
                 </h2>
                 <p className="mt-0.5 text-[12px] text-muted">
@@ -810,21 +810,21 @@ export function AgentsPage() {
 
       {/* High-Craft Editorial Agent Creation / Edit Studio */}
       {editorOpen ? (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-[#0B140F]/60 p-0 backdrop-blur-sm sm:items-center sm:p-6">
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-[var(--overlay)] p-0 backdrop-blur-sm sm:items-center sm:p-6">
           <form
             onSubmit={(event) => void submitForm(event)}
-            className="flex h-[94dvh] w-full max-w-[1040px] flex-col overflow-hidden rounded-t-[24px] border border-line bg-canvas shadow-[0_32px_90px_rgba(8,18,12,0.34)] sm:h-auto sm:max-h-[92dvh] sm:rounded-[30px]"
+            className="flex h-[94dvh] w-full max-w-[1040px] flex-col overflow-hidden rounded-t-[20px] border border-line-strong bg-canvas shadow-[0_32px_90px_rgba(0,0,0,0.5)] sm:h-auto sm:max-h-[92dvh] sm:rounded-2xl"
           >
             {/* Mobile Sheet Handle */}
             <div className="flex shrink-0 justify-center bg-raised pt-2 sm:hidden">
               <div className="h-1 w-10 rounded-full bg-line-strong" />
             </div>
             {/* Studio Header */}
-            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-raised px-4 py-3 sm:px-8 sm:py-4">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-raised px-4 py-3 sm:px-6 sm:py-4">
               <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
                 <BrandMark tone="forest" size={26} />
                 <div className="min-w-0">
-                  <h2 className="truncate font-serif text-[19px] font-normal leading-6 tracking-[-0.02em] text-ink sm:text-[24px] sm:leading-7">
+                  <h2 className="truncate text-[18px] font-semibold leading-6 tracking-[-0.02em] text-ink sm:text-[20px] sm:leading-7">
                     {form.id ? t('编辑交易 Agent') : t('打造你的交易 Agent')}
                   </h2>
                   <p className="hidden text-[12px] text-muted sm:block">
@@ -884,9 +884,9 @@ export function AgentsPage() {
                             type="button"
                             onClick={() => setForm((c) => ({ ...c, runMode: val }))}
                             className={cn(
-                              'rounded-[14px] border px-3 py-2 text-left transition-all sm:rounded-[16px] sm:px-3.5 sm:py-2.5',
+                              'rounded-xl border px-3 py-2 text-left transition-all sm:px-3.5 sm:py-2.5',
                               form.runMode === val
-                                ? 'border-[#16382B] bg-[#16382B] text-white dark:border-[#D6EE8A] dark:bg-[#D6EE8A] dark:text-[#13261B]'
+                                ? 'border-accent bg-accent text-on-accent'
                                 : 'border-line bg-canvas text-ink hover:border-line-strong',
                             )}
                           >
@@ -948,51 +948,51 @@ export function AgentsPage() {
                 )}
               </div>
 
-              {/* Right Sticky Atmospheric Preview Card */}
-              <div className="relative flex flex-col justify-between overflow-hidden border-t border-line bg-[#143528] p-5 text-white sm:p-6 lg:border-l lg:border-t-0">
+              {/* Right Sticky Dark Terminal Preview Card */}
+              <div className="relative flex flex-col justify-between overflow-hidden border-t border-line bg-[#0D1117] p-5 text-[#EAECEF] sm:p-6 lg:border-l lg:border-t-0">
                 <div
                   className="pointer-events-none absolute inset-0"
                   style={{
                     background:
-                      'radial-gradient(80% 70% at 80% 15%, rgba(92, 148, 114, 0.45) 0%, rgba(20, 53, 40, 0.92) 58%, rgba(10, 26, 19, 0.99) 100%)',
+                      'radial-gradient(80% 70% at 80% 15%, rgba(47, 129, 247, 0.22) 0%, rgba(13, 17, 23, 0.94) 58%, rgba(11, 14, 17, 1) 100%)',
                   }}
                 />
-                <div className="grain-overlay pointer-events-none absolute inset-0 opacity-35 mix-blend-overlay" />
+                <div className="terminal-grid-bg pointer-events-none absolute inset-0 opacity-60" />
 
                 <div className="relative z-10">
                   <div className="flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1.5 rounded-full bg-[#D6EE8A] px-2.5 py-0.5 text-[11px] font-semibold text-[#13261B]">
+                    <span className="inline-flex items-center gap-1.5 rounded-md bg-[#0ECB81]/14 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-[#0ECB81]">
                       <ShieldCheck size={12} />
                       {form.runMode}
                     </span>
-                    <span className="text-[11px] text-white/60">{t('实时单币连续模式')}</span>
+                    <span className="text-[11px] text-[#848E9C]">{t('实时单币连续模式')}</span>
                   </div>
 
-                  <h3 className="mt-4 font-serif text-[22px] font-normal leading-7 text-white sm:text-[26px] sm:leading-8">
+                  <h3 className="mt-4 text-[20px] font-semibold leading-7 text-white sm:text-[22px] sm:leading-8">
                     {form.name.trim() || t('未命名 Agent')}
                   </h3>
-                  <p className="mt-1 text-[12px] text-white/65">
+                  <p className="mt-1 font-mono text-[12px] text-[#848E9C]">
                     {t('绑定合约')} · {(form.symbol.trim() || 'BTC-USDT-SWAP').toUpperCase()}
                   </p>
 
-                  <div className="mt-5 space-y-2.5 rounded-[20px] border border-white/12 bg-white/[0.07] p-4 text-[12px] backdrop-blur-sm sm:mt-6 sm:space-y-3">
+                  <div className="mt-5 space-y-2.5 rounded-xl border border-white/10 bg-[#12161C]/90 p-4 text-[12px] sm:mt-6 sm:space-y-3">
                     <div className="flex justify-between gap-2">
-                      <span className="text-white/60">{t('固定保证金')}</span>
-                      <span className="font-semibold text-white">{form.allocatedBudgetUsdt || 0} USDT</span>
+                      <span className="text-[#848E9C]">{t('固定保证金')}</span>
+                      <span className="font-mono font-semibold tabular-nums text-white">{form.allocatedBudgetUsdt || 0} USDT</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="text-white/60">{t('杠杆 / 名义仓位')}</span>
-                      <span className="font-semibold text-white">
+                      <span className="text-[#848E9C]">{t('杠杆 / 名义仓位')}</span>
+                      <span className="font-mono font-semibold tabular-nums text-white">
                         {form.maxLeverage}x · ~{(Number(form.allocatedBudgetUsdt || 0) * Number(form.maxLeverage || 1)).toFixed(0)} USDT
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="text-white/60">{t('止盈 / 止损')}</span>
-                      <span className="text-right font-semibold text-[#D6EE8A]">{form.runMode === 'AUTO' ? t('三档止盈和分段止损') : t('程序规则')}</span>
+                      <span className="text-[#848E9C]">{t('止盈 / 止损')}</span>
+                      <span className="text-right font-semibold text-[#0ECB81]">{form.runMode === 'AUTO' ? t('三档止盈和分段止损') : t('程序规则')}</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="text-white/60">{t('开仓节奏')}</span>
-                      <span className="text-right font-semibold text-[#D6EE8A]">{t('启动约 1 分钟后评估 · 平仓后重新评估')}</span>
+                      <span className="text-[#848E9C]">{t('开仓节奏')}</span>
+                      <span className="text-right font-semibold text-[#58A6FF]">{t('启动约 1 分钟后评估 · 平仓后重新评估')}</span>
                     </div>
                   </div>
                 </div>
@@ -1002,14 +1002,14 @@ export function AgentsPage() {
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="h-11 w-full rounded-full bg-[#D6EE8A] text-[14px] font-semibold text-[#13261B] shadow-[0_6px_20px_rgba(0,0,0,0.22)] transition-all hover:brightness-105 disabled:opacity-50"
+                    className="h-11 w-full rounded-lg bg-[#2F81F7] text-[14px] font-semibold text-white shadow-[0_6px_20px_rgba(47,129,247,0.3)] transition-all hover:brightness-110 disabled:opacity-50"
                   >
                     {submitting ? t('提交中') : form.id ? t('保存新版本') : t('创建交易 Agent')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setEditorOpen(false)}
-                    className="h-10 w-full rounded-full border border-white/15 bg-white/5 text-[13px] font-medium text-white/80 transition-colors hover:bg-white/12"
+                    className="h-10 w-full rounded-lg border border-white/12 bg-white/5 text-[13px] font-medium text-[#EAECEF] transition-colors hover:bg-white/10"
                   >
                     {t('取消')}
                   </button>
@@ -1022,14 +1022,14 @@ export function AgentsPage() {
               <button
                 type="button"
                 onClick={() => setEditorOpen(false)}
-                className="h-11 flex-1 rounded-full border border-line-strong bg-canvas text-[14px] font-medium text-ink transition-colors hover:bg-sunken"
+                className="h-11 flex-1 rounded-lg border border-line-strong bg-canvas text-[14px] font-medium text-ink transition-colors hover:bg-sunken"
               >
                 {t('取消')}
               </button>
               <button
                 type="submit"
                 disabled={submitting}
-                className="h-11 flex-[2] rounded-full bg-[#16382B] text-[14px] font-semibold text-[#D6EE8A] shadow-[0_4px_14px_rgba(19,38,27,0.2)] transition-all hover:brightness-110 disabled:opacity-50 dark:bg-[#D6EE8A] dark:text-[#13261B]"
+                className="h-11 flex-[2] rounded-lg bg-accent text-[14px] font-semibold text-on-accent shadow-[0_4px_14px_rgba(47,129,247,0.28)] transition-all hover:brightness-110 disabled:opacity-50"
               >
                 {submitting ? t('提交中') : form.id ? t('保存新版本') : t('创建交易 Agent')}
               </button>
@@ -1106,8 +1106,8 @@ function AgentUptime({ status, startedAt }: Pick<TradingAgent, 'status' | 'start
 function StatusBadge({ status }: { status: TradingAgent['status'] }) {
   if (status === 'RUNNING') {
     return (
-      <span className="inline-flex items-center gap-1.5 rounded-full bg-[#D6EE8A] px-2.5 py-0.5 text-[11px] font-semibold text-[#13261B]">
-        <span className="size-1.5 rounded-full bg-[#13261B]" />
+      <span className="inline-flex items-center gap-1.5 rounded-md bg-up-soft px-2 py-0.5 text-[11px] font-semibold text-up">
+        <span className="size-1.5 rounded-full bg-up" />
         {t('运行中')}
       </span>
     );

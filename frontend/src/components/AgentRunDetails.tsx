@@ -108,7 +108,7 @@ export function AgentRunDetails({ runs }: { runs: AgentRun[] }) {
     {runs.map(run => {
       const { label, outcome } = decisionInfo(run.decision);
       const strong = run.decision === 'OPEN_SHORT' || run.decision === 'AUTO_ORDER_EXECUTED' || run.decision === 'MANUAL_ORDER_CREATED';
-      const badge = strong ? 'bg-[#16382B] text-[#F7FAF4]' : outcome === 'opened' ? 'bg-[#D6EE8A] text-[#13261B]'
+      const badge = strong ? 'bg-accent-soft text-accent-ink' : outcome === 'opened' ? 'bg-up-soft text-up'
         : outcome === 'skipped' || run.decision === 'CLOSED' ? 'bg-sunken text-muted' : 'bg-down-soft text-down';
       const elapsed = runDuration(run);
       return <article key={run.id} className="rounded-[18px] border border-line bg-canvas p-4">

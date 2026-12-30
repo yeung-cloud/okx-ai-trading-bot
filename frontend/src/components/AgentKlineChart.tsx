@@ -28,8 +28,8 @@ type TradeLevels = {
   confirmedStopPrice?: number | null;
 };
 
-const up = '#16a34a';
-const down = '#e11d48';
+const up = '#0ECB81';
+const down = '#F6465D';
 
 export function AgentKlineChart({ agentId, selectedBar, onBarChange, switching, failed, payload, symbol, entryPrice, trade }: {
   agentId: number;
@@ -52,7 +52,7 @@ export function AgentKlineChart({ agentId, selectedBar, onBarChange, switching, 
     if (price != null && Number.isFinite(price) && price > 0) lines.push({ label, price, color, confirmed });
   }
   if (symbol === name) {
-    addLine(t('入场价'), entryPrice, '#5388ce', true);
+    addLine(t('入场价'), entryPrice, '#2F81F7', true);
     if (trade?.symbol === name) {
       addLine(t('计划止盈') + ' 1', trade.tpPrice, up);
       addLine(t('计划止盈') + ' 2', trade.tp2Price, up);

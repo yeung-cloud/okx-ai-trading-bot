@@ -25,7 +25,16 @@ public class AuthInterceptor implements HandlerInterceptor {
         }
         String token = bearerToken(request.getHeader(HttpHeaders.AUTHORIZATION));
         Optional<String> username;
-        if (handler instanceof HandlerMethod method && method.hasMethodAnnotation(AdminOnly.class)) {
+        boolean adminOnly = handler instanceof HandlerMethod method && method.hasMethodAnnotation(AdminOnly.class);
+        if (token.startsWith(TerminalLinks.PREFIX)) {
+            AuthSessionResponse linked = authSessionService.session(token, request.getHeader(TerminalLinks.HEADER));
+            if (linked.authenticated() && adminOnly && !AuthRole.ADMIN.name().equals(linked.role())) {
+                AuthUserContext.clear();
+                response.setStatus(HttpStatus.FORBIDDEN.value());
+                return false;
+            }
+            username = linked.authenticated() ? Optional.of(linked.username()) : Optional.empty();
+        } else if (adminOnly) {
             Optional<AuthUserEntity> user = authSessionService.currentUser(token);
             if (user.isPresent() && user.orElseThrow().getRole() != AuthRole.ADMIN) {
                 AuthUserContext.clear();

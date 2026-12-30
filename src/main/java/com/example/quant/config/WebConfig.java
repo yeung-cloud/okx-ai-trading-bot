@@ -34,7 +34,7 @@ public class WebConfig implements WebMvcConfigurer {
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(environment).addPathPatterns("/api/quant/**", "/api/trading-agents/**");
-        registry.addInterceptor(authInterceptor).addPathPatterns("/api/quant/**", "/api/trading-agents/**");
+        registry.addInterceptor(environment).addPathPatterns("/api/quant/**", "/api/trading-agents/**", "/api/agent/**");
+        registry.addInterceptor(authInterceptor).addPathPatterns("/api/quant/**", "/api/trading-agents/**", "/api/agent/**");
     }
 }

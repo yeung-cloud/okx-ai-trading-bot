@@ -3,7 +3,7 @@ import { getAuthToken, getAuthUser } from '../api/auth';
 import { otherToken, switchTerminal, terminalStatus, type Terminal } from '../api/terminal';
 import { t, useLanguage } from '../i18n';
 import { cn } from '../lib/cn';
-import { Dialog, DialogContent } from './ui/dialog';
+import { LoaderCircle } from 'lucide-react';
 
 function alertLabel(code: string) {
   switch (code) {
@@ -35,9 +35,7 @@ export function TerminalSwitch({ onWarnings }: { onWarnings: (warnings: string[]
   const [other, setOther] = useState<Terminal>();
   const [offline, setOffline] = useState(false);
   const [peerUnavailable, setPeerUnavailable] = useState(false);
-  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const owner = getAuthUser();
   const token = getAuthToken();
@@ -83,6 +81,12 @@ export function TerminalSwitch({ onWarnings }: { onWarnings: (warnings: string[]
     onWarnings(currentWarnings(current, offline));
   }, [current, offline, language, onWarnings]);
 
+  useEffect(() => {
+    if (!error) return;
+    const timer = window.setTimeout(() => setError(''), 4500);
+    return () => window.clearTimeout(timer);
+  }, [error]);
+
   if (!current || current.mode === 'DISABLED') {
     return <span role="status" className="text-xs text-muted">{offline ? t('盘面未核实') : current ? t('交易禁用') : t('核对盘面中')}</span>;
   }
@@ -98,70 +102,54 @@ export function TerminalSwitch({ onWarnings }: { onWarnings: (warnings: string[]
   const warning = other && (alerts[0] || (other.engine !== 'READY' ? engine : !other.bound ? t('未绑定')
     : other.pending > 0 ? t('待处理') + ' ' + other.pending : ''));
   const local = t('本地记录，持仓数量以交易所为准。');
-  function toggle(value: boolean) {
+  const summaries = [...new Set([engine, ...alerts, other && !other.bound && t('未绑定')].filter(Boolean))];
+  const description = [target, detail, ...summaries, other && t('待处理') + ' ' + other.pending, other && local]
+    .filter(Boolean).join(' · ');
+  async function change(view: Terminal) {
     if (busy) return;
-    setPassword('');
+    if (!view.paired) {
+      setError(t('当前服务未启用双盘。需要分别接入模拟盘和实盘服务。'));
+      return;
+    }
+    setBusy(true);
     setError('');
-    setOpen(value);
+    try {
+      await switchTerminal(view);
+    } catch {
+      setBusy(false);
+      setError(t('切换失败，仍在原盘。请重试。'));
+    }
   }
   return (
-    <Dialog open={open} onOpenChange={toggle}>
-      <div aria-label={t('当前操作盘面')} className="flex items-stretch rounded-xl border border-line bg-sunken p-0.5 text-xs font-semibold">
+    <div className="relative flex shrink-0 items-center">
+      <div role="group" aria-label={t('当前操作盘面')} aria-busy={busy}
+        className="grid h-8 grid-cols-2 items-stretch rounded-lg border border-line bg-sunken p-0.5 text-xs font-semibold">
         {(['DEMO', 'LIVE'] as const).map(mode => {
           const selected = current.mode === mode;
-          return <button key={mode} type="button" aria-pressed={selected}
-            aria-label={selected ? active : undefined}
-            aria-description={selected ? activeWarnings.join(' · ') : undefined}
-            onClick={() => { if (!selected) toggle(true); }} title={selected ? [active, ...activeWarnings].join(' · ') :
-              [target, detail, engine, ...alerts, other && t('待处理') + ' ' + other.pending, other && local].filter(Boolean).join(' · ')}
-            className={cn('flex min-h-7 flex-col items-center justify-center whitespace-nowrap rounded-[9px] px-2 leading-tight sm:px-3',
-              selected ? mode === 'LIVE' ? 'bg-down text-white' : 'bg-ink text-canvas' : 'text-muted hover:text-ink')}>
-            {mode === 'LIVE' ? t('实盘') : t('模拟盘')}
-            {selected && activeWarnings.length > 0 && <span role="status" className="text-[10px]">⚠ {activeWarnings[0]}</span>}
-            {!selected && <span role="status" className={cn('text-[10px] font-normal', warning && 'text-warning')}>
-              {warning && <span className="block font-semibold">⚠ {warning}</span>}{detail}
-            </span>}
+          const label = selected ? active : target;
+          return <button type="button" key={mode} aria-label={label} aria-pressed={selected}
+            aria-description={selected ? activeWarnings.join(' · ') : description}
+            disabled={busy}
+            onClick={() => { if (!selected) void change(current); }}
+            className={cn('group/switch flex h-full min-w-[52px] items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 leading-none transition-colors focus-visible:outline-2 focus-visible:outline-accent sm:min-w-[62px] sm:px-3',
+              !selected ? 'text-muted hover:bg-raised hover:text-ink' : mode === 'LIVE'
+                ? 'bg-down-soft text-down ring-1 ring-inset ring-down/25'
+                : 'bg-raised text-ink ring-1 ring-inset ring-line')}>
+            {busy && !selected ? <LoaderCircle size={14} className="animate-spin" /> : label}
+            {!selected && !busy && <>
+              {(alerts.length > 0 || peerUnavailable) && <i aria-hidden="true" className="size-1.5 rounded-full bg-warning" />}
+              <span role="tooltip" className="pointer-events-none invisible fixed right-3 top-14 z-50 grid max-w-[calc(100vw-24px)] gap-1.5 whitespace-normal rounded-lg border border-line bg-raised p-3 text-left text-xs font-normal leading-4 text-muted shadow-lg group-hover/switch:visible group-focus-visible/switch:visible sm:absolute sm:right-0 sm:top-10 sm:w-64">
+                <span className="font-semibold text-ink">{target} · {detail}</span>
+                {other && <>
+                  <span className={warning ? 'text-warning' : ''}>{summaries.join(' · ')}</span>
+                  <span>{t('待处理')} {other.pending} · {local}</span>
+                </>}
+              </span>
+            </>}
           </button>;
         })}
       </div>
-      <DialogContent title={t('切换到{target}', { target })}
-        description={t('仅切换当前标签页。另一盘的 Agent、订单和持仓保护继续运行。')} className="max-w-[400px]" hideClose={busy}>
-        <form onSubmit={async e => {
-          e.preventDefault();
-          if (busy || !current.paired) return;
-          setBusy(true);
-          setError('');
-          try { await switchTerminal(current, password); }
-          catch (reason) {
-            setBusy(false);
-            setPassword('');
-            if ((reason as Error).message === 'EXPIRED') setOther(undefined);
-            setError(t('目标盘登录或环境核验失败，仍在原盘。'));
-          }
-        }} className="space-y-4 text-sm">
-          <p className={live ? 'text-muted' : 'font-medium text-down'}>
-            {live ? t('模拟盘使用 OKX 模拟交易账户。') : t('实盘操作涉及真实资金，切换不会自动启动交易。')}
-          </p>
-          {!current.paired ? <p>{t('当前服务未启用双盘。需要分别接入模拟盘和实盘服务。')}</p>
-            : other ? <div className="space-y-1"><p>{target} · {engine} · {other.bound ? t('已绑定') : t('未绑定')}</p>
-              {alerts.length > 0 && <p role="status" className="font-semibold text-down">{alerts.join(' · ')}</p>}
-              <p>{detail} · {t('待处理')} {other.pending}</p>
-              <p className="text-xs text-muted">{local}</p></div>
-              : <label className="block">{t('验证目标盘账号')} · {owner}
-                <input type="password" className="mt-2 block w-full rounded-lg border border-line bg-canvas px-3 py-2"
-                  autoComplete="current-password" required aria-label={t('目标盘登录密码')}
-                  placeholder={t('目标盘登录密码')} value={password} onChange={e => setPassword(e.target.value)} />
-              </label>}
-          {error && <p role="alert" className="text-down">{error}</p>}
-          <div className="flex justify-end gap-2">
-            <button type="button" disabled={busy} className="rounded-lg border border-line px-4 py-2" onClick={() => toggle(false)}>{t('取消')}</button>
-            {current.paired && <button type="submit" disabled={busy}
-              className={cn('rounded-lg px-4 py-2 font-semibold disabled:opacity-50', live ? 'bg-ink text-canvas' : 'bg-down text-white')}>
-              {busy ? t('核对盘面中') : t('确认切换到{target}', { target })}
-            </button>}
-          </div>
-        </form>
-      </DialogContent>
-    </Dialog>
+      {error && <span role="alert" className="fixed right-3 top-14 z-50 max-w-[calc(100vw-24px)] rounded-lg border border-line bg-raised px-4 py-3 text-xs text-warning shadow-lg">{error}</span>}
+    </div>
   );
 }

@@ -20,6 +20,14 @@ public class AuthSessionService {
     private final SecureRandom secureRandom = new SecureRandom();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
 
+    private final Map<String, String> parents = new ConcurrentHashMap<>();
+    private TerminalLinks links;
+
+    @Autowired
+    void configureLinks(TerminalLinks links) {
+        this.links = links;
+    }
+
     @Autowired
     public AuthSessionService(AuthUserService authUserService, AuthProperties authProperties) {
         this(authUserService, authProperties, Clock.systemUTC());
@@ -49,8 +57,32 @@ public class AuthSessionService {
         cleanupExpired();
         String token = newToken();
         Instant expiresAt = clock.instant().plusSeconds(authProperties.effectiveSessionTtlMinutes() * 60L);
-        sessions.put(token, new Session(user.getUsername(), expiresAt));
+        String peer = links != null && links.canIssue(user) ? TerminalLinks.PREFIX + newToken() : null;
+        sessions.put(token, new Session(user.getUsername(), expiresAt, peer));
+        if (peer != null) parents.put(peer, token);
         return new AuthSessionResponse(true, token, user.getUsername(), expiresAt.toEpochMilli(), user.getRole().name());
+    }
+
+    public AuthSessionResponse peerSession(String token) {
+        Session parent = unexpiredSession(token);
+        if (parent == null || parent.peer() == null) return AuthSessionResponse.unauthenticated();
+        return enabledUser(token, parent).filter(links::canIssue)
+                .map(u -> new AuthSessionResponse(true, parent.peer(), u.getUsername(),
+                        parent.expiresAt().toEpochMilli(), u.getRole().name()))
+                .orElseGet(AuthSessionResponse::unauthenticated);
+    }
+
+    String peerProof(String peer) {
+        String token = parents.get(peer);
+        Session parent = unexpiredSession(token);
+        if (parent == null || !peer.equals(parent.peer())) return null;
+        return enabledUser(token, parent).map(u -> links.proof(u, peer, clock.instant().toEpochMilli())).orElse(null);
+    }
+
+    public AuthSessionResponse session(String token, String proof) {
+        if (token == null || !token.startsWith(TerminalLinks.PREFIX)) return session(token);
+        return links == null ? AuthSessionResponse.unauthenticated()
+                : links.verify(token, proof, clock.instant().toEpochMilli(), authUserService::findEnabledUser);
     }
 
     public AuthSessionResponse session(String token) {
@@ -78,7 +110,8 @@ public class AuthSessionService {
 
     public void logout(String token) {
         if (token != null) {
-            sessions.remove(token);
+            Session removed = sessions.remove(token);
+            if (removed != null && removed.peer() != null) parents.remove(removed.peer(), token);
         }
     }
 
@@ -91,7 +124,7 @@ public class AuthSessionService {
             return null;
         }
         if (!session.expiresAt().isAfter(clock.instant())) {
-            sessions.remove(token);
+            logout(token);
             return null;
         }
         return session;
@@ -100,7 +133,7 @@ public class AuthSessionService {
     private Optional<AuthUserEntity> enabledUser(String token, Session session) {
         Optional<AuthUserEntity> user = authUserService.findEnabledUser(session.username());
         if (user.isEmpty()) {
-            sessions.remove(token);
+            logout(token);
         }
         return user;
     }
@@ -109,8 +142,9 @@ public class AuthSessionService {
         Instant now = clock.instant();
         Iterator<Map.Entry<String, Session>> iterator = sessions.entrySet().iterator();
         while (iterator.hasNext()) {
-            if (!iterator.next().getValue().expiresAt().isAfter(now)) {
-                iterator.remove();
+            var entry = iterator.next();
+            if (!entry.getValue().expiresAt().isAfter(now)) {
+                logout(entry.getKey());
             }
         }
     }
@@ -121,6 +155,6 @@ public class AuthSessionService {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
-    private record Session(String username, Instant expiresAt) {
+    private record Session(String username, Instant expiresAt, String peer) {
     }
 }

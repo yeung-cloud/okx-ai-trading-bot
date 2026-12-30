@@ -16,7 +16,7 @@ import { isReport, limits, previewLimit, toDraft, validate, type FundConfig, typ
 
 type Status = { mode: string; ordersEnabled: boolean; exam: string; brake: string | null; reviewRequested: boolean };
 const panel = 'min-w-0 rounded-[20px] border border-line bg-raised p-4 sm:rounded-[24px] sm:p-6';
-const heading = 'font-serif text-[20px] font-medium leading-7 tracking-[-0.02em] text-ink';
+const heading = 'text-[18px] font-semibold leading-6 tracking-[-0.02em] text-ink';
 const hint = 'text-[13px] leading-5 text-muted';
 
 function number(n: number, digits = 8) {

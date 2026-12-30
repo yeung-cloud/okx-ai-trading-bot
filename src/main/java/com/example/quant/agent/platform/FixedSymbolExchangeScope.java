@@ -13,7 +13,7 @@ public final class FixedSymbolExchangeScope {
     }
 
     public static void requireMatch(String policyJson, String exchangeMode, TradingMode current) {
-        if (policyJson == null) return; // Existing unversioned positions follow their original lifecycle.
+        if (policyJson == null && !"DEMO".equals(exchangeMode) && !"LIVE".equals(exchangeMode)) return;
         requireMode(exchangeMode, current);
     }
 

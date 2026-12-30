@@ -155,7 +155,7 @@ public final class TradingFeedHealth {
             evaluate(now);
         }
 
-        boolean accept(MarketEvent event,String channel,Long previous,Long sequence,long receivedNanos) {
+        synchronized boolean accept(MarketEvent event,String channel,Long previous,Long sequence,long receivedNanos) {
             if (symbols.get(name) != this) return false;
             Long last = sequences.get(channel);
             boolean reset = previous != null && previous == -1L;

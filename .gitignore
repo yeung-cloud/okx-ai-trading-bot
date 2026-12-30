@@ -7,6 +7,7 @@ target/
 .akshare-venv/
 .akshare-venv-linux/
 akshare-service/__pycache__/
+scripts/__pycache__/
 frontend/node_modules/
 frontend/dist/
 frontend/*.tsbuildinfo
@@ -56,5 +57,6 @@ backups/
 *.mv.db
 /.miren/*
 !/.miren/app.toml
+!/.miren/live.toml
 
 *.deb

@@ -31,7 +31,7 @@ export const elevation = {
   overlay: '0 1px 1px rgba(16, 20, 28, 0.04), 0 16px 40px rgba(16, 20, 28, 0.12)',
 };
 export const motion = '200ms ease';
-export const fontFamily = 'Inter, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
+export const fontFamily = '"IBM Plex Sans", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
 export const numeric = { fontVariantNumeric: 'tabular-nums' as const };
 export const safeArea = {
   top: 'env(safe-area-inset-top, 0px)',

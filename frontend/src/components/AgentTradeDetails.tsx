@@ -169,7 +169,7 @@ function TradeCard({ trade, current, floating }: { trade: AgentTradeRecord; curr
     <header className="flex flex-wrap items-center gap-2">
       <strong className="text-sm">{trade.symbol}</strong>
       <span className={`rounded-full px-2.5 py-1 font-semibold ${side === 'LONG' ? 'bg-up-soft text-up' : side === 'SHORT' ? 'bg-down-soft text-down' : 'bg-sunken'}`}>{directionLabel(side)}</span>
-      <span className={`rounded-full px-2.5 py-1 font-semibold ${open ? 'bg-[#D6EE8A] text-[#13261B]' : 'bg-sunken ' + tone(net)}`}>{t(status)}</span>
+      <span className={`rounded-md px-2 py-0.5 font-semibold ${open ? 'bg-up-soft text-up' : 'bg-sunken ' + tone(net)}`}>{t(status)}</span>
       {duration && <span className="text-muted">{duration}</span>}
       {trade.aiModel && <span className="wrap-anywhere text-muted">{trade.aiModel === 'REALTIME_SINGLE_SYMBOL' ? t('实时引擎') : trade.aiModel}</span>}
       {Number.isFinite(openedAt) && <time className="text-faint sm:ml-auto" dateTime={trade.openedAt}>{new Date(openedAt).toLocaleString(getLanguage())}</time>}

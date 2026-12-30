@@ -1,10 +1,11 @@
+# Local paired entry. Update both services with scripts/miren_pair.py --deploy.
 name = "okx-quant"
 
 [build]
 dockerfile = "Dockerfile"
 
 [services.web]
-command = "exec /app/start-miren.sh"
+command = "exec /app/paired-entry.sh"
 port = 8080
 port_timeout = "3m"
 
@@ -14,7 +15,7 @@ num_instances = 1
 shutdown_timeout = "40s"
 
 [addons.miren-mysql]
-variant = "shared"
+variant = "small"
 version = "8"
 
 [[env]]
@@ -46,3 +47,21 @@ ref = "okx-quant/credential-master-key"
 key = "QUANT_AUTH_PASSWORD"
 backend = "cluster"
 ref = "okx-quant/bootstrap-admin-password"
+
+[[env]]
+key = "TRADING_MODE"
+value = "DEMO"
+
+[[env]]
+key = "QUANT_TERMINAL_PAIRED"
+value = "true"
+
+[[env]]
+key = "QUANT_TERMINAL_LINKS"
+backend = "cluster"
+ref = "okx-quant/terminal-links"
+
+# Public certificate fingerprint of the local Miren ingress, never a private key.
+[[env]]
+key = "QUANT_INGRESS_SHA256"
+value = "ebe36a8841daceb50332e997a7f9564f962c460a70ff7dffa5eeeaa27e0a1c52"

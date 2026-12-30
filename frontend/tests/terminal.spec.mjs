@@ -7,7 +7,7 @@ import { analytics, decisions, decisionId, radar, replay, symbol } from './fixtu
 const site = 'https://terminal.test';
 const dist = resolve(process.env.QUANT_TEST_DIST || 'dist');
 const owner = 'test-user';
-const session = mode=>({authenticated:true,username:owner,role:'USER',token:'fixture-'+mode});
+const session = mode=>({authenticated:true,username:owner,role:'USER',token:mode==='LIVE'?'peer.fixture-LIVE':'fixture-DEMO'});
 const status = mode=>({
   username:owner,mode,engine:mode==='LIVE'?'DEGRADED':'READY',paired:true,bound:true,alerts:[],
   running:mode==='DEMO'?3:5,holding:mode==='DEMO'?1:4,pending:mode==='DEMO'?1:7,
@@ -35,14 +35,14 @@ async function setup(page,{paired=true,authorized=false,peer,failRadar=false,exp
     const pinned = headers['x-quant-environment'];
     if (pinned && pinned!==mode) errors.push('Cross-environment header');
     if (path==='auth/registration-config') return route.fulfill({json:{registrationEnabled:false}});
-    if (path!=='auth/login' && headers.authorization!=='Bearer '+session(mode).token) errors.push('Cross-session request');
+    if (headers.authorization!=='Bearer '+session(mode).token) errors.push('Cross-session request');
     calls.push({mode,path,method:request.method(),pinned,symbol:searchParams.get('symbol'),stage:searchParams.get('stage')});
     const send = (json,http=200,header=mode)=>route.fulfill({json,status:http,headers:{'X-Quant-Environment':header}});
-    if (path==='auth/login') {
-      const data = request.postDataJSON();
-      if (data.username!==owner || data.password!=='fixture-password' || pinned!==mode) return send({},401);
-      if (peer==='wrong-login') return send(session(mode),200,'DEMO');
-      return send(session(mode));
+    if (path==='auth/peer-session') {
+      if (other || pinned!=='DEMO' || request.method()!=='POST' || request.postData()) errors.push('invalid delegation');
+      if (peer==='wrong-login') return send(session('LIVE'),200,'LIVE');
+      if (peer==='unlinked') return send({authenticated:false},403);
+      return send(session('LIVE'));
     }
     if (path==='auth/logout') return send({});
     if (request.method()!=='GET') { errors.push('Unexpected mutation '+path); return route.abort(); }
@@ -59,6 +59,7 @@ async function setup(page,{paired=true,authorized=false,peer,failRadar=false,exp
       if (other && peer==='unreachable') return send({},503);
       if (other && peer==='misroute') return send(status('DEMO'),200,'DEMO');
       if (other && peer==='wrong-user') return send({...status(mode),username:'different-owner'});
+      if (!other && peer==='blocked') return send({...status(mode),engine:'BLOCKED'});
       return send({...status(mode),paired});
     }
     if (path==='system/runtime-status') return send({tradingMode:mode,okxRest:'CONNECTED',tradingEngine:'READY',
@@ -79,12 +80,13 @@ async function setup(page,{paired=true,authorized=false,peer,failRadar=false,exp
     if (sessionStorage.getItem('fixture-loaded')) return;
     sessionStorage.setItem('fixture-loaded','yes');
     localStorage.setItem('quant.auth.user',owner);
+    localStorage.setItem('quant.auth.role','USER');
     localStorage.setItem('quant.auth.token','fixture-DEMO');
     localStorage.setItem('quant.auth.sessionId','primary-login-id');
     if (authorized) {
       sessionStorage.setItem('quant.peer.auth.sessionId','primary-login-id');
       sessionStorage.setItem('quant.peer.auth.user',owner);
-      sessionStorage.setItem('quant.peer.auth.token','fixture-LIVE');
+      sessionStorage.setItem('quant.peer.auth.token','peer.fixture-LIVE');
       sessionStorage.setItem('quant.peer.expectedMode','LIVE');
     }
   },{owner,authorized});
@@ -108,36 +110,32 @@ test('both engines active with open positions and orders, switch the current tab
   await visit(page,'decisions?symbol='+symbol);
   await expect(button(page,'模拟盘')).toHaveAttribute('aria-pressed','true');
   await button(page,/实盘.*待连接/).click();
-  await expect(page.getByText('仅切换当前标签页。另一盘的 Agent、订单和持仓保护继续运行。')).toBeVisible();
-  await page.getByLabel('目标盘登录密码').fill('fixture-password');
-  await capture(page,'auth-dialog');
-  await button(page,'确认切换到实盘').click();
+  await expect(page.getByLabel('目标盘登录密码')).toHaveCount(0);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(button(page,'实盘')).toHaveAttribute('aria-pressed','true');
   await expect(button(page,/模拟盘.*3 运行 · 1 持仓/)).toBeVisible();
   await expect(page).toHaveURL(site+'/#/decisions');
   await expect(page.getByText('MAX_RISK')).toBeVisible();
   expect(calls.some(c=>c.mode==='LIVE' && c.path==='research/decisions' && !c.symbol && c.pinned==='LIVE')).toBe(true);
+  await button(page,/模拟盘.*运行/).focus();
+  await expect(page.getByRole('tooltip')).toContainText('待处理 1');
   await button(page,/模拟盘.*运行/).click();
-  await expect(page.getByRole('dialog')).toContainText('待处理 1');
-  await button(page,'确认切换到模拟盘').click();
   await expect(button(page,'模拟盘')).toHaveAttribute('aria-pressed','true');
   await expect(button(page,/实盘.*5 运行 · 4 持仓/)).toBeVisible();
-  await expect(button(page,/实盘.*5 运行/)).toHaveAttribute('title',/运行异常.*待处理 7/);
-  expect(calls.filter(c=>c.method!=='GET').map(c=>c.path)).toEqual(['auth/login']);
+  await expect(button(page,/实盘.*5 运行/)).toHaveAttribute('aria-description',/运行异常.*待处理 7/);
+  expect(calls.filter(c=>c.method!=='GET').map(c=>c.path)).toEqual(['auth/peer-session']);
   expect(errors).toEqual([]);
 });
 
-for (const peer of ['misroute','unreachable','wrong-user','wrong-login']) test('failed switch stays on the active account · '+peer,async({page})=>{
+for (const peer of ['misroute','unreachable','wrong-user','wrong-login','unlinked']) test('failed switch stays on the active account · '+peer,async({page})=>{
   const {calls,errors} = await setup(page,{peer});
   await visit(page,'decisions');
   await button(page,/实盘.*待连接/).click();
-  await page.getByLabel('目标盘登录密码').fill('fixture-password');
-  await button(page,'确认切换到实盘').click();
   await expect(page.getByRole('alert')).toContainText('仍在原盘');
-  await expect(page.getByLabel('目标盘登录密码')).toHaveValue('');
-  await button(page,'取消').click();
+  await expect(page.getByLabel('目标盘登录密码')).toHaveCount(0);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(button(page,'模拟盘')).toHaveAttribute('aria-pressed','true');
-  expect(calls.filter(c=>c.mode==='LIVE').every(c=>['auth/login','terminal'].includes(c.path))).toBe(true);
+  expect(calls.filter(c=>c.mode==='LIVE').every(c=>c.path==='terminal')).toBe(true);
   expect(await page.evaluate(()=>sessionStorage.getItem('quant.peer.auth.user'))).toBeNull();
   expect(errors).toEqual([]);
 });
@@ -254,13 +252,15 @@ test('effective peer alerts remain visible with ready connections and allow swit
   await expect(peer).toBeVisible();
   await expect(page.getByText('运行正常',{exact:true})).toBeVisible();
   await expect(peer).toContainText('5 运行 · 4 持仓');
-  await peer.click();
-  const modal=page.getByRole('dialog');
+  await peer.hover();
+  const modal=page.getByRole('tooltip');
   for (const label of ['保护异常','保护待核实','订单待核对','未接管持仓','Agent 异常','本地记录']) await expect(modal).toContainText(label);
   await expect(modal).not.toContainText('运行正常');
-  await button(page,'确认切换到实盘').click();
+  expect((await modal.innerText()).match(/紧急停止/g)).toHaveLength(1);
+  await expect(peer).not.toHaveAttribute('title');
+  await peer.click();
   await expect(button(page,'实盘')).toHaveAttribute('aria-pressed','true');
-  await expect(button(page,'实盘')).toContainText('紧急停止');
+  await expect(button(page,'实盘')).toHaveAttribute('aria-description', /紧急停止/);
   await expect(page.getByText('运行正常',{exact:true})).toHaveCount(0);
   await button(page,'运行状态').click();
   await expect(page.locator('#runtime-status-detail')).toContainText('保护异常');
@@ -307,7 +307,6 @@ test('a peer session expiry keeps the primary login and reloads its tab without 
   const {calls,errors}=await setup(page,{authorized:true,expired});
   await visit(page,'radar');
   await button(page,/实盘.*5 运行/).click();
-  await button(page,'确认切换到实盘').click();
   await expect(button(page,'实盘')).toHaveAttribute('aria-pressed','true');
   expired.add('LIVE');
   await page.reload();
@@ -329,20 +328,34 @@ test('a different primary login generation revokes the old peer even for the sam
   expect(calls.filter(c=>c.method!=='GET')).toEqual([]);
 });
 
-test('an expired primary bearer in another tab keeps an authenticated peer running',async ({page,context})=>{
+test('old independently logged in LIVE sessions cannot be reused by the main terminal',async ({page})=>{
+  const {calls}=await setup(page,{authorized:true});
+  await visit(page,'radar');
+  await expect(button(page,'模拟盘')).toBeVisible();
+  await page.evaluate(()=>{
+    sessionStorage.setItem('quant.peer.auth.token','legacy-live');
+    sessionStorage.setItem('quant.terminal.endpoint','peer');
+  });
+  calls.length=0;
+  await page.reload();
+  await expect(button(page,'模拟盘')).toHaveAttribute('aria-pressed','true');
+  expect(await page.evaluate(()=>sessionStorage.getItem('quant.peer.auth.token'))).toBeNull();
+  expect(calls.filter(c=>c.mode==='LIVE')).toEqual([]);
+});
+
+test('an expired primary bearer in another tab also revokes the linked peer',async ({page,context})=>{
   const expired=new Set();
   const {errors,calls}=await setup(page,{authorized:true,expired});
   await visit(page,'radar');
   await button(page,/实盘.*5 运行/).click();
-  await button(page,'确认切换到实盘').click();
   await expect(button(page,'实盘')).toHaveAttribute('aria-pressed','true');
   expired.add('DEMO');
   const other=await context.newPage();
   await visit(other,'radar');
   await expect.poll(()=>page.evaluate(()=>localStorage.getItem('quant.auth.token'))).toBeNull();
-  await page.reload();
-  await expect(button(page,'实盘')).toHaveAttribute('aria-pressed','true');
-  await expect(button(page,/模拟盘.*待连接/)).toBeVisible();
+  await expect.poll(()=>page.evaluate(()=>sessionStorage.getItem('quant.peer.auth.token'))).toBeNull();
+  await expect(button(page,'实盘')).toHaveCount(0);
+  await expect.poll(()=>page.evaluate(()=>sessionStorage.getItem('quant.terminal.endpoint'))).toBeNull();
   expect(calls.filter(c=>c.method!=='GET')).toEqual([]);
   expect(errors).toEqual([]);
 });
@@ -351,7 +364,6 @@ test('explicit logout from the peer revokes both scoped sessions',async ({page})
   const {calls,errors}=await setup(page,{authorized:true});
   await visit(page,'radar');
   await button(page,/实盘.*5 运行/).click();
-  await button(page,'确认切换到实盘').click();
   await expect(button(page,'实盘')).toHaveAttribute('aria-pressed','true');
   await button(page,/test-user/).click();
   const reloaded=page.waitForEvent('domcontentloaded');
@@ -367,7 +379,6 @@ for (const problem of ['503','misroute']) test('failed session validation cannot
   const {calls,errors}=await setup(page,{authorized:true,sessionFailure});
   await visit(page,'radar');
   await button(page,/实盘.*5 运行/).click();
-  await button(page,'确认切换到实盘').click();
   await expect(button(page,'实盘')).toHaveAttribute('aria-pressed','true');
   sessionFailure.LIVE=problem;
   await page.reload();
@@ -408,9 +419,29 @@ for (const [peer, warning] of [['stale', '保护核验过期'], ['unchecked', '�
     const {calls,errors}=await setup(page,{authorized:true,peer});
     await visit(page,'radar');
     const other=button(page,/实盘.*5 运行/);
-    await expect(other).toContainText(warning);
+    await other.focus();
+    await expect(page.getByRole('tooltip')).toContainText(warning);
     await expect(other).toContainText('5 运行 · 4 持仓');
     await assertFits(page);
     expect(calls.filter(c=>c.method!=='GET')).toEqual([]);
     expect(errors).toEqual([]);
   });
+
+test('blocked desktop and mobile switch has a single risk status and no confirmation', async ({page})=>{
+  const {calls,errors}=await setup(page,{peer:'blocked'});
+  await visit(page,'radar');
+  for (const width of [1440,375]) {
+    await page.setViewportSize({width,height:840});
+    await expect(button(page,'模拟盘')).toHaveAttribute('aria-pressed','true');
+    await expect(button(page,'模拟盘')).toHaveText('模拟盘');
+    await expect(button(page,'实盘')).toHaveAttribute('aria-pressed','false');
+    await expect(page.getByText('已拦截',{exact:true})).toHaveCount(1);
+    await assertFits(page);
+    await capture(page,'compact-'+width);
+  }
+  await button(page,'实盘').click();
+  await expect(button(page,'实盘')).toHaveAttribute('aria-pressed','true');
+  await capture(page,'compact-live');
+  expect(calls.some(c=>c.path==='auth/login')).toBe(false);
+  expect(errors).toEqual([]);
+});

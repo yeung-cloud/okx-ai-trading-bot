@@ -1,4 +1,4 @@
-// A session group binds the two independent logins to one primary sign-in.
+// Only a delegated LIVE session may accompany the primary DEMO login.
 // The group id is public metadata. Never copy a peer bearer to localStorage.
 const selectionKey = 'quant.terminal.endpoint';
 const primarySlot = 'quant.';
@@ -41,7 +41,8 @@ if (root.token && root.username && !root.id) {
 }
 const saved = read(sessionStorage, peerSlot);
 if (saved.token || sessionStorage.getItem(selectionKey) === 'peer') {
-  if (!saved.id || !saved.token || saved.id !== root.id || saved.username !== root.username) resetSelection();
+  if (!root.token || !saved.id || !saved.token.startsWith('peer.') ||
+      saved.id !== root.id || saved.username !== root.username) resetSelection();
 }
 export const onPeer = sessionStorage.getItem(selectionKey) === 'peer';
 export const modeKey = (onPeer ? peerSlot : primarySlot) + 'expectedMode';
@@ -69,10 +70,6 @@ function sameAccount(a: typeof root, b: typeof root) {
 function matchesDocument() {
   if (changing) return false;
   const now = read(localStorage, primarySlot);
-  if (onPeer && root.id && now.id === root.id && now.username === root.username && !now.token) {
-    // A primary 401 expires that bearer only. A logout also removes the group.
-    root = now;
-  }
   if (sameAccount(root, now) && (!onPeer || sameAccount(active, read(sessionStorage, peerSlot)))) return true;
   resetSelection();
   reload();
@@ -115,6 +112,7 @@ export function expireSession() {
     dropPeer();
     reload();
   } else {
+    resetSelection();
     localStorage.removeItem(primarySlot + 'auth.token');
     localStorage.removeItem(primarySlot + 'auth.role');
     root = read(localStorage, primarySlot);
@@ -134,6 +132,7 @@ export function logoutSession() {
 export function otherToken(owner: string) {
   if (!matchesDocument() || !root.id || !owner || owner !== active.username) return null;
   const other = onPeer ? root : read(sessionStorage, peerSlot);
+  if (!onPeer && !other.token.startsWith('peer.')) return null;
   return other.id === root.id && other.username === owner && other.token ? other.token : null;
 }
 
@@ -142,9 +141,8 @@ export function selectPeer(owner: string, mode: string, currentToken: string, to
   if (!root.id || active.username !== owner || root.username !== owner
     || (fresh ? fresh.username !== owner || fresh.token !== token : otherToken(owner) !== token)) throw new Error('MISMATCH');
   if (fresh) {
-    if (onPeer) write(localStorage, primarySlot, fresh, newGroup());
-    else write(sessionStorage, peerSlot, fresh, root.id);
-    if (onPeer) sessionStorage.setItem(peerSlot + 'auth.sessionId', localStorage.getItem(primarySlot + 'auth.sessionId')!);
+    if (onPeer || mode !== 'LIVE') throw new Error('MISMATCH');
+    write(sessionStorage, peerSlot, fresh, root.id);
   }
   sessionStorage.setItem(otherKey, mode);
   sessionStorage.setItem(selectionKey, onPeer ? 'primary' : 'peer');

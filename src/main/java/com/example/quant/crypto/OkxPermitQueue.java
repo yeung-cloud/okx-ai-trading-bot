@@ -7,6 +7,7 @@ import io.github.resilience4j.ratelimiter.RequestNotPermitted;
 import io.github.resilience4j.ratelimiter.internal.AtomicRateLimiter;
 import java.util.ArrayDeque;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -31,7 +32,7 @@ final class OkxPermitQueue {
     private final ArrayDeque<Grant> reads = new ArrayDeque<>();
     private final ArrayDeque<Ticket> urgent = new ArrayDeque<>();
     private final ArrayDeque<Ticket> normal = new ArrayDeque<>();
-    private volatile int waiting;
+    private final AtomicInteger waiting = new AtomicInteger();
 
     OkxPermitQueue(RateLimiter limiter) {
         this(limiter,20); // GET /trade/orders-algo-pending per UID
@@ -50,12 +51,12 @@ final class OkxPermitQueue {
 
     // A hint for optional public refreshes only. The request must still acquire its normal permit.
     boolean idleCapacity() {
-        return waiting == 0 && limiter.getMetrics().getAvailablePermissions()
+        return waiting.get() == 0 && limiter.getMetrics().getAvailablePermissions()
                 > limiter.getRateLimiterConfig().getLimitForPeriod() / 2;
     }
 
     void monitor(ExecutionPulse pulse,String name) {
-        pulse.watchBacklog(name, () -> waiting, LANE_LIMIT*2);
+        pulse.watchBacklog(name, waiting::get, LANE_LIMIT*2);
     }
 
     void acquire(boolean protect, ExecutionPulse pulse,String identity) {
@@ -80,7 +81,7 @@ final class OkxPermitQueue {
                 if (full || timeout <= 0) throw rejected();
                 Ticket ticket = new Ticket(gate.newCondition(),account);
                 lane.addLast(ticket);
-                waiting++;
+                waiting.incrementAndGet();
                 try {
                     for (;;) {
                         now = System.nanoTime();
@@ -103,7 +104,7 @@ final class OkxPermitQueue {
                     }
                 } finally {
                     lane.removeFirstOccurrence(ticket);
-                    waiting--;
+                    waiting.decrementAndGet();
                     var next = head(System.nanoTime());
                     if (next != null) next.wake().signal();
                 }

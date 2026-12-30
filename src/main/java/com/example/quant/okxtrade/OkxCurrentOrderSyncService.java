@@ -389,17 +389,17 @@ public class OkxCurrentOrderSyncService {
         var id = entry.getId();
         var evidence = readMissing(entry);
         try {
-            return orderTransaction.execute(tx -> reconcileLatest(id, orders, clients, evidence));
+            return Boolean.TRUE.equals(orderTransaction.execute(tx -> reconcileLatest(id, orders, clients, evidence)));
         } catch (ObjectOptimisticLockingFailureException conflict) {
             // Never replay the same exchange response against a changed local revision.
             pauseBetweenMissingOrders();
             var current = orderTransaction.execute(tx -> tradeOrderRepository.findById(id).orElse(null));
-            if (!ownedByCurrentUser(current) || !exchangeMode().equals(current.getExchangeMode())
+            if (current == null || !ownedByCurrentUser(current) || !exchangeMode().equals(current.getExchangeMode())
                     || !ACTIVE_ENTRY_STATUSES.contains(current.getStatus()) || isSingleSymbolAgentOrder(current)
                     || isCompleteEffectiveAlgo(current) && !hasPendingDetail(current)) return false;
             if (listedOnExchange(current, orders, clients)) return pendingOutsideStatusCount(current);
             var refreshed = readMissing(current);
-            return orderTransaction.execute(tx -> reconcileLatest(id, orders, clients, refreshed));
+            return Boolean.TRUE.equals(orderTransaction.execute(tx -> reconcileLatest(id, orders, clients, refreshed)));
         }
     }
 

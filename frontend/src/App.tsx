@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { Admin, CustomRoutes, Resource } from 'react-admin';
 import { Navigate, Route } from 'react-router-dom';
 import { getAuthToken, subscribeAuthChange } from './api/auth';
@@ -7,10 +7,11 @@ import { quantDataProvider } from './api/quantDataProvider';
 import { AppNotification } from './components/AppNotification';
 import { t, useAdminI18n } from './i18n';
 import { appIcons, AppLayout } from './layout';
+import { applyTheme, readTheme, type ThemeMode } from './lib/theme';
 import { Dashboard } from './pages/Dashboard';
 import { LandingPage } from './pages/LandingPage';
 import { LoginPage } from './pages/LoginPage';
-import { theme } from './theme';
+import { darkTheme, lightTheme } from './theme';
 
 const ShadowPage = lazy(() => import('./pages/research/ShadowPage'));
 const LatencyPage = lazy(() => import('./pages/research/LatencyPage'));
@@ -36,12 +37,37 @@ function isLandingHash(hash: string) {
   return hash === '' || hash === '#' || hash === '#/';
 }
 
+function subscribeTheme(listener: () => void) {
+  const observer = new MutationObserver(listener);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+  return () => observer.disconnect();
+}
+
+function getThemeSnapshot(): ThemeMode {
+  return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+}
+
 export default function App() {
   const i18nProvider = useAdminI18n();
+  const colorMode = useSyncExternalStore(subscribeTheme, getThemeSnapshot, readTheme);
   const [hasToken, setHasToken] = useState(() => Boolean(getAuthToken()));
   const [hash, setHash] = useState(() => window.location.hash);
   const [preferredAuthMode, setPreferredAuthMode] = useState<'login' | 'register'>(() =>
     window.location.hash.includes('mode=register') ? 'register' : 'login',
+  );
+
+  useEffect(() => {
+    applyTheme(readTheme());
+  }, []);
+
+  const handleBackHome = useCallback(() => {
+    window.location.hash = '#/';
+    setHash('#/');
+  }, []);
+
+  const loginElement = useMemo(
+    () => <LoginPage initialMode={preferredAuthMode} onBackHome={handleBackHome} />,
+    [preferredAuthMode, handleBackHome],
   );
 
   useEffect(() => {
@@ -86,18 +112,10 @@ export default function App() {
         authProvider={authProvider}
         i18nProvider={i18nProvider}
         dashboard={Dashboard}
-        loginPage={() => (
-          <LoginPage
-            initialMode={preferredAuthMode}
-            onBackHome={() => {
-              window.location.hash = '#/';
-              setHash('#/');
-            }}
-          />
-        )}
+        loginPage={loginElement}
         layout={AppLayout}
         notification={AppNotification}
-        theme={theme}
+        theme={colorMode === 'dark' ? darkTheme : lightTheme}
         requireAuth
       >
         <Resource name="contractCandidates" list={ContractCandidateList} icon={appIcons.contract} options={{ label: t('OKX合约') }} />

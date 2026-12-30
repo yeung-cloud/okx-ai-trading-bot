@@ -24,11 +24,12 @@ public class SingleSymbolAccountLock {
         int users; // increment and decrement only inside ConcurrentHashMap.compute
     }
     private final ConcurrentHashMap<String,Lease> locks = new ConcurrentHashMap<>();
-    private record Held(String owner, Connection session, String key, boolean protectionOnly) {}
+    private record Held(String owner, Connection session, String legacyKey, String scopedKey, boolean protectionOnly) {}
     private final ThreadLocal<Held> held = new ThreadLocal<>();
     private final com.zaxxer.hikari.HikariDataSource mysqlPool;
     private final Semaphore databaseSlots = new Semaphore(1, true);
     private final Semaphore protectionSlot = new Semaphore(0, true);
+    private final Object slotConfigLock = new Object();
     private volatile boolean capacityKnown;
 
     SingleSymbolAccountLock(DataSource dataSource) {
@@ -44,7 +45,7 @@ public class SingleSymbolAccountLock {
         if (mysqlPool == null || capacityKnown) return;
         int max = mysqlPool.getMaximumPoolSize();
         if (max <= 0) return;
-        synchronized (databaseSlots) {
+        synchronized (slotConfigLock) {
             if (capacityKnown) return;
             int normal = Math.max(1, (max - 2) / 2);
             if (normal > 1) databaseSlots.release(normal - 1);
@@ -122,7 +123,7 @@ public class SingleSymbolAccountLock {
                     return runWithMysqlLock(connection, owner, timeoutSeconds, slot == protectionSlot, work);
             }
             // Local-only dialects need the JVM lock, but no idle JDBC lease during exchange I/O.
-            return execute(new Held(owner,null,null,slot == protectionSlot),work);
+            return execute(new Held(owner,null,null,null,slot == protectionSlot),work);
         } catch (SQLException ex) {
             throw new IllegalStateException("Single-symbol account lock unavailable", ex);
         } finally {
@@ -139,7 +140,9 @@ public class SingleSymbolAccountLock {
         if (lease.session() == null) return;
         long started = System.nanoTime();
         try {
-            if (!lockFunction(lease.session(), "SELECT IS_USED_LOCK(?) = CONNECTION_ID()", lease.key()))
+            String check = "SELECT IS_USED_LOCK(?) = CONNECTION_ID()";
+            if (!lockFunction(lease.session(), check, lease.legacyKey())
+                    || (lease.scopedKey() != null && !lockFunction(lease.session(), check, lease.scopedKey())))
                 throw new IllegalStateException("ACCOUNT_ENTRY_LEASE_LOST");
         } catch (SQLException unavailable) {
             throw new IllegalStateException("ACCOUNT_ENTRY_LEASE_UNKNOWN", unavailable);
@@ -156,30 +159,62 @@ public class SingleSymbolAccountLock {
 
     private <T> T runWithMysqlLock(Connection connection, String owner, int timeoutSeconds,
                                    boolean protectionOnly, Supplier<T> work) throws SQLException {
-        String name = "quant:ss:" + UUID.nameUUIDFromBytes(owner.getBytes(StandardCharsets.UTF_8));
-        boolean safeToReturn = false;
-        try {
+        String catalog = connection.getCatalog();
+        String legacy = lockName(owner);
+        String scoped = catalog == null || catalog.isBlank() ? null : lockName(catalog + "\0" + owner);
+        // During a rolling upgrade, serialize with both owner-only and catalog-scoped peers.
+        // Always take the owner lock first. The same session releases both in reverse order.
+        try (var session = new MysqlSession(connection);
+             var first = session.acquire(legacy, timeoutSeconds)) {
+            if (first == null) return null;
+            var lease = new Held(owner, connection, legacy, scoped, protectionOnly);
+            if (scoped == null) return execute(lease, work);
+            try (var second = session.acquire(scoped, timeoutSeconds)) {
+                return second == null ? null : execute(lease, work);
+            }
+        }
+    }
+
+    private static String lockName(String scope) {
+        return "quant:ss:" + UUID.nameUUIDFromBytes(scope.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @FunctionalInterface
+    private interface NamedLock extends AutoCloseable {
+        @Override void close() throws SQLException;
+    }
+
+    private final class MysqlSession implements AutoCloseable {
+        private final Connection connection;
+        private boolean uncertain;
+
+        MysqlSession(Connection connection) { this.connection = connection; }
+
+        NamedLock acquire(String name, int timeoutSeconds) throws SQLException {
             long started = System.nanoTime();
-            boolean acquired;
-            try { acquired = acquireMysqlLock(connection, name, timeoutSeconds); }
-            finally { ExecutionSpan.stage("lock_wait",System.nanoTime()-started); }
-            if (!acquired) {
-                safeToReturn = true; // GET_LOCK explicitly reported contention.
-                return null;
-            }
+            uncertain = true;
             try {
-                return execute(new Held(owner,connection,name,protectionOnly),work);
+                boolean acquired = acquireMysqlLock(connection, name, timeoutSeconds);
+                uncertain = false;
+                return acquired ? () -> release(name) : null;
             } finally {
-                safeToReturn = lockFunction(connection, "SELECT RELEASE_LOCK(?)", name);
-                if (!safeToReturn) throw new IllegalStateException("Lost single-symbol account lock");
+                ExecutionSpan.stage("lock_wait", System.nanoTime() - started);
             }
-        } finally {
-            // Advisory locks survive a transaction rollback. An ambiguous acquire/release must
-            // never leave a pooled physical session holding a previous owner's lock.
-            if (!safeToReturn) {
-                if (dataSource instanceof com.zaxxer.hikari.HikariDataSource pool) pool.evictConnection(connection);
-                else connection.abort(Runnable::run);
-            }
+        }
+
+        private void release(String name) throws SQLException {
+            boolean priorFailure = uncertain;
+            uncertain = true;
+            if (!lockFunction(connection, "SELECT RELEASE_LOCK(?)", name))
+                throw new IllegalStateException("Lost single-symbol account lock");
+            uncertain = priorFailure;
+        }
+
+        @Override public void close() throws SQLException {
+            // Even a successful release of the first lock cannot clear an ambiguous second operation.
+            if (!uncertain) return;
+            if (dataSource instanceof com.zaxxer.hikari.HikariDataSource pool) pool.evictConnection(connection);
+            else connection.abort(Runnable::run);
         }
     }
 

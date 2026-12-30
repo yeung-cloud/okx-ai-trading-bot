@@ -15,6 +15,14 @@ public final class OkxEntryRead {
 
     private OkxEntryRead() {}
 
+    public static LongSupplier capture() {
+        return WINDOW.get();
+    }
+
+    public static <T> T propagate(LongSupplier captured, Supplier<T> work) {
+        return captured == null ? work.get() : within(captured, work);
+    }
+
     public static <T> T within(LongSupplier remaining, Supplier<T> work) {
         var outer = WINDOW.get();
         WINDOW.set(outer == null ? remaining : () -> Math.min(outer.getAsLong(),remaining.getAsLong()));

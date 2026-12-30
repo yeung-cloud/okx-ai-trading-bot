@@ -84,7 +84,7 @@ final class ShadowWorker implements AutoCloseable {
         catch (RejectedExecutionException busy) { pulse.count("shadow_deferred"); }
     }
 
-    void drain() {
+    synchronized void drain() {
         if (!enabled) return;
         pulse.queue("shadow",1,0,1);
         long errors = store.errors();

@@ -481,9 +481,13 @@ public class OkxRestClient {
                 if (pulse != null) pulse.measure("api_request", finished - started);
             }
             JsonNode root = null;
+            String body = response.body();
             if (singleOrder != null) {
+                if (body == null) {
+                    throw new IllegalStateException("UNREADABLE_ORDER_RECEIPT HTTP " + response.statusCode());
+                }
                 try {
-                    root = objectMapper.readTree(response.body());
+                    root = objectMapper.readTree(body);
                 } catch (JsonProcessingException malformed) {
                     throw new IllegalStateException("UNREADABLE_ORDER_RECEIPT HTTP " + response.statusCode());
                 }
@@ -491,9 +495,12 @@ public class OkxRestClient {
                         singleOrder.path("clOrdId").asText(""), singleOrder.path("instId").asText(""));
             }
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw httpFailure(response.statusCode(), response.body());
+                throw httpFailure(response.statusCode(), body);
             }
-            if (root == null) root = objectMapper.readTree(response.body());
+            if (root == null) {
+                if (body == null) throw new IllegalStateException("OKX empty response HTTP " + response.statusCode());
+                root = objectMapper.readTree(body);
+            }
             String code = root.path("code").asText("0");
             if (!"0".equals(code)) {
                 throw OkxApiRejectedException.fromResponse(root, okxErrorDetail(root));

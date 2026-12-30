@@ -138,7 +138,7 @@ public class BindingExposureGuard {
             Long active = null;
             while (rs.next()) {
                 if (!owner.equals(rs.getString("user_name"))) continue;
-                if (!rs.getBoolean("active")) return active == null ? rs.getLong("id") : active;
+                if (!rs.getBoolean("active")) return active == null ? Long.valueOf(rs.getLong("id")) : active;
                 if (active != null) return null;
                 active = rs.getLong("id");
             }

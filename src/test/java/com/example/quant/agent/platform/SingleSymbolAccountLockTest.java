@@ -112,6 +112,83 @@ class SingleSymbolAccountLockTest {
         assertThrows(IllegalStateException.class, () -> isolated.requireEntryLease("alice"));
     }
 
+    private static String key(String scope) {
+        return "quant:ss:" + java.util.UUID.nameUUIDFromBytes(scope.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test void oldInstanceHoldingOwnerKeyBlocksCatalogInstance() throws Exception {
+        dialect("MySQL");
+        when(connection.getCatalog()).thenReturn("demo");
+        var acquire = function("SELECT GET_LOCK(?, ?)", 1);
+        var row = acquire.executeQuery();
+        var names = new java.util.ArrayList<String>();
+        doAnswer(i -> { names.add(i.getArgument(1)); return null; }).when(acquire).setString(eq(1),anyString());
+        when(row.getInt(1)).thenAnswer(i -> names.get(names.size()-1).equals(key("alice")) ? 0 : 1);
+        function("SELECT RELEASE_LOCK(?)", 1);
+        assertNull(lock.run("alice", () -> fail("legacy instance still owns account")));
+        assertEquals(java.util.List.of(key("alice")),names);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+    void secondLockFailureReleasesLegacyAndDiscardsOnlyUncertainSession(boolean ambiguous) throws Exception {
+        dialect("MySQL");
+        when(connection.getCatalog()).thenReturn("live");
+        var acquire = function("SELECT GET_LOCK(?, ?)",1);
+        var row = acquire.executeQuery();
+        var release = function("SELECT RELEASE_LOCK(?)",1);
+        if (ambiguous) {
+            when(acquire.executeQuery()).thenReturn(row).thenThrow(new java.sql.SQLException("lost"));
+            assertThrows(IllegalStateException.class, () -> lock.run("alice", () -> fail("unknown lease")));
+            verify(connection).abort(any());
+        } else {
+            when(row.getInt(1)).thenReturn(1,0);
+            assertNull(lock.run("alice", () -> fail("busy scoped lease")));
+            verify(connection,never()).abort(any());
+        }
+        verify(release).setString(1,key("alice"));
+        verify(release).executeQuery();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"legacy","catalog","neither"})
+    void catalogLeaseChecksBothKeysAndReleasesInReverse(String lost) throws Exception {
+        dialect("MySQL");
+        when(connection.getCatalog()).thenReturn("live");
+        var acquire = function("SELECT GET_LOCK(?, ?)",1);
+        var check = function("SELECT IS_USED_LOCK(?) = CONNECTION_ID()",1);
+        var release = function("SELECT RELEASE_LOCK(?)",1);
+        when(check.executeQuery().getInt(1)).thenReturn(lost.equals("legacy") ? 0 : 1, lost.equals("catalog") ? 0 : 1);
+        String legacy=key("alice"), scoped=key("live\0alice");
+        assertTrue(lock.run("alice", () -> {
+            if (lost.equals("neither")) lock.requireEntryLease("alice");
+            else assertEquals("ACCOUNT_ENTRY_LEASE_LOST",assertThrows(IllegalStateException.class,
+                    () -> lock.requireEntryLease("alice")).getMessage());
+            return true;
+        }));
+        var calls = inOrder(acquire,check,release);
+        calls.verify(acquire).setString(1,legacy);
+        calls.verify(acquire).setString(1,scoped);
+        calls.verify(check).setString(1,legacy);
+        if (!lost.equals("legacy")) calls.verify(check).setString(1,scoped);
+        calls.verify(release).setString(1,scoped);
+        calls.verify(release).setString(1,legacy);
+    }
+
+    @Test void failedScopedReleaseStillReleasesLegacyAndPreservesBusinessError() throws Exception {
+        dialect("MySQL");
+        when(connection.getCatalog()).thenReturn("live");
+        function("SELECT GET_LOCK(?, ?)",1);
+        var release = function("SELECT RELEASE_LOCK(?)",1);
+        var row = release.executeQuery();
+        when(release.executeQuery()).thenThrow(new java.sql.SQLException("lost")).thenReturn(row);
+        var failure = new IllegalArgumentException("business");
+        assertSame(failure, assertThrows(IllegalArgumentException.class, () -> lock.run("alice", () -> {throw failure;})));
+        assertEquals(1,failure.getSuppressed().length);
+        verify(release).setString(1,key("alice"));
+        verify(connection).abort(any());
+    }
+
     @Test void newExposureRequiresTheOriginalMysqlSessionUpToSubmission() throws Exception {
         dialect("MySQL");
         var acquire = function("SELECT GET_LOCK(?, ?)", 1);
